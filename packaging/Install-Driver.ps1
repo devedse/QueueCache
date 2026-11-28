@@ -16,6 +16,72 @@ function Native([string]$Program, [string[]]$Arguments)
         throw "$Program failed: $LASTEXITCODE"
     }
 }
+# The Windows functions setup calls, declared in memory with Reflection.Emit. Add-Type would compile
+# C# with csc.exe through temporary files; on one PC (0.4.924.1, Windows 11 build 26300) that failed
+# with "A required privilege is not held by the client", only when the installer ran this script.
+function New-SetupNative
+{
+    $name = New-Object Reflection.AssemblyName 'QueueCacheSetupNative'
+    $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name, [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule($name.Name)
+    $type = $module.DefineType('QueueCacheSetupNative', 'Public, Abstract, Sealed')
+    $dllImport = [Runtime.InteropServices.DllImportAttribute]
+    $fields = [Reflection.FieldInfo[]]@($dllImport.GetField('SetLastError'), $dllImport.GetField('CharSet'))
+    $values = [object[]]@($true, [Runtime.InteropServices.CharSet]::Unicode)
+    $declare = {
+        param([string]$Dll, [string]$Function, [Type]$Return, [Type[]]$Parameters)
+        $method = $type.DefineMethod($Function, 'Public, Static, PinvokeImpl', $Return, $Parameters)
+        $method.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder($dllImport.GetConstructor([Type[]]@([string])), [object[]]@($Dll), $fields, $values)))
+    }
+    & $declare 'ntdll.dll' 'NtQuerySystemInformation' ([int]) @([int], [IntPtr], [uint32], [IntPtr])
+    & $declare 'kernel32.dll' 'CreateFileW' ([IntPtr]) @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr])
+    & $declare 'kernel32.dll' 'FlushFileBuffers' ([bool]) @([IntPtr])
+    & $declare 'kernel32.dll' 'CloseHandle' ([bool]) @([IntPtr])
+    return $type.CreateType()
+}
+# Active Code Integrity (SYSTEM_CODEINTEGRITY_INFORMATION: Length, then options; 2 = test signing).
+function TestSigningActive
+{
+    $info = [Runtime.InteropServices.Marshal]::AllocHGlobal(8)
+    try
+    {
+        [Runtime.InteropServices.Marshal]::WriteInt32($info, 0, 8)
+        [Runtime.InteropServices.Marshal]::WriteInt32($info, 4, 0)
+        $status = $setupNative::NtQuerySystemInformation(103, $info, 8, [IntPtr]::Zero)
+        if ($status -lt 0)
+        {
+            throw "Cannot query active Code Integrity: $status"
+        }
+        return ([Runtime.InteropServices.Marshal]::ReadInt32($info, 4) -band 2) -ne 0
+    }
+    finally
+    {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($info)
+    }
+}
+# What Write-VolumeCache does, without the Storage WMI provider (which may list no volume for C:).
+function FlushVolume([string]$Letter)
+{
+    # GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
+    $handle = $setupNative::CreateFileW("\\.\$($Letter):", [uint32]3221225472, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($handle -eq [IntPtr]::new(-1))
+    {
+        throw [ComponentModel.Win32Exception]::new($code, "Cannot open volume $($Letter): to flush it")
+    }
+    try
+    {
+        $flushed = $setupNative::FlushFileBuffers($handle)
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if (-not $flushed)
+        {
+            throw [ComponentModel.Win32Exception]::new($code, "Cannot flush volume $($Letter):")
+        }
+    }
+    finally
+    {
+        $setupNative::CloseHandle($handle) | Out-Null
+    }
+}
 # The desktop app needs administrator rights, which Windows' Run key silently skips; a scheduled
 # task can start it elevated at sign-in. It starts in the notification area (--tray). Settings
 # turns the task on or off; an update keeps that choice.
@@ -200,32 +266,8 @@ try
     }
     # Check active Code Integrity, not merely a pending BCD setting. Never
     # alter Secure Boot/test mode automatically as part of application setup.
-    Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-public static class QueueCacheSetupNative {
-    [StructLayout(LayoutKind.Sequential)] public struct Info { public uint Length; public uint Options; }
-    [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, ref Info info, uint size, out uint required);
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool FlushFileBuffers(IntPtr handle);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-    public static bool TestSigningActive() { var i = new Info { Length = 8 }; uint n;
-        int s = NtQuerySystemInformation(103, ref i, 8, out n);
-        if (s < 0) throw new InvalidOperationException("Cannot query active Code Integrity: " + s);
-        return (i.Options & 2) != 0;
-    }
-    // What Write-VolumeCache does, without the Storage WMI provider (which may list no volume for C:).
-    public static void FlushVolume(string letter) {
-        IntPtr h = CreateFileW(@"\\.\" + letter + ":", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-        if (h == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot open volume " + letter + ": to flush it");
-        try { if (!FlushFileBuffers(h)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot flush volume " + letter + ":"); }
-        finally { CloseHandle(h); }
-    }
-}
-'@
-    if (-not [QueueCacheSetupNative]::TestSigningActive())
+    $setupNative = New-SetupNative
+    if (-not (TestSigningActive))
     {
         throw 'This driver is test-signed. Enable Windows test-signing with Secure Boot disabled, reboot, then rerun setup. No security settings were changed.'
     }
@@ -354,13 +396,17 @@ public static class QueueCacheSetupNative {
     # Persist the registration and the staged driver before reporting success.
     $systemHive = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM')
     try { $systemHive.Flush() } finally { $systemHive.Dispose() }
-    [QueueCacheSetupNative]::FlushVolume($env:SystemDrive.Substring(0, 1))
+    FlushVolume ($env:SystemDrive.Substring(0, 1))
     Write-Output "Driver staged at $destination. Reboot to load automatic volume coverage. No cache task was enabled. Test-signing prerequisites still apply."
     exit 3010
 }
 catch
 {
     Write-Output "SETUP FAILED: $_"
+    # The message alone did not show where 0.4.924.1 failed; record the statement and the exception.
+    Write-Output $_.InvocationInfo.PositionMessage
+    if ($_.Exception -is [ComponentModel.Win32Exception]) { Write-Output "Windows error $($_.Exception.NativeErrorCode)" }
+    Write-Output $_.Exception.ToString()
     if ($Uninstall) { exit 1 }
     if (-not $activating)
     {

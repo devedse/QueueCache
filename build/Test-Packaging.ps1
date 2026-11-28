@@ -89,4 +89,10 @@ if ($LASTEXITCODE)
     throw 'Windows PowerShell 5.1 registry verification regression failed.'
 }
 & "$PSScriptRoot/Test-RegistryFilters.ps1"
+& "$env:windir/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/Test-SetupNative.ps1"
+if ($LASTEXITCODE)
+{
+    throw 'Windows PowerShell 5.1 setup native-call regression failed.'
+}
+& "$PSScriptRoot/Test-SetupNative.ps1"
 Write-Host 'Packaging syntax/contract checks passed. No installer or updater executed.'
