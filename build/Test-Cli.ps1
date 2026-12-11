@@ -3,7 +3,7 @@
 param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Release', [string]$CliPath)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$candidates = @("src/QueueCache.Cli/bin/$Configuration/net10.0/win-x64/qcache.exe", "src/QueueCache.Cli/bin/$Configuration/net10.0/qcache.exe")
+$candidates = @("src/QueueCache.Cli/bin/$Configuration/net11.0/win-x64/qcache.exe", "src/QueueCache.Cli/bin/$Configuration/net11.0/qcache.exe")
 $cli = $candidates | ForEach-Object { Get-Item (Join-Path $root $_) -ErrorAction SilentlyContinue } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1 -ExpandProperty FullName
 if ($CliPath)
 {

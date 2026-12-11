@@ -23,7 +23,7 @@ $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=QueueCache 
     -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 `
     -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddMonths(6)
 Export-Certificate -Cert $cert -FilePath "$stage/QueueCacheLab.cer" | Out-Null
-$signtool = "$root/.packages/Microsoft.Windows.SDK.CPP.10.0.28000.2526/c/bin/10.0.28000.0/x64/signtool.exe"
+$signtool = "$root/.packages/Microsoft.Windows.SDK.CPP.10.0.28000.3231/c/bin/10.0.28000.0/x64/signtool.exe"
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/driver/qcachelab.sys"
 if ($LASTEXITCODE)
 {
@@ -36,7 +36,7 @@ if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.
 }
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/ramdisk/qcramdisk.sys"
 if ($LASTEXITCODE) { throw "RAM provider signing failed: $LASTEXITCODE" }
-$inf2cat = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.2526/c/bin/10.0.28000.0/x86/Inf2Cat.exe"
+$inf2cat = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/bin/10.0.28000.0/x86/Inf2Cat.exe"
 & $inf2cat "/driver:$stage/ramdisk" /os:10_X64
 if ($LASTEXITCODE) { throw "RAM provider catalog generation failed: $LASTEXITCODE" }
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/ramdisk/qcramdisk.cat"

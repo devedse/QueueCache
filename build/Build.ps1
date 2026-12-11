@@ -95,7 +95,7 @@ try
         driverSigned = $false; storageCorrectnessValidated = $false;
         # Compatibility schema retained while installer/signing migration is deferred.
         labPassThrough = $false; labWriteCache = $true; labSerialized = $true;
-        dotnetSdk = (& dotnet --version); wdkSdkPackage = '10.0.28000.2526';
+        dotnetSdk = (& dotnet --version); wdkSdkPackage = '10.0.28000.3231';
         createdUtc = [DateTime]::UtcNow.ToString('O')
     } |
         ConvertTo-Json | Set-Content "$stage/build-info.json" -Encoding utf8
