@@ -278,10 +278,16 @@ internal static class CacheTests
         now += TimeSpan.FromSeconds(3);
         Settle(shell.Monitor.SampleVolumeAsync(q));
         Check(volumes.MapReads == 3 && q.HasLayoutMap && q.MapRequested, "a visible pop-out keeps its map live on another page");
+        window.Hide();
+        now += TimeSpan.FromSeconds(3);
+        Settle(shell.Monitor.SampleVolumeAsync(q));
+        Check(popout.Owner is null && popout.IsVisible && volumes.MapReads == 4 && q.HasLayoutMap,
+            "a pop-out has no owner and stays open and live while the main window is hidden in the notification area");
+        window.Show();
         popout.WindowState = Avalonia.Controls.WindowState.Minimized;
         now += TimeSpan.FromSeconds(3);
         Settle(shell.Monitor.SampleVolumeAsync(q));
-        Check(volumes.MapReads == 3 && !q.MapRequested && !q.HasLayoutMap, "minimizing the only visible map stops requests and clears its snapshot");
+        Check(volumes.MapReads == 4 && !q.MapRequested && !q.HasLayoutMap, "minimizing the only visible map stops requests and clears its snapshot");
         popout.WindowState = Avalonia.Controls.WindowState.Maximized;
         shell.Settings.UpdateChoice = Array.IndexOf(DesktopSettings.UpdateChoices, 0.1);
         Settle(shell.Monitor.SampleVolumeAsync(q));
@@ -289,7 +295,7 @@ internal static class CacheTests
         volumes.PendingMap = new();
         var fastSample = shell.Monitor.SampleVolumeAsync(q);
         Settle(shell.Monitor.SampleVolumeAsync(q));
-        Check(volumes.MapReads == 5 && !fastSample.IsCompleted, "100 ms sampling keeps one outstanding map request per volume");
+        Check(volumes.MapReads == 6 && !fastSample.IsCompleted, "100 ms sampling keeps one outstanding map request per volume");
         popout.Close();
         volumes.PendingMap.SetResult(volumes.Map);
         Settle(fastSample);

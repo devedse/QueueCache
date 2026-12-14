@@ -7,7 +7,7 @@
         x:DataType="vm:VolumeViewModel"
         Title="{Binding Title, StringFormat='Memory map · {0}'}" Icon="/Assets/queuecache.ico"
         Width="1100" Height="760" MinWidth="480" MinHeight="360"
-        WindowStartupLocation="CenterOwner" WindowState="Maximized"
+        WindowState="Maximized"
         Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
   <Grid RowDefinitions="Auto,*,Auto" Margin="24" RowSpacing="16">
     <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">

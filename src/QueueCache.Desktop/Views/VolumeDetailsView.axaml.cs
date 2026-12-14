@@ -10,7 +10,7 @@ public sealed partial class VolumeDetailsView : UserControl
 
     private void PopoutMap(object? sender, RoutedEventArgs e)
     {
-        if (DataContext is VolumeViewModel volume && TopLevel.GetTopLevel(this) is Window owner)
-            CacheMapWindow.Open(owner, volume);
+        if (DataContext is VolumeViewModel volume && TopLevel.GetTopLevel(this) is Window origin)
+            CacheMapWindow.Open(origin, volume);
     }
 }

@@ -10,6 +10,10 @@ namespace QueueCache.Desktop.Views;
 /// Closing, hiding or minimizing releases its request; replacing the volume closes the window.</summary>
 public sealed partial class CacheMapWindow : Window
 {
+    // Not owned by the main window. Windows keeps an owned window in front of its owner and hides it
+    // while the owner is minimized, which also takes it out of capture tools such as OBS. This one has
+    // its own taskbar button, can go behind the main window and stays open while that window is hidden.
+    private static readonly List<CacheMapWindow> open = [];
     private VolumeViewModel? volume;
     private bool requesting;
     private WindowState previousState = WindowState.Maximized;
@@ -19,15 +23,19 @@ public sealed partial class CacheMapWindow : Window
         InitializeComponent();
         Closed += (_, _) =>
         {
+            open.Remove(this);
             SetRequest(false);
             if (volume is { } current)
                 current.Monitor.Rebuilt -= InventoryChanged;
         };
     }
 
-    internal static CacheMapWindow Open(Window owner, VolumeViewModel volume)
+    /// <summary>The open map windows, at most one per volume.</summary>
+    internal static IReadOnlyList<CacheMapWindow> OpenWindows => open;
+
+    internal static CacheMapWindow Open(Window origin, VolumeViewModel volume)
     {
-        var existing = owner.OwnedWindows.OfType<CacheMapWindow>().FirstOrDefault(w => w.volume == volume);
+        var existing = open.FirstOrDefault(w => w.volume == volume);
         if (existing is not null)
         {
             if (existing.WindowState == WindowState.Minimized)
@@ -36,8 +44,10 @@ public sealed partial class CacheMapWindow : Window
             return existing;
         }
         var window = new CacheMapWindow { volume = volume, DataContext = volume };
+        window.CenterOver(origin);
+        open.Add(window);
         volume.Monitor.Rebuilt += window.InventoryChanged;
-        window.Show(owner);
+        window.Show();
         return window;
     }
 

@@ -65,7 +65,9 @@ internal static class ViewTests
         selected.LayoutMap = Test.DemoMap(8017);
         Dispatcher.UIThread.RunJobs();
         Named<Button>(window, "PopoutMapButton").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-        var mapWindow = window.OwnedWindows.OfType<CacheMapWindow>().Single();
+        var mapWindow = CacheMapWindow.OpenWindows.Single();
+        Check(mapWindow.Owner is null && mapWindow.ShowInTaskbar && window.OwnedWindows.Count == 0,
+            $"{theme}: the pop-out is a window of its own (not kept in front of the app, listed in the taskbar and by capture tools)");
         Check(Texts(mapWindow).Contains("Darker: fuller") && Texts(mapWindow).Contains("Lighter: partly used"),
             $"{theme}: the map legend explains both shade strengths");
         Named<Button>(mapWindow, "FullScreenButton").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));

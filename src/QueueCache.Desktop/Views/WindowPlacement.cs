@@ -6,6 +6,24 @@ namespace QueueCache.Desktop.Views;
 
 internal static class WindowPlacement
 {
+    /// <summary>Starts a window without an owner centred on another window, inside that window's screen.
+    /// Avalonia would otherwise place an unowned window on the screen at its default position.</summary>
+    public static void CenterOver(this Window window, Window origin)
+    {
+        var scaling = origin.DesktopScaling;
+        var size = PixelSize.FromSize(new Size(window.Width, window.Height), scaling);
+        var originRect = new PixelRect(origin.Position, PixelSize.FromSize(origin.FrameSize ?? origin.ClientSize, scaling));
+        var position = originRect.CenterRect(new PixelRect(size)).Position;
+        if (origin.Screens.ScreenFromWindow(origin) is { } screen)
+        {
+            var area = screen.WorkingArea;
+            position = new PixelPoint(Math.Clamp(position.X, area.X, Math.Max(area.X, area.Right - size.Width)),
+                Math.Clamp(position.Y, area.Y, Math.Max(area.Y, area.Bottom - size.Height)));
+        }
+        window.WindowStartupLocation = WindowStartupLocation.Manual;
+        window.Position = position;
+    }
+
     /// <summary>Keeps a window, title bar included, inside the working area of its screen. A default
     /// size that suits a large screen would otherwise put the title bar or the buttons off a small one.</summary>
     public static void FitToScreen(this Window window)
