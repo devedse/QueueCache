@@ -64,11 +64,6 @@ try
         Invoke-Checked $msbuild @('driver/qcache/QueueCache.Driver.vcxproj', '/m', '/t:Rebuild',
             "/p:Configuration=$Configuration", '/p:Platform=x64', "/p:BuildVersion=$Version",
             "/bl:artifacts/driver-$flavor-$Configuration.binlog")
-        $driverVersion = (Get-Item "artifacts/driver/$flavor/$Configuration/$driverName.sys").VersionInfo
-        if ($driverVersion.FileVersion -ne $Version -or $driverVersion.ProductVersion -ne $Version)
-        {
-            throw 'Driver version resource does not match the requested package version.'
-        }
         New-Item -ItemType Directory -Path "$stage/driver" | Out-Null
         Copy-Item "artifacts/driver/$flavor/$Configuration/$driverName.sys", "artifacts/driver/$flavor/$Configuration/$driverName.pdb" "$stage/driver"
         Invoke-Checked $msbuild @('driver/ramdisk/QueueCache.RamDisk.vcxproj', '/m', '/t:Rebuild',
@@ -76,9 +71,7 @@ try
             "/bl:artifacts/ramdisk-$Configuration.binlog")
         New-Item -ItemType Directory -Path "$stage/ramdisk" | Out-Null
         Copy-Item "artifacts/ramdisk/$Configuration/qcramdisk.sys", "artifacts/ramdisk/$Configuration/qcramdisk.pdb" "$stage/ramdisk"
-        (Get-Content driver/ramdisk/qcramdisk.inf -Raw).Replace('DriverVer=10/03/2026,0.1.0.0',
-            "DriverVer=$([DateTime]::UtcNow.ToString('MM/dd/yyyy')),$Version") |
-            Set-Content "$stage/ramdisk/qcramdisk.inf" -Encoding ascii
+        & "$PSScriptRoot/Build-DriverPackages.ps1" -PackageDirectory $stage -Version $Version -Configuration $Configuration
     }
     Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md $stage
     Copy-Item LICENSES "$stage/LICENSES" -Recurse

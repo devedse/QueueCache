@@ -32,6 +32,14 @@ values. This desktop-only change does not require another driver benchmark matri
 
 Windows CI also builds the drivers (warnings are errors), runs the CLI contract
 checks in `build/Test-Cli.ps1`, test-signs the package and builds the installer.
+For each native driver, `build/Build-DriverPackages.ps1` checks the version,
+native x64 PE headers and CodeView GUID/age against the PDB, stamps the UTC
+date and build version with StampInf, runs InfVerif /h and generates a catalog
+with Inf2Cat for Windows 11 x64 24H2 and 25H2. Release CI uses 7-Zip to extract
+the separate unsigned CAB, checks the eight files against their validated
+inputs by SHA-256 and checks that swapping PDBs fails. See the
+[signing handoff](DEVELOPMENT.md) before sharing a CAB.
+
 Some runner contracts only run on Windows; the cross-platform subset runs on Linux.
 To smoke-test the DiskSpd XML parser with a real binary, set `QCACHE_TEST_DISKSPD`
 to either supported DiskSpd first; it creates and deletes one 16 MiB temp file.

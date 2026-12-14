@@ -579,6 +579,10 @@ V: 8.56 GB, W: 8.51 GB free (decimal).
 The driver and installer are test-signed development builds; production signing
 and certification are not done. Windows loads the driver only with test signing on
 and Secure Boot off ([getting started](../README.md#getting-started)).
+Release CI prepares a separate unsigned Windows 11 x64 attestation CAB for
+external signing. Local package checks do not establish Partner Center acceptance,
+HLK certification or Windows Server support. The submission-only cache filter
+INF is excluded from setup.
 
 ### Raw disk reads and writes bypass the cache (by design)
 

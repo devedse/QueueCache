@@ -1,0 +1,20 @@
+.OPTION EXPLICIT
+.Set Cabinet=ON
+.Set Compress=ON
+.Set CompressionType=MSZIP
+.Set CabinetNameTemplate=Drivers.cab
+.Set DiskDirectoryTemplate=output
+.Set MaxDiskSize=0
+.Set MaxCabinetSize=0
+
+.Set DestinationDir=qcachelab
+qcachelab\qcachelab.inf
+qcachelab\qcachelab.sys
+qcachelab\qcachelab.pdb
+qcachelab\qcachelab.cat
+
+.Set DestinationDir=qcramdisk
+qcramdisk\qcramdisk.inf
+qcramdisk\qcramdisk.sys
+qcramdisk\qcramdisk.pdb
+qcramdisk\qcramdisk.cat

@@ -155,15 +155,30 @@ dotnet run --project tests/QueueCache.Desktop.Tests -c Release -- --readme docs/
 The last command regenerates the README's app screenshots; see below.
 
 The full build runs host-safe tests, publishes the CLI and desktop, builds the
-current native driver, checks package layout and creates a fresh unsigned package.
+two native drivers, checks package layout and creates a fresh unsigned package.
 It never installs, registers, formats or enables anything. GitHub Actions supplies
 release version numbers; do not bump them manually.
 
 `build/Sign-Lab.ps1` test-signs an unsigned Release package and
 `build/Build-Installer.ps1` creates the installer. Their historical names and the
 `labWriteCache` manifest key are compatibility surfaces, not separate driver
-editions. The private signing key stays outside packages. Production signing and
-trust are out of scope.
+editions. The private signing key stays outside packages.
+
+**Windows 11 x64 signing handoff.** Before lab signing, a full Release build
+also writes `artifacts/driver-packages/<id>/QueueCache-<version>-x64-attestation-unsigned.cab`.
+Download the separate `QueueCache-attestation-<version>-unsigned` artifact
+from the successful Actions run for the reviewed commit. Extract the CAB from
+the artifact ZIP and compare its SHA-256 with the CAB verification step.
+It contains two folders (`qcachelab`, `qcramdisk`), each with an unsigned SYS,
+matching PDB, stamped INF and unsigned CAT. There are no lab certificates.
+The [attestation workflow](https://learn.microsoft.com/windows-hardware/drivers/dashboard/code-signing-attestation)
+requires the signing partner to sign the CAB and submit it in Partner Center.
+CI neither holds that key nor submits or repackages the returned drivers.
+
+The cache filter's primitive INF describes the service for signing only.
+Do not install it manually. Setup still owns volume filter registration,
+upgrade paths and rollback. Only the RAM disk INF is copied to the lab package.
+Lab signing regenerates its catalog after signing the SYS.
 
 Every build signs with a new self-signed test certificate. Setup does not add it to
 Windows' trusted certificate lists: in test mode Windows loads the drivers without it, and

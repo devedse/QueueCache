@@ -62,6 +62,21 @@ jobs:
           name: QueueCache-x64-${{ matrix.configuration }}-${{ needs.generate_version_number.outputs.version }}-unsigned
           path: artifacts/packages/*.zip
           if-no-files-found: error
+      - name: Verify the unsigned driver submission CAB
+        if: matrix.configuration == 'Release'
+        id: submission
+        shell: pwsh
+        run: |
+          $cab = @(Get-Item 'artifacts/driver-packages/*/QueueCache-${{ needs.generate_version_number.outputs.version }}-x64-attestation-unsigned.cab')
+          if ($cab.Count -ne 1) { throw 'Expected one fresh submission CAB' }
+          ./build/Test-DriverCab.ps1 -Cab $cab[0].FullName
+          "path=$($cab[0].FullName)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: matrix.configuration == 'Release'
+        with:
+          name: QueueCache-attestation-${{ needs.generate_version_number.outputs.version }}-unsigned
+          path: ${{ steps.submission.outputs.path }}
+          if-no-files-found: error
       - name: Sign disposable lab artifact
         if: matrix.configuration == 'Release'
         shell: pwsh
