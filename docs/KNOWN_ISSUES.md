@@ -584,6 +584,13 @@ external signing. Local package checks do not establish Partner Center acceptanc
 HLK certification or Windows Server support. The submission-only cache filter
 INF is excluded from setup.
 
+The first InfVerif /h run (unreleased build 0.4.928.1) rejected the RAM disk
+INF for targeting systems older than its Driver Store layout (1199) and
+writing a service-level Security registry value (1323). The corrected INF
+requires build 16299 or later and uses the service Security directive with
+the same SYSTEM/Administrators descriptor. The device ACL is unchanged.
+Fresh install and upgrade with the revised INF still need Windows VM checks.
+
 ### Raw disk reads and writes bypass the cache (by design)
 
 The cache sits on the volume. A program that reads the physical disk directly

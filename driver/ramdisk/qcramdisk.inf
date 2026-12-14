@@ -8,8 +8,9 @@ CatalogFile=qcramdisk.cat
 PnpLockdown=1
 
 [Manufacturer]
-%Provider%=Models,NTamd64
-[Models.NTamd64]
+; Running from the Driver Store (DIRID 13) requires build 16299 or later.
+%Provider%=Models,NTamd64.10.0...16299
+[Models.NTamd64.10.0...16299]
 %Adapter%=Install,ROOT\QueueCacheRamDisk
 [Install.NT]
 CopyFiles=DriverCopy
@@ -29,9 +30,7 @@ ErrorControl=1
 ServiceBinary=%13%\qcramdisk.sys
 LoadOrderGroup=SCSI Miniport
 Dependencies=qcachelab
-AddReg=ServiceSettings
-[ServiceSettings]
-HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+Security="D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 [Install.NT.HW]
 AddReg=DeviceSecurity
 [DeviceSecurity]

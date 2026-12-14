@@ -37,7 +37,7 @@ if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $cert.
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/ramdisk/qcramdisk.sys"
 if ($LASTEXITCODE) { throw "RAM provider signing failed: $LASTEXITCODE" }
 $inf2cat = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/bin/10.0.28000.0/x86/Inf2Cat.exe"
-& $inf2cat "/driver:$stage/ramdisk" /os:10_X64
+& $inf2cat "/driver:$stage/ramdisk" "/os:10_RS3_X64,10_GE_X64,10_25H2_X64"
 if ($LASTEXITCODE) { throw "RAM provider catalog generation failed: $LASTEXITCODE" }
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/ramdisk/qcramdisk.cat"
 if ($LASTEXITCODE) { throw "RAM provider catalog signing failed: $LASTEXITCODE" }
