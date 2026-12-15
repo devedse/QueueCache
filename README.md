@@ -152,4 +152,6 @@ own risk. What is known to be limited or not yet tested is listed in
 Building, the command line in full, the verification runner and the design
 documents: see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-QueueCache is released under the [MIT License](LICENSE).
+QueueCache is released under the [MIT License](LICENSE). The
+[third-party notices](THIRD_PARTY_NOTICES.md) cover the embedded icons and the
+Microsoft sample files that earlier revisions contained.
