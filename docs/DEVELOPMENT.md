@@ -364,6 +364,58 @@ setup logs (`%ProgramData%\QueueCache\Logs\Setup-*.log`) and
 and exits 1. `build/Test-SetupOutcome.ps1`, run by `build/Test-Packaging.ps1` and
 also on Linux, checks this contract.
 
+### Updates
+
+Every pushed branch publishes a test-signed GitHub release with the shared build counter
+(`.github/workflows/githubactionsbuilds.yml`): master as a regular release tagged
+`<version>`, any other branch as a pre-release tagged `<version>-<branch slug>`.
+**Update QueueCache** (`setup\Update QueueCache.cmd` running `setup\Update-QueueCache.ps1`
+in Windows PowerShell 5.1; setup also refreshes changed copies on the public desktop)
+offers two channels (stabilization R14):
+
+| Channel | Installs |
+|---|---|
+| `Stable` | The highest published regular release: tag `<version>`, `prerelease: false` |
+| `IncludeBeta` | The highest of those and the beta builds: tag `<version>-<branch>`, `prerelease: true` |
+
+- **Choice.** Without `-Channel`, an interactive run asks once before downloading:
+  *Stable only* (default), *Include beta builds* or *Cancel* (exit 0, nothing changed).
+  `-Channel Stable|IncludeBeta` (the wrapper passes its arguments on) chooses without
+  asking. A run nobody can answer (no interactive desktop such as a service or an SSH
+  session, redirected input, `-NonInteractive`) uses Stable and never waits for input. No
+  preference is stored.
+- **Selection.** Drafts, malformed tags (four plain decimal parts without leading zeros,
+  optionally `-` and `[A-Za-z0-9._-]+`) and releases whose `prerelease` flag contradicts
+  the tag are skipped, never reinterpreted. Versions compare numerically; on a tie the
+  regular release wins. The release list is read 100 at a time, newest first, until a
+  page holds a build of the channel or the list ends, at most five pages. Stable never
+  falls back to a beta build: without a stable build it fails and says so.
+- **Installed version.** Read from the uninstall entry of the setup `AppId`
+  (`DisplayVersion`). The selected build installs only when it is newer. When it is the
+  installed version, the run says so and exits 0; an interactive run offers *Reinstall*
+  (Close is the default) and `-Reinstall` does the same unattended, for example after a
+  failed driver setup. When the installed version is newer (a beta build while Stable is
+  chosen, or a local build), the run explains that no newer build of the channel exists
+  and never downgrades. Interactive runs that install nothing wait for Enter, so the
+  message stays on screen.
+- **Unchanged checks.** Exactly one asset named `QueueCache-<version>-setup.exe`, its exact
+  `releases/download/<tag>/` URL, a `sha256:` digest, the SHA-256 of the download in a new
+  temporary folder, the elevated installer and its exit code (the table above): any
+  failure exits 1, and the wrapper keeps its window open when started without arguments.
+
+`build/Test-Updater.ps1`, run by `build/Test-Packaging.ps1` in Windows PowerShell 5.1 and
+PowerShell 7 and also on Linux, loads the updater's functions and runs them on synthetic
+release lists with GitHub, the download, the installed version, the console and the
+installer launch replaced.
+
+The channel choice does not establish who built a release: a SHA-256 digest from the same
+release only detects a damaged download. Before a production release the maintainers
+still need to publish regular releases only from approved revisions, pin the release
+workflow's dependencies, reduce its permissions, sign the installer and have the updater
+verify the expected publisher before it launches anything (unsigned, wrong-publisher and
+altered installers rejected). Updaters installed before R14 still pick the highest
+version, beta builds included, until an update replaces them.
+
 ### Supported platforms
 
 QueueCache supports native x64 Windows 11, version 24H2 (build 26100) or later, in its
@@ -468,8 +520,8 @@ root, the root list in `Get-SignatureRefusal` must change with it.
    24H2 and on Windows Server, and refuses a package whose drivers or catalogs were altered.
    Repeat the agreed qualification on this payload.
 8. **Publish**, if the maintainers approve: sign the installer with the publisher's own
-   certificate and choose the channel (stabilization R14 covers the updater's choice; stable
-   publication policy and publisher verification are open).
+   certificate and choose the channel (the updater's [channels](#updates) since stabilization
+   R14; stable publication policy and publisher verification are open).
 
 **Production package.** The applications (`controller`, `desktop`) from the Release
 package; `driver\qcachelab.{sys,inf,cat}` and `ramdisk\qcramdisk.{sys,inf,cat}` as Microsoft

@@ -35,7 +35,12 @@ checks in `build/Test-Cli.ps1`, test-signs the package and builds the installer.
 `build/Test-Packaging.ps1` includes `build/Test-SetupOutcome.ps1`, which checks that a
 failed driver setup withholds Setup's restart and returns the documented exit codes,
 and runs the updater's explanation of each code; it also runs on Linux
-(`pwsh -File build/Test-SetupOutcome.ps1`). It also includes `build/Test-BuildVariant.ps1`
+(`pwsh -File build/Test-SetupOutcome.ps1`). It also includes `build/Test-Updater.ps1`
+(stabilization R14; Windows PowerShell 5.1 and PowerShell 7, also on Linux), which runs the
+updater's channel choice, release selection, pagination, installed-version decision and
+existing download checks on synthetic release lists, with GitHub, the download, the
+installed version, the console and the installer launch replaced, and checks that the
+wrapper passes its arguments on. It also includes `build/Test-BuildVariant.ps1`
 (also on Linux): the driver projects default to Lab and separate the variants' outputs, and
 synthetic packages and CAB manifests of an unspecified, wrong or mixed variant are rejected.
 `build/Test-ProductionPackage.ps1` (stabilization R13; Windows PowerShell 5.1 and PowerShell 7,

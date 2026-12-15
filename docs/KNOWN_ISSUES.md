@@ -50,6 +50,7 @@ still to do. Open items link to their details.
 | [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | The build after 0.4.932.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). Host checks only; not yet built by CI or run on the VM (`ram-reset`) |
 | [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). Host and script checks only; not yet built by CI, and no Distribution driver has run on the VM |
 | [Found by review: setup accepted any 64-bit-capable Windows, including Arm64 Windows, which runs x64 programs in emulation but cannot load x64 drivers, and any version and edition; it could install only test-signed lab drivers in test mode, and no build step could turn Microsoft-signed drivers into a package; the packages carried no check of their license notices](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | The build after 0.4.932.1: setup stops before it copies or changes anything unless Windows is native x64 Windows 11 24H2 (build 26100) or later; a production package also needs a client edition and never trusts a certificate. A package records its trust path (lab or production) and setup verifies Microsoft's driver signatures, chain and catalogs for production without test mode; `build/Assemble-ProductionPackage.ps1` builds that package from the drivers Partner Center returns, and every package must carry the license notices unchanged (stabilization R13). Host checks only; not yet built by CI, no installer has run, and no Microsoft-signed payload exists yet |
+| [Found by review: Update QueueCache installed the highest-numbered build, test builds from any development branch included, with no way to stay on regular releases; it read only the newest 100 releases](#update-queuecache-asks-whether-to-include-beta-builds) | ✅ | The build after 0.4.932.1: it asks for Stable only (default), Include beta builds or Cancel, or takes `-Channel`, uses Stable when nobody can answer, reads up to five pages and never downgrades (stabilization R14, narrow). Branch pre-releases are still published; stable-only publication, workflow permissions, installer signing and publisher verification are deferred to go-live. Host checks only; not yet run in Windows PowerShell 5.1 or on the VM |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -1659,6 +1660,49 @@ Windows CI. Not yet done:
    Certificate Authority 2010), `Assemble-ProductionPackage.ps1` on them, and the resulting
    installer with test signing off, Secure Boot and Memory Integrity on: clean install,
    upgrade, failed upgrade, recovery, removal, and the loaded drivers' variant and hashes.
+
+### Update QueueCache asks whether to include beta builds
+
+Found by review (stabilization R14). Every pushed branch publishes a test-signed
+pre-release with the shared build counter, and **Update QueueCache** installed the highest
+version among the newest 100 releases, pre-releases included: a test build from any
+development branch replaced a regular master release as soon as its number was higher,
+with no way to stay on regular releases. Only the first page was read, so a run of branch
+builds could hide every regular release. It installed whatever was highest, even the
+version already installed.
+
+**Change, narrow by owner decision (the build after 0.4.932.1):** publication is unchanged;
+branch pre-releases stay available for testing. The updater asks once before downloading:
+**Stable only** (default: regular releases, tag `<version>`, not a pre-release), **Include
+beta builds** (also branch pre-releases, tag `<version>-<branch>`) or **Cancel** (exit 0,
+nothing changed), and shows the version and, for a beta build, its tag. `-Channel Stable` or
+`-Channel IncludeBeta` (passed on by `Update QueueCache.cmd`) chooses without asking; a run
+nobody can answer uses Stable and never waits for input. Drafts, malformed tags and
+releases whose pre-release flag contradicts the tag are skipped; Stable never falls back to
+a beta build; up to five pages are read. The installed version (the setup's uninstall
+entry) is never downgraded: when a beta build newer than the newest stable build is
+installed and Stable is chosen, the updater says that no newer stable build exists and
+changes nothing. When the newest build is already installed it says so; **Reinstall** (or
+`-Reinstall`) repeats it, for example after a failed driver setup. The existing checks
+(one installer asset, exact URL, SHA-256 digest and download hash, installer exit codes)
+are unchanged. Details are in [development](DEVELOPMENT.md#updates).
+
+**Deferred to go-live (owner decision):** publishing regular releases only from approved
+revisions, pinning the release workflow's dependencies, reducing its permissions, signing
+the installer and verifying the expected publisher before the updater launches it
+(rejecting unsigned, wrong-publisher and altered installers). The SHA-256 digest comes from
+the same release, so it detects a damaged download but does not establish who published
+it. Updaters installed before this change still pick the highest version, beta builds
+included, until an update replaces them; setup refreshes changed desktop copies.
+
+**Verification gap:** `build/Test-Updater.ps1` ran on Linux in PowerShell 7.6 (each of 27
+mutations of the updater and its wrapper made it fail), and the real prompt, Cancel,
+`-Channel` and non-interactive runs were checked there in a pseudo-terminal with the
+network blocked. Not yet done: the test in Windows PowerShell 5.1 (Windows CI); the
+wrapper on Windows (double-click: the question, the window kept open after a failure;
+`-Channel` from a script: no pause, exit code returned); and an update on the VM from a
+real release list in both channels, including an installed beta build with Stable chosen
+and Reinstall after a failed driver setup.
 
 ## Verification record
 
