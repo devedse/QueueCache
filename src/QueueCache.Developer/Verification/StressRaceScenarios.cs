@@ -439,7 +439,7 @@ internal static class StressRaceScenarios
             {
                 ConfigurationManager.ApplySteps(new CacheDeviceControl(Device), state, CacheConfiguration.FromState(state) with { BudgetMiB = requested });
             }
-            catch (ConfigurationNotAppliedException refused) when (refused.PreviousSettingsRestored)
+            catch (ConfigurationNotAppliedException refused) when (refused.Outcome == ConfigurationOutcome.Restored)
             {
                 RequireUnchanged(state, "a budget beyond the shared reservation");
                 return;
@@ -458,7 +458,7 @@ internal static class StressRaceScenarios
             {
                 ConfigurationManager.Apply(Target, CacheConfiguration.FromState(before) with { BudgetMiB = budget }, true);
             }
-            catch (ConfigurationNotAppliedException failed) when (failed.PreviousSettingsRestored)
+            catch (ConfigurationNotAppliedException failed) when (failed.Outcome == ConfigurationOutcome.Restored)
             {
                 RequireUnchanged(before, "a resize whose allocation failed");
                 return;

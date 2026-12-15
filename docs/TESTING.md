@@ -45,6 +45,9 @@ inputs by SHA-256 and checks that swapping PDBs fails. See the
 [signing handoff](DEVELOPMENT.md) before sharing a CAB.
 
 Some runner contracts only run on Windows; the cross-platform subset runs on Linux.
+That subset includes the settings-failure contracts: fake drivers that refuse, change
+state and then fail, or stop answering, and the unchanged, restored, changed and
+unknown outcome each must produce; the desktop tests check how the app shows each one.
 To smoke-test the DiskSpd XML parser with a real binary, set `QCACHE_TEST_DISKSPD`
 to either supported DiskSpd first; it creates and deletes one 16 MiB temp file.
 

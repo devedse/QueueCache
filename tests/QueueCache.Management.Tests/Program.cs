@@ -118,6 +118,10 @@ Check(confirmed.Operational && confirmed.RuntimeStatus == "Active", "live routin
 Check(!(confirmed with { Flags = 257 }).Operational, "enabled without routing cannot report Active");
 Check(!(confirmed with { ReservedBytes = 0 }).Operational, "enabled without RAM cannot report Active");
 Check(!(confirmed with { LastError = -1 }).Operational, "enabled but faulted cannot report Active");
+Check((confirmed with { Flags = 256 | 512 }).RuntimeStatus == "Paused" &&
+      (confirmed with { Flags = 256 | 512, DirtyBytes = 4096 }).RuntimeStatus == "Paused, writes pending" &&
+      (confirmed with { Flags = 256 | 512 | 2, LastError = -1, DirtyBytes = 0 }).RuntimeStatus == "Faulted",
+    "a disabled cache that still holds writes is not reported as an empty pause; a faulted one with nothing in RAM is Faulted");
 Check(CacheConfiguration.FromState(confirmed).Options == confirmed.Options, "pause/resume preserves policies");
 Reject(() => WriteCacheState.DecodeReadWrite(rw.AsSpan(0, 287)), "short read/write state");
 BinaryPrimitives.WriteUInt64LittleEndian(rw.AsSpan(208), 9000UL << 20);

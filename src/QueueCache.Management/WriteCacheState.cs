@@ -66,9 +66,10 @@ public sealed record WriteCacheState(uint Flags, int LastError, ulong DeviceByte
     public bool RoutingConfirmed => SupportsReadWrite && (Flags & 512) != 0;
     public bool Operational => Enabled && !Faulted && LastError == 0 && !Removed && !Suspended && !Draining &&
         BudgetBytes > 0 && ReservedBytes > 0 && PayloadCapacity > 0 && (!SupportsReadWrite || RoutingConfirmed);
+    /// <summary>Disabled is not empty: a pause or a failed change can leave writes that are not yet on disk.</summary>
     public string RuntimeStatus => Removed ? "Removed" : Faulted || LastError != 0 ? "Faulted" : Suspended ? "Suspended" :
         Draining ? "Draining" : Operational ? (SupportsReadWrite ? "Active" : "Active (legacy driver)") :
-        Enabled ? "State mismatch" : BudgetBytes > 0 ? "Paused" : "Available";
+        Enabled ? "State mismatch" : DirtyBytes > 0 ? "Paused, writes pending" : BudgetBytes > 0 ? "Paused" : "Available";
     public ulong FreeBytes => PayloadCapacity - Math.Min(PayloadCapacity, DirtyBytes + CleanReadBytes + CleanWriteBytes);
     public double ReadHitPercent => ReadHitBytes + ReadMissBytes == 0 ? 0 : 100.0 * ReadHitBytes / (ReadHitBytes + ReadMissBytes);
     public static WriteCacheState DecodeReadWrite(ReadOnlySpan<byte> data)

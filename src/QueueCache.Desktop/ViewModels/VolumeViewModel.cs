@@ -177,12 +177,17 @@ public sealed partial class VolumeViewModel : ObservableObject
         HasCache = exists;
         IsVolatile = exists && state.UnsafeDefer;
         (Health, StatusText) = Classify(state);
-        Problem = state.Faulted || state.LastError != 0
+        var faulted = state.Faulted || state.LastError != 0;
+        // A failed write or disk flush faults the cache. With nothing left in RAM it is still not "all on disk":
+        // the disk did not confirm the writes it was given.
+        Problem = !faulted ? null : state.DirtyBytes != 0
             ? $"Writes to {Volume.Volume} are failing (error 0x{state.LastError:X8}). The writes not yet on disk are kept in RAM. Check the disk, then retry."
-            : null;
+            : $"The disk reported an error for {Volume.Volume} (error 0x{state.LastError:X8}). No writes wait in RAM, but earlier writes may not be stored safely. Check the disk, then retry.";
         Description = exists ? "" : Volume.HasFileSystem ? "Ready for a cache. Choose how much RAM it may use." : "This volume is not formatted. Format it to add a cache.";
         if (exists && !Volume.HasFileSystem)
             Description = "This volume has no file system: only Flush, Clear read cache and Remove cache are available.";
+        else if (exists && !state.Enabled && !faulted && state.DirtyBytes != 0)
+            Description = "This cache is paused, but writes not yet on disk are still in RAM. Flush writes them to the disk.";
         var saved = !exists && Health == Health.Idle && !state.Removed && Volume.HasFileSystem
             ? monitor.SavedProfile(Volume)?.Configuration : null;
         StartupPending = saved is not null && monitor.Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
@@ -240,7 +245,7 @@ public sealed partial class VolumeViewModel : ObservableObject
             : saved is not null && (StartupPending || Health == Health.Attention) ? $"Saved cache · {Format.Bytes((ulong)saved.BudgetMiB << 20)} · {saved.Preset}"
             : Volume.HasFileSystem ? "No cache" : "Not formatted";
         Headline = !exists ? "" :
-            state.DirtyBytes == 0 ? "All writes on disk" : $"{Format.Bytes(state.DirtyBytes)} not yet on disk";
+            state.DirtyBytes != 0 ? $"{Format.Bytes(state.DirtyBytes)} not yet on disk" : faulted ? "Disk error" : "All writes on disk";
 
         if (rates is null || rates.CountersReset)
             history.Clear();
@@ -335,6 +340,8 @@ public sealed partial class VolumeViewModel : ObservableObject
         state.Draining ? (Health.Attention, "Writing to disk") :
         state.Operational ? (Health.Ok, state.SupportsReadWrite ? "Active" : "Active (legacy driver)") :
         state.Enabled ? (Health.Attention, "State mismatch") :
+        // Disabled is not empty: a pause or failed change can leave writes that are not yet on disk.
+        state.DirtyBytes > 0 ? (Health.Attention, state.RuntimeStatus) :
         state.BudgetBytes > 0 ? (Health.Idle, "Paused") : (Health.Idle, "No cache");
 
     internal static string Describe(VolumeDescription volume) =>

@@ -95,6 +95,10 @@ internal static class DiagnosticContracts
             using var manifestOptions = JsonDocument.Parse(incomplete);
             Reject(() => VerificationRunner.RecoveryOptions(recoverySnapshot, manifestOptions.RootElement, "Q:\\evidence"));
         }
+        // R6: a failed settings change reports what the driver reads back (fakes only, also on Linux).
+#pragma warning disable CA1416 // Pure fake-driver contracts; no native calls.
+        VerificationRunnerTests.SettingsFailureChecks(Check);
+#pragma warning restore CA1416
         var ordering = new OrderingControl(recoveryState);
         ordering.OnSelect = control => { if (control.Modes.Count < 3) throw new System.ComponentModel.Win32Exception(170); };
         ConfigurationManager.SelectWriteOrdering(ordering, 2UL);

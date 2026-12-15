@@ -217,24 +217,6 @@ internal static class VerificationRunnerTests
             "full does not include the volume or TRIM suites (they need a lab disk)");
         Check(VerificationRunner.AllowsSkips("volumes") && VerificationRunner.AllowsSkips("trim-cache") && VerificationRunner.AllowsSkips("trim-file") &&
             !VerificationRunner.AllowsSkips("policies") && !VerificationRunner.AllowsSkips("full"), "only capability-dependent suites may complete with skips");
-        Check(QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", true, "x. The previous settings were restored.",
-            true, true, true, true, true, true).Result == "PASS", "settings rollback accepts a verified restore");
-        foreach (var bad in new Action[]
-        {
-            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", null, null, true, true, true, true, true, true),
-            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", false, "not restored", true, true, true, true, true, true),
-            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", true, "The previous settings were restored.", true, false, true, true, true, true),
-            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", true, "The previous settings were restored.", true, true, true, true, false, true),
-            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", true, "The previous settings were restored.", true, true, true, true, true, false)
-        })
-        {
-            try
-            {
-                bad();
-                Check(false, "settings rollback rejects an unarmed fault, a false restore claim, lost data or a stuck fault");
-            }
-            catch (IOException) { }
-        }
         Check(QueueCache.Operations.CacheScenarios.VerifyReadMissIsolation("r", 16 << 20, 0, 16UL << 20, 4096, 9).Result == "PASS",
             "read-miss isolation accepts kept misses that match the file");
         foreach (var bad in new Action[]
@@ -1500,7 +1482,6 @@ internal static class VerificationRunnerTests
         Check(VerificationWorker.RestorationMismatches(original with { State = healthy with { Options = originalOptions } },
             drained, healthy with { Options = originalOptions with { } }, "[]", 0).Count == 0,
             "restoration compares option values rather than object identity");
-        ApplyRollbackChecks(healthy, Check);
         var reads = 0;
         var settled = QueueCache.Operations.ConfigurationManager.WaitForHealthyState(
             () => ++reads < 3 ? draining : healthy, healthy);
@@ -2291,27 +2272,45 @@ internal static class VerificationRunnerTests
         return 0;
     }
 
+    /// <summary>Models the driver's control contract: a faulted cache refuses changes, and a barrier that
+    /// disables (Disable, Release) clears Enabled first and then returns the fault, keeping its writes.</summary>
     private sealed class FakeCacheControl(QueueCache.Management.WriteCacheState state) : QueueCache.Operations.ICacheControl
     {
         public QueueCache.Management.WriteCacheState State = state;
         public readonly List<string> Calls = [];
         public Func<QueueCache.Management.WriteCacheAction, ulong, bool> Fails = (_, _) => false;
+        /// <summary>What the driver had already changed when a failing action returns its error.</summary>
+        public Func<QueueCache.Management.WriteCacheState, QueueCache.Management.WriteCacheState>? ChangedBeforeFailure;
+        public bool ReadFailsAfterFailure, ReadFails;
         public bool? Ordering = false;
         public int OrderingBusy; // ERROR_BUSY refusals before an ordering change succeeds.
-        public QueueCache.Management.WriteCacheState GetWriteCacheState() => State;
-        public bool? ReadWriteOrdering() => Ordering;
+        public QueueCache.Management.WriteCacheState GetWriteCacheState() =>
+            ReadFails ? throw new IOException("state query failed") : State;
+        public bool? ReadWriteOrdering() => ReadFails ? throw new IOException("diagnostics query failed") : Ordering;
         public void SetOptions(QueueCache.Management.CacheOptions options)
         {
             Calls.Add("Options");
+            if (State.LastError != 0) throw new IOException("options refused: faulted");
             State = State with { Options = options };
         }
         public void Control(QueueCache.Management.WriteCacheAction action, ulong budgetBytes = 0, ulong value = 0)
         {
             Calls.Add(action.ToString());
+            if (State.LastError != 0)
+            {
+                if (action is QueueCache.Management.WriteCacheAction.Disable or QueueCache.Management.WriteCacheAction.Release)
+                    State = State with { Flags = State.Flags & ~1u };
+                throw new IOException($"{action} failed: 0x{State.LastError:X8}");
+            }
             if (action == QueueCache.Management.WriteCacheAction.Configure)
                 State = State with { BudgetBytes = 0, ReservedBytes = 0, PayloadCapacity = 0 }; // Old memory freed first.
             if (Fails(action, budgetBytes))
+            {
+                if (ChangedBeforeFailure is not null)
+                    State = ChangedBeforeFailure(State);
+                ReadFails |= ReadFailsAfterFailure;
                 throw new IOException($"{action} failed");
+            }
             if (action == QueueCache.Management.WriteCacheAction.FlushOrder)
             {
                 if (State.Enabled) throw new System.ComponentModel.Win32Exception(170);
@@ -2331,6 +2330,34 @@ internal static class VerificationRunnerTests
         }
     }
 
+    /// <summary>R6 settings-failure contracts; host-only fakes, run from <see cref="DiagnosticContracts"/> so
+    /// that they also run on Linux.</summary>
+    internal static void SettingsFailureChecks(Action<bool, string> Check)
+    {
+        const QueueCache.Operations.ConfigurationOutcome Restored = QueueCache.Operations.ConfigurationOutcome.Restored;
+        Check(QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", Restored, "x. The previous settings were restored.",
+            true, true, true, true, true, true).Result == "PASS", "settings rollback accepts a verified restore");
+        foreach (var bad in new Action[]
+        {
+            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", null, null, true, true, true, true, true, true),
+            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", QueueCache.Operations.ConfigurationOutcome.Changed, "not restored", true, true, true, true, true, true),
+            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", QueueCache.Operations.ConfigurationOutcome.Unchanged, "The previous settings were restored.", true, true, true, true, true, true),
+            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", QueueCache.Operations.ConfigurationOutcome.Unknown, "The previous settings were restored.", true, true, true, true, true, true),
+            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", Restored, "The previous settings were restored.", true, false, true, true, true, true),
+            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", Restored, "The previous settings were restored.", true, true, true, true, false, true),
+            () => QueueCache.Operations.CacheScenarios.VerifySettingsRollback("s", Restored, "The previous settings were restored.", true, true, true, true, true, false)
+        })
+        {
+            try
+            {
+                bad();
+                Check(false, "settings rollback rejects an unarmed fault, a false restore claim, lost data or a stuck fault");
+            }
+            catch (IOException) { }
+        }
+        ApplyRollbackChecks(new QueueCache.Management.WriteCacheState(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), Check);
+    }
+
     private static void ApplyRollbackChecks(QueueCache.Management.WriteCacheState healthy, Action<bool, string> Check)
     {
         const ulong MiB = 1 << 20;
@@ -2348,55 +2375,129 @@ internal static class VerificationRunnerTests
         Check(applied.BudgetBytes == 2048 * MiB && !applied.UnsafeDefer && applied.Enabled && applied.Options == bigger.Options,
             "a settings change applies completely");
 
+        static QueueCache.Operations.ConfigurationNotAppliedException NotApplied(FakeCacheControl device,
+            QueueCache.Management.WriteCacheState before, QueueCache.Operations.CacheConfiguration requested)
+        {
+            try
+            {
+                QueueCache.Operations.ConfigurationManager.ApplySteps(device, before, requested, settleTimeout: TimeSpan.Zero);
+            }
+            catch (QueueCache.Operations.ConfigurationNotAppliedException failure)
+            {
+                return failure;
+            }
+            throw new Exception("A failed settings change was reported as applied.");
+        }
+        const QueueCache.Management.WriteCacheAction Disable = QueueCache.Management.WriteCacheAction.Disable;
+        string[] untouched = ["Retry", "Release", "Enable", "FlushPolicy", "Options", "Configure", "FlushOrder"];
+        bool OnlyDisabled(FakeCacheControl device) => device.Calls.SequenceEqual(["Disable"]) && !device.Calls.Intersect(untouched).Any();
+
+        // R6: the readback after a failure, not the request, decides what is reported.
         fake = new FakeCacheControl(active) { Fails = (action, budget) => action == QueueCache.Management.WriteCacheAction.Configure && budget == 2048 * MiB };
-        try
-        {
-            QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, bigger, settleTimeout: TimeSpan.Zero);
-            throw new Exception("A failed resize was reported as applied.");
-        }
-        catch (QueueCache.Operations.ConfigurationNotAppliedException failure)
-        {
-            Check(failure.PreviousSettingsRestored && failure.Message.Contains("previous settings were restored") &&
-                fake.State.Enabled && fake.State.BudgetBytes == 1024 * MiB && fake.State.UnsafeDefer &&
-                fake.State.Options == active.Options, "a failed resize restores the previous size, preset, options and state");
-        }
+        var failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Restored && failure.Message.Contains("previous settings were restored") &&
+            failure.Message.Contains("driver confirms them: enabled 1024 MiB Fast cache (Active") && failure.Observed == fake.State &&
+            failure.RollbackFailure is null && failure.ReadbackFailure is null && failure.InnerException?.Message == "Configure failed" &&
+            fake.State.Enabled && fake.State.BudgetBytes == 1024 * MiB && fake.State.UnsafeDefer &&
+            fake.State.Options == active.Options, "a failed resize restores the previous size, preset, options and state, confirmed by readback");
 
         fake = new FakeCacheControl(active) { Fails = (action, _) => action == QueueCache.Management.WriteCacheAction.Configure };
-        try
-        {
-            QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, bigger, settleTimeout: TimeSpan.Zero);
-            throw new Exception("A failed resize with a failed rollback was reported as applied.");
-        }
-        catch (QueueCache.Operations.ConfigurationNotAppliedException failure)
-        {
-            Check(!failure.PreviousSettingsRestored && failure.Message.Contains("could not be restored") &&
-                failure.Message.Contains("The cache is now: disabled, 0 MiB"), "a failed rollback states exactly what is left");
-        }
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Changed && failure.Message.Contains("could not be restored") &&
+            failure.Message.Contains("The cache is now: disabled 0 MiB") && failure.RollbackFailure?.Message == "Configure failed" &&
+            failure.InnerException?.Message == "Configure failed" && failure.Findings.Contains("disabled (was enabled)") &&
+            !failure.Message.Contains("were restored"), "a failed rollback is Changed and states exactly what is left");
 
-        fake = new FakeCacheControl(active) { Fails = (action, _) => action == QueueCache.Management.WriteCacheAction.Disable };
-        try
+        fake = new FakeCacheControl(active) { Fails = (action, _) => action == QueueCache.Management.WriteCacheAction.Configure, ReadFailsAfterFailure = true };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Unknown && failure.Observed is null &&
+            failure.InnerException?.Message == "Configure failed" && failure.RollbackFailure is not null && failure.ReadbackFailure is not null &&
+            failure.Message.Contains("cannot confirm") && failure.Message.Contains("Refresh"),
+            "a failed rollback whose readback also fails keeps all three errors and claims nothing");
+
+        fake = new FakeCacheControl(active) { Fails = (action, _) => action == Disable };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Unchanged && OnlyDisabled(fake) && fake.State == active &&
+            failure.Observed == active && failure.Message.Contains("driver confirms that its settings are unchanged: enabled 1024 MiB Fast cache"),
+            "a Disable refused before the driver changed anything is confirmed unchanged by readback");
+
+        var drainWriteFailed = unchecked((int)0xC0000185);
+        fake = new FakeCacheControl(active)
         {
-            QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, bigger, settleTimeout: TimeSpan.Zero);
-            throw new Exception("A failed drain was reported as applied.");
-        }
-        catch (QueueCache.Operations.ConfigurationNotAppliedException failure)
+            Fails = (action, _) => action == Disable,
+            ChangedBeforeFailure = s => s with { Flags = (s.Flags & ~1u) | 2u, LastError = drainWriteFailed, Errors = s.Errors + 1, DirtyBytes = 8 * MiB }
+        };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Changed && OnlyDisabled(fake) &&
+            failure.Observed is { Enabled: false, Faulted: true, DirtyBytes: 8 * MiB } &&
+            failure.Message.Contains("disabled 1024 MiB Fast cache (Faulted, error 0xC0000185); 8,388,608 bytes not yet on disk kept in RAM") &&
+            failure.Message.Contains("Retry") && failure.Message.Contains("Nothing was retried, no writes were discarded") &&
+            !failure.Message.Contains("unchanged") && !failure.Message.Contains("were restored"),
+            "Disable that cleared Enabled and then failed a drain write reports disabled, faulted, with the retained bytes; nothing retried or released");
+
+        fake = new FakeCacheControl(active)
         {
-            Check(failure.PreviousSettingsRestored && fake.Calls.SequenceEqual(["Disable"]) && fake.State == active,
-                "a cache that cannot be emptied is left untouched");
-        }
+            Fails = (action, _) => action == Disable,
+            ChangedBeforeFailure = s => s with { Flags = (s.Flags & ~1u) | 2u, LastError = drainWriteFailed, Errors = s.Errors + 1, DirtyBytes = 0 }
+        };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Changed && OnlyDisabled(fake) &&
+            failure.Message.Contains("no writes waiting in RAM") && failure.Message.Contains("may not be stored safely") &&
+            failure.Findings.Contains("disabled (was enabled)") && failure.Findings.Any(f => f.StartsWith("error 0xC0000185")),
+            "a lower flush that failed after every write drained is Changed (disabled, faulted), never safe or unchanged");
+
+        fake = new FakeCacheControl(active) { Fails = (action, _) => action == Disable, ReadFailsAfterFailure = true };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Unknown && OnlyDisabled(fake) && failure.Observed is null &&
+            failure.ReadbackFailure?.Message == "state query failed" && failure.InnerException?.Message == "Disable failed" &&
+            failure.Message.Contains("cannot confirm") && !failure.Message.Contains("unchanged"),
+            "a failed readback is Unknown and keeps the original and readback errors separately");
+
+        fake = new FakeCacheControl(active) { Fails = (action, _) => action == Disable, ChangedBeforeFailure = s => s with { Instance = s.Instance + 1 } };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Unknown && failure.Findings.Single().StartsWith("another cache instance answered") &&
+            failure.Message.Contains("Last reading: enabled"), "another cache instance is Unknown even with the same settings");
+        fake = new FakeCacheControl(active) { Fails = (action, _) => action == Disable, ChangedBeforeFailure = s => s with { Generation = s.Generation + 1 } };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Unknown && failure.Findings.Single().Contains("generation changed"),
+            "a changed configuration generation cannot be reported as unchanged");
+        fake = new FakeCacheControl(active) { Fails = (action, _) => action == Disable, ChangedBeforeFailure = s => s with { DeviceBytes = s.DeviceBytes + 4096 } };
+        Check(NotApplied(fake, active, bigger).Outcome == QueueCache.Operations.ConfigurationOutcome.Unknown, "a changed volume size is Unknown");
+
+        // A fault while the new settings start: the rollback stops at the driver's refusal and never re-enables,
+        // retries or releases the faulted cache to restore the old picture.
+        fake = new FakeCacheControl(active)
+        {
+            Fails = (action, _) => action == QueueCache.Management.WriteCacheAction.Enable,
+            ChangedBeforeFailure = s => s with { Flags = s.Flags | 1u | 2u, LastError = drainWriteFailed, Errors = s.Errors + 1, DirtyBytes = 4 * MiB }
+        };
+        failure = NotApplied(fake, active, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Changed && failure.RollbackFailure is not null &&
+            fake.Calls.Count(c => c == "Enable") == 1 && fake.Calls[^1] == "Disable" && !fake.Calls.Contains("Retry") && !fake.Calls.Contains("Release") &&
+            failure.Observed is { Enabled: false, Faulted: true, DirtyBytes: 4 * MiB } && failure.Message.Contains("4,194,304 bytes not yet on disk"),
+            "a fault during the change leaves the retained writes in RAM and reports them; the rollback does not re-enable");
 
         var unconfigured = healthy with { Options = new QueueCache.Management.CacheOptions() };
         fake = new FakeCacheControl(unconfigured) { Fails = (action, _) => action == QueueCache.Management.WriteCacheAction.Enable };
-        try
-        {
-            QueueCache.Operations.ConfigurationManager.ApplySteps(fake, unconfigured, bigger, settleTimeout: TimeSpan.Zero);
-            throw new Exception("A failed enable was reported as applied.");
-        }
-        catch (QueueCache.Operations.ConfigurationNotAppliedException failure)
-        {
-            Check(failure.PreviousSettingsRestored && fake.State.BudgetBytes == 0 && !fake.State.Enabled &&
-                fake.Calls.Contains("Release"), "rolling back to 'never configured' releases the new memory");
-        }
+        failure = NotApplied(fake, unconfigured, bigger);
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Restored && fake.State.BudgetBytes == 0 && !fake.State.Enabled &&
+            fake.Calls.Contains("Release"), "rolling back to 'never configured' releases the new memory");
+
+        var initial = active with { Generation = 5, Instance = 9 };
+        var previous = QueueCache.Operations.CacheConfiguration.FromState(initial) with { WriteOrdering = false };
+        Check(QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Generation = 8 }, false, null, false, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Restored &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Generation = 8 }, false, null, false, true).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Unknown &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial, null, new IOException("x"), true, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Unknown &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial, true, null, true, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Changed &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Flags = initial.Flags | 8u }, false, null, true, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Unchanged &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Errors = 1 }, false, null, true, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Changed,
+            "restored needs a completed rollback and a matching readback; a partial readback, other ordering or a new error is not restored; a running flush is activity");
 
         // Write ordering (#13): set while disabled, verified, retried while briefly busy, restored on rollback.
         var ordered = new QueueCache.Operations.CacheConfiguration(1024) { Options = active.Options, WriteOrdering = true };
@@ -2409,16 +2510,9 @@ internal static class VerificationRunnerTests
         QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, ordered with { WriteOrdering = null, BudgetMiB = 2048 }, settleTimeout: TimeSpan.Zero);
         Check(fake.Ordering == true && !fake.Calls.Contains("FlushOrder"), "a configuration without an ordering choice keeps the driver's mode");
         fake = new FakeCacheControl(active) { Fails = (action, budget) => action == QueueCache.Management.WriteCacheAction.Configure && budget == 2048 * MiB };
-        try
-        {
-            QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, ordered with { BudgetMiB = 2048 }, settleTimeout: TimeSpan.Zero);
-            throw new Exception("A failed resize with ordering was reported as applied.");
-        }
-        catch (QueueCache.Operations.ConfigurationNotAppliedException failure)
-        {
-            Check(failure.PreviousSettingsRestored && fake.Ordering == false && fake.State.BudgetBytes == 1024 * MiB,
-                "a failed change restores the previous write ordering");
-        }
+        failure = NotApplied(fake, active, ordered with { BudgetMiB = 2048 });
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Restored && fake.Ordering == false && fake.State.BudgetBytes == 1024 * MiB &&
+            failure.ObservedWriteOrdering == false, "a failed change restores the previous write ordering, confirmed by readback");
         fake = new FakeCacheControl(active) { Ordering = null };
         applied = QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, ordered with { WriteOrdering = false, BudgetMiB = 2048 }, settleTimeout: TimeSpan.Zero);
         Check(applied.BudgetBytes == 2048 * MiB && !fake.Calls.Contains("FlushOrder"), "a driver without ordering counts as off and gets no ordering command");

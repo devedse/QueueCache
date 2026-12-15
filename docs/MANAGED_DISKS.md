@@ -239,10 +239,14 @@ attempts. A missing measurement is unavailable, never an implied zero.
 
 Ordinary cache configuration/pause/removal commands refuse volumes owned by a
 managed resource. Use its managed cache settings so runtime and remembered
-configuration stay together. Explicit Flush remains available. Read-only broker
-inventory/capability observations have a five-second response deadline; image
-inspection has thirty seconds. Missing state disables actions and counters.
-Mutations still await the real terminal outcome after cancellation.
+configuration stay together. On a running disk, `disk cache` remembers new settings
+only after the cache applied them; a failed change keeps the remembered settings, and
+its error states what the cache driver reports (unchanged, restored, changed or
+unknown), as for [ordinary caches](DEVELOPMENT.md#operator-commands). Explicit Flush
+remains available. Read-only broker inventory/capability observations have a
+five-second response deadline; image inspection has thirty seconds. Missing state
+disables actions and counters. Mutations still await the real terminal outcome after
+cancellation.
 
 Physical discovery is `qcache disk physical-list`. Existing `disk eject <volume>`
 remains the Windows physical-device eject workflow. Managed Stop is a separate

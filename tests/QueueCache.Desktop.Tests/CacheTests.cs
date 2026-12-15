@@ -1,5 +1,6 @@
 using QueueCache.Desktop.Services;
 using QueueCache.Desktop.ViewModels;
+using QueueCache.Management;
 using QueueCache.Operations;
 using QueueCache.Operations.ManagedDisks;
 using static Test;
@@ -143,8 +144,90 @@ internal static class CacheTests
             "a live cache immediately replaces the pending state before the next service poll");
     }
 
+    /// <summary>R6: after a failed change the notice states what the driver read back, its severity follows
+    /// the outcome, and the sample taken right after shows the same driver state, never a safe, empty cache.</summary>
+    private static void FailedChangeShowsDriverState()
+    {
+        var volumes = new VolumeFixture();
+        var dialogs = new FakeDialogs();
+        var now = DateTimeOffset.UtcNow;
+        var monitor = new DashboardMonitor(volumes, new DiskFixture(), dialogs, clock: () => now, availableRam: () => 8UL << 30,
+            usedLetters: () => new HashSet<char>());
+        Settle(monitor.RefreshAsync());
+        var q = monitor.Volumes.Single(v => v.Volume.Volume == "Q:");
+        var active = volumes.State;
+        ConfigurationNotAppliedException Failure(ConfigurationOutcome outcome, WriteCacheState? observed, string message) =>
+            new(message, new IOException("The request could not be performed because of an I/O device error."), outcome, observed);
+
+        // Disable cleared Enabled, then a drain write failed: disabled, faulted, 8 MiB still only in RAM.
+        var drainFailed = active with
+        {
+            Flags = (active.Flags & ~1u) | 2u, LastError = unchecked((int)0xC0000185), Errors = 1, DirtyBytes = 8UL << 20, InFlightBytes = 0
+        };
+        volumes.State = drainFailed;
+        volumes.ChangeFailure = Failure(ConfigurationOutcome.Changed, drainFailed,
+            "The new settings were not applied: the cache could not be emptied first. The cache is now: disabled, faulted, 8,388,608 bytes not yet on disk kept in RAM.");
+        Settle(q.TogglePauseCommand.ExecuteAsync(null));
+        Check(q.NoticeSeverity == NoticeSeverity.Error && q.NoticeText == volumes.ChangeFailure.Message && q.Health == Health.Error &&
+              q.StatusText == "Error" && q.Headline == "8 MiB not yet on disk" && q.Problem?.Contains("kept in RAM") == true &&
+              q.CanRetry && q.PauseText == "Resume" && monitor.OverallHealth == Health.Error,
+            "a pause that left the cache disabled and faulted with writes in RAM says so, and the next sample shows the same state");
+
+        // The lower flush failed after every write drained: nothing waits in RAM, but it is not "all on disk".
+        var flushFailed = drainFailed with { DirtyBytes = 0 };
+        volumes.State = flushFailed;
+        volumes.ChangeFailure = Failure(ConfigurationOutcome.Changed, flushFailed, "The cache is now: disabled, faulted, no writes waiting in RAM.");
+        Settle(q.TogglePauseCommand.ExecuteAsync(null));
+        Check(q.NoticeSeverity == NoticeSeverity.Error && q.Health == Health.Error && q.Headline == "Disk error" &&
+              q.Problem?.Contains("may not be stored safely") == true,
+            "a failed disk flush with nothing left in RAM is an error, never \"All writes on disk\"");
+
+        // Disabled and healthy while writes are still in RAM: not shown as a safely paused cache.
+        volumes.ChangeFailure = null;
+        volumes.State = active with { Flags = active.Flags & ~1u, DirtyBytes = 8UL << 20 };
+        Settle(monitor.SampleVolumeAsync(q));
+        Check(q.StatusText == "Paused, writes pending" && q.Health == Health.Attention && q.Headline == "8 MiB not yet on disk" &&
+              q.Description.Contains("not yet on disk") && q.CanFlush,
+            "a disabled cache that still holds writes says they are not yet on disk and offers Flush");
+        volumes.State = active with { Flags = active.Flags & ~1u, DirtyBytes = 0 };
+        Settle(monitor.SampleVolumeAsync(q));
+        Check(q.StatusText == "Paused" && q.Health == Health.Idle && q.Headline == "All writes on disk", "an empty, healthy paused cache stays Paused");
+
+        // Confirmed unchanged or restored: a warning, and the cache shows as it runs.
+        volumes.State = active;
+        volumes.ChangeFailure = Failure(ConfigurationOutcome.Unchanged, active, "The driver confirms that its settings are unchanged: enabled, 4096 MiB Fast.");
+        Settle(q.TogglePauseCommand.ExecuteAsync(null));
+        Check(q.NoticeSeverity == NoticeSeverity.Warning && q.NoticeText!.Contains("unchanged") && q.StatusText == "Active" && q.Health == Health.Ok,
+            "a change the driver confirms it never made is a warning on a cache that stays Active");
+        volumes.ChangeFailure = Failure(ConfigurationOutcome.Restored, active, "The previous settings were restored, and the driver confirms them: enabled, 4096 MiB Fast.");
+        dialogs.EditCache = editor => editor.Result();
+        Settle(q.EditCacheCommand.ExecuteAsync(null));
+        Check(q.NoticeSeverity == NoticeSeverity.Warning && q.NoticeText!.Contains("restored") && volumes.Saves == 0 && q.StatusText == "Active",
+            "a restored change is a warning and nothing is saved");
+
+        // Unknown: the readback failed and the driver still does not answer. No state is shown as live and the
+        // volume list is rediscovered at the next update.
+        volumes.ChangeFailure = Failure(ConfigurationOutcome.Unknown, null, "QueueCache cannot confirm the cache's state. Refresh its status before changing it again.");
+        volumes.ReadFailure = new IOException("The device is not ready.");
+        Check(monitor.NextInventory > now, "discovery is not yet due");
+        Settle(q.TogglePauseCommand.ExecuteAsync(null));
+        Check(q.NoticeSeverity == NoticeSeverity.Error && q.NoticeText!.Contains("Refresh") && q.StatusText == "Not connected" &&
+              q.Health == Health.Unknown && !q.HasCache && monitor.NextInventory == DateTimeOffset.MinValue,
+            "an unknown outcome shows no state as live and schedules a refresh");
+        volumes.ReadFailure = null;
+        volumes.ChangeFailure = null;
+        Settle(monitor.SampleVolumeAsync(q));
+        Check(q.StatusText == "Active" && q.NoticeText!.Contains("Refresh"), "the next answer from the driver replaces the unknown state");
+        Check(DashboardMonitor.NotAppliedSeverity(ConfigurationOutcome.Unchanged) == NoticeSeverity.Warning &&
+              DashboardMonitor.NotAppliedSeverity(ConfigurationOutcome.Restored) == NoticeSeverity.Warning &&
+              DashboardMonitor.NotAppliedSeverity(ConfigurationOutcome.Changed) == NoticeSeverity.Error &&
+              DashboardMonitor.NotAppliedSeverity(ConfigurationOutcome.Unknown) == NoticeSeverity.Error,
+            "only a change the driver confirms it did not make, or undid, is a warning");
+    }
+
     public static void Run()
     {
+        FailedChangeShowsDriverState();
         DelayedStartup();
         StartupRestoreStatus();
         MapLifecycle();

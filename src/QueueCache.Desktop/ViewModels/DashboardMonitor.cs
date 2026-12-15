@@ -472,6 +472,13 @@ public sealed partial class DashboardMonitor : ObservableObject
         {
             volume.Notify("Cancelled. The cache keeps running.", NoticeSeverity.Informational);
         }
+        catch (ConfigurationNotAppliedException ex)
+        {
+            // The message states what the driver reported after the failure; the sample below shows the same driver.
+            volume.Notify(ex.Message, NotAppliedSeverity(ex.Outcome));
+            if (ex.Outcome == ConfigurationOutcome.Unknown)
+                NextInventory = DateTimeOffset.MinValue; // Possibly another volume or cache instance: rediscover.
+        }
         catch (Exception ex)
         {
             volume.Notify(ex.Message, NoticeSeverity.Error);
@@ -483,6 +490,11 @@ public sealed partial class DashboardMonitor : ObservableObject
                 await SampleVolumeAsync(volume);
         }
     }
+
+    /// <summary>A change the driver confirms it did not make, or undid, is a warning; a cache left in another
+    /// state, or one whose state cannot be confirmed, is an error.</summary>
+    internal static NoticeSeverity NotAppliedSeverity(ConfigurationOutcome outcome) =>
+        outcome is ConfigurationOutcome.Unchanged or ConfigurationOutcome.Restored ? NoticeSeverity.Warning : NoticeSeverity.Error;
 
     internal Task RunAsync(VolumeViewModel volume, string operation, Func<Task> action, string? done = null) =>
         RunAsync(volume, operation, async () => { await action(); return done; });

@@ -434,7 +434,7 @@ public static class CacheScenarios
             WriteCacheState? applied = null;
             if (failure is not null)
                 applied = ConfigurationManager.Apply(target, requested, true);
-            results.Add(VerifySettingsRollback(label, failure?.PreviousSettingsRestored, failure?.Message,
+            results.Add(VerifySettingsRollback(label, failure?.Outcome, failure?.Message,
                 restored.Enabled && restored.Operational && restored.LastError == 0,
                 restored.BudgetBytes == 64UL << 20, restored.UnsafeDefer, restored.Options == previous.Options,
                 dataMatches, applied is { } state && state.BudgetBytes == 128UL << 20 && !state.UnsafeDefer));
@@ -442,13 +442,14 @@ public static class CacheScenarios
         ConfigurationManager.Apply(target, previous, true);
     }
 
-    internal static CheckResult VerifySettingsRollback(string label, bool? restored, string? message, bool healthy,
+    /// <param name="outcome">What the failed change reported after reading the driver back; null if it succeeded.</param>
+    internal static CheckResult VerifySettingsRollback(string label, ConfigurationOutcome? outcome, string? message, bool healthy,
         bool previousSize, bool previousFast, bool previousOptions, bool dataMatches, bool appliedAfterwards)
     {
-        if (restored is null)
+        if (outcome is null)
             throw new IOException($"{label}: the settings change succeeded although the allocation fault was armed");
-        if (restored != true || message?.Contains("previous settings were restored", StringComparison.Ordinal) != true)
-            throw new IOException($"{label}: the failure did not report restored settings: {message}");
+        if (outcome != ConfigurationOutcome.Restored || message?.Contains("previous settings were restored", StringComparison.Ordinal) != true)
+            throw new IOException($"{label}: the failure did not report restored settings ({outcome}): {message}");
         if (!healthy || !previousSize || !previousFast || !previousOptions)
             throw new IOException(FormattableString.Invariant(
                 $"{label}: reported restored, but the driver is not: healthy {healthy}, 64 MiB {previousSize}, Fast {previousFast}, options {previousOptions}"));

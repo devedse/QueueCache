@@ -113,6 +113,10 @@ internal sealed class VolumeFixture : ICacheTaskService
     public CacheLayoutMap? Map;
     public CacheConfiguration? Saved;
     public bool? LastAddOnly;
+    /// <summary>Thrown by Save and Pause/Resume, as the management library does when a change fails.</summary>
+    public Exception? ChangeFailure;
+    /// <summary>Thrown by Q:'s state reads: the driver does not answer.</summary>
+    public Exception? ReadFailure;
 
     public Task<IReadOnlyList<VolumeDescription>> ListAsync()
     {
@@ -148,6 +152,8 @@ internal sealed class VolumeFixture : ICacheTaskService
             BlockedReads++;
             return PendingSystem.Task;
         }
+        if (volume.Volume == "Q:" && ReadFailure is not null)
+            return Task.FromException<WriteCacheState>(ReadFailure);
         if (volume.Volume == "Q:")
             DataReads++;
         if (volume.Volume == "S:" && FaultStick)
@@ -162,6 +168,8 @@ internal sealed class VolumeFixture : ICacheTaskService
     public bool IsPersistent(VolumeDescription volume) => true;
     public Task SetEnabledAsync(VolumeDescription volume, bool enabled, bool persistent)
     {
+        if (ChangeFailure is not null)
+            return Task.FromException(ChangeFailure);
         if (!enabled)
             Pauses++;
         return Task.CompletedTask;
@@ -188,6 +196,8 @@ internal sealed class VolumeFixture : ICacheTaskService
     }
     public Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress, bool addOnly)
     {
+        if (ChangeFailure is not null)
+            return Task.FromException(ChangeFailure);
         LastAddOnly = addOnly;
         Saves++;
         Saved = configuration;

@@ -118,6 +118,15 @@ removes the saved profile unless `--runtime-only` is used. Pause drains while
 preserving the task; Remove drains, releases RAM and removes its saved profile.
 Files are never deleted by task removal.
 
+The driver, not the saved profile, decides what is live. A saved profile changes only
+after a change succeeded. When Apply, Pause or Resume fails, management reads the same
+cache back under the same configuration lock and the error states whether the driver
+confirms its settings **unchanged** or **restored**, reports them **changed** (with the
+cache's state: enabled or not, fault code, bytes not yet on disk) or the state is
+**unknown** (readback failed or another cache instance answered). Nothing is retried or
+discarded to restore the earlier picture; a faulted cache keeps its writes in RAM until
+Retry (`ConfigurationNotAppliedException`, [known issues](KNOWN_ISSUES.md#a-failed-settings-change-reports-what-the-driver-reads-back)).
+
 The desktop uses the same management library and shows one card per volume,
 grouped under its disk. Selecting Fast in its task editor is
 the explicit volatility acknowledgement. Closing the desktop does not stop the
@@ -355,7 +364,12 @@ writes and belong to `qcache developer verify`.
   When a choice loses data, Cancel is the default button.
 - A confirmation that discards data carries the generation that was displayed, so
   the service refuses it if the disk changed meanwhile.
-- Results and errors appear on the item the action ran on, as an info bar.
+- Results and errors appear on the item the action ran on, as an info bar. A failed
+  settings change shows what the driver read back (a warning when it confirms the
+  settings unchanged or restored, an error otherwise), and the volume is sampled again
+  at once. A paused cache that still holds writes reads **Paused, writes pending** (as in
+  `qcache volume list`), and a faulted one with nothing in RAM **Disk error**, never
+  "All writes on disk".
 - Settings dialogs show the few choices most people make; tuning sits in a
   collapsed **Advanced** section. New caches default to Fast.
 - Every color is a theme resource with a light and a dark value. The chart and

@@ -74,15 +74,48 @@ internal sealed class CacheDeviceControl(CacheDevice device) : ICacheControl
     public bool? ReadWriteOrdering() => device.GetDiagnostics().FlushOrder is { } order ? order.Mode != 0 : null;
 }
 
-/// <summary>A settings change failed; the previous settings were restored (or, if not, why).</summary>
-public sealed class ConfigurationNotAppliedException(string message, Exception inner, bool restored)
-    : IOException(message, inner)
+/// <summary>What the driver reports after a settings change failed. Only a readback of the same cache instance
+/// can confirm the previous settings; a failed readback or another instance never does.</summary>
+public enum ConfigurationOutcome
 {
-    public bool PreviousSettingsRestored { get; } = restored;
+    /// <summary>The change failed before the driver changed anything: the same cache reports its previous
+    /// settings, health, error count and configuration generation.</summary>
+    Unchanged,
+    /// <summary>The change failed after the driver changed state; the previous settings were applied again and
+    /// the same cache reports them, healthy, with its previous error count.</summary>
+    Restored,
+    /// <summary>The same cache reports other settings or health than before, for example disabled, faulted, or
+    /// disabled while writes not yet on disk stay in RAM.</summary>
+    Changed,
+    /// <summary>The state could not be read back, another cache instance or disk size answered, or the readback
+    /// cannot be attributed to this change. Nothing is claimed.</summary>
+    Unknown
+}
+
+/// <summary>A settings change failed. The driver decides what is live: <see cref="Outcome"/> and
+/// <see cref="Observed"/> come from reading the same device back after the failure, inside the same
+/// configuration transaction. The original failure is <see cref="Exception.InnerException"/>; a failed
+/// restore and a failed readback are kept separately.</summary>
+public sealed class ConfigurationNotAppliedException(string message, Exception failure, ConfigurationOutcome outcome,
+    WriteCacheState? observed = null, bool? observedWriteOrdering = null, Exception? rollbackFailure = null,
+    Exception? readbackFailure = null, IReadOnlyList<string>? findings = null)
+    : IOException(message, failure)
+{
+    public ConfigurationOutcome Outcome { get; } = outcome;
+    /// <summary>The driver's state read after the failure; null when it could not be read.</summary>
+    public WriteCacheState? Observed { get; } = observed;
+    /// <summary>The driver's write ordering read after the failure; null when unreported or unreadable.</summary>
+    public bool? ObservedWriteOrdering { get; } = observedWriteOrdering;
+    /// <summary>Why restoring the previous settings failed; null when none was attempted or it completed.</summary>
+    public Exception? RollbackFailure { get; } = rollbackFailure;
+    /// <summary>Why reading the state back failed (<see cref="Observed"/> may then be partial or null).</summary>
+    public Exception? ReadbackFailure { get; } = readbackFailure;
+    /// <summary>What differs from the state before the change, or why the state is unknown.</summary>
+    public IReadOnlyList<string> Findings { get; } = findings ?? [];
 }
 
 /// <summary>Both frontends use this orchestrator. A change applies completely or the previous settings are
-/// restored; if even that fails the error says exactly what state the cache was left in.</summary>
+/// restored. Every failure is read back from the driver, and the error states what it reports.</summary>
 [SupportedOSPlatform("windows")]
 public static class ConfigurationManager
 {
@@ -179,9 +212,15 @@ public static class ConfigurationManager
             throw new NotSupportedException("Update QueueCache to use write ordering on this drive.");
     }
 
+    /// <summary>Runs under the caller's configuration transaction (<see cref="ConfigurationGate"/>). Any failure
+    /// is followed by a readback of the same device, compared with <paramref name="state"/>, the snapshot taken
+    /// before any change; see <see cref="ConfigurationOutcome"/>. The restore never retries disk writes, discards
+    /// writes or forces a faulted cache back on: a fault and retained writes stay as the driver reports them.</summary>
     internal static WriteCacheState ApplySteps(ICacheControl device, WriteCacheState state,
         CacheConfiguration configuration, IProgress<string>? progress = null, TimeSpan? settleTimeout = null)
     {
+        // Read before any change: ordering changes only on a disabled, empty cache, which this transaction controls.
+        var previous = CacheConfiguration.FromState(state) with { WriteOrdering = device.ReadWriteOrdering() };
         progress?.Report("Draining and disabling before applying configuration. This may take time.");
         try
         {
@@ -189,11 +228,10 @@ public static class ConfigurationManager
         }
         catch (Exception exception)
         {
-            // Nothing has been changed yet: the cache could not be emptied (for example a disk error).
-            throw new ConfigurationNotAppliedException("The new settings were not applied: the cache could not be " +
-                $"emptied first ({exception.Message}). Its existing settings are unchanged.", exception, true);
+            // The driver clears Enabled before it drains (QcCacheBarrier), so a failed drain write or lower flush
+            // returns with the cache already disabled, faulted, and possibly still holding writes. Ask it.
+            throw NotApplied(device, state, previous, exception, null, beforeChange: true);
         }
-        var previous = CacheConfiguration.FromState(state) with { WriteOrdering = device.ReadWriteOrdering() };
         try
         {
             progress?.Report("Applying preset and RAM budget.");
@@ -202,6 +240,7 @@ public static class ConfigurationManager
         catch (Exception failure)
         {
             progress?.Report("The new settings failed; restoring the previous settings.");
+            Exception? rollbackFailure = null;
             try
             {
                 device.Control(WriteCacheAction.Disable);
@@ -209,14 +248,134 @@ public static class ConfigurationManager
             }
             catch (Exception rollback)
             {
-                throw new ConfigurationNotAppliedException($"The new settings were not applied ({failure.Message}) " +
-                    $"and the previous settings could not be restored ({rollback.Message}). " +
-                    $"The cache is now: {Describe(device)}.", failure, false);
+                rollbackFailure = rollback;
             }
-            throw new ConfigurationNotAppliedException($"The new settings were not applied ({failure.Message}). " +
-                "The previous settings were restored.", failure, true);
+            throw NotApplied(device, state, previous, failure, rollbackFailure, beforeChange: false);
         }
     }
+
+    private static ConfigurationNotAppliedException NotApplied(ICacheControl device, WriteCacheState initial,
+        CacheConfiguration previous, Exception failure, Exception? rollbackFailure, bool beforeChange)
+    {
+        WriteCacheState? observed = null;
+        bool? ordering = null;
+        Exception? readbackFailure = null;
+        try
+        {
+            observed = device.GetWriteCacheState();
+            ordering = device.ReadWriteOrdering();
+        }
+        catch (Exception exception)
+        {
+            readbackFailure = exception;
+        }
+        var (outcome, findings) = ClassifyFailure(initial, previous, observed, ordering, readbackFailure, beforeChange, rollbackFailure is not null);
+        return new(FailureMessage(failure, rollbackFailure, beforeChange, outcome, observed, ordering, findings),
+            failure, outcome, observed, ordering, rollbackFailure, readbackFailure, findings);
+    }
+
+    /// <summary>Compares a readback after a failed change with the snapshot from before it. Identity
+    /// (instance, disk size) must match before any setting is compared; a readback that failed, even in part,
+    /// is never classified as unchanged or restored.</summary>
+    internal static (ConfigurationOutcome Outcome, IReadOnlyList<string> Findings) ClassifyFailure(WriteCacheState initial,
+        CacheConfiguration previous, WriteCacheState? observed, bool? ordering, Exception? readbackFailure,
+        bool beforeChange, bool rollbackFailed)
+    {
+        if (readbackFailure is not null || observed is null)
+            return (ConfigurationOutcome.Unknown, [$"its state could not be read back ({readbackFailure?.Message ?? "no answer"})"]);
+        if (observed.Instance != initial.Instance)
+            return (ConfigurationOutcome.Unknown, [FormattableString.Invariant(
+                $"another cache instance answered ({observed.Instance}, before the change {initial.Instance})")]);
+        if (observed.DeviceBytes != initial.DeviceBytes)
+            return (ConfigurationOutcome.Unknown, [FormattableString.Invariant(
+                $"the volume's size changed ({observed.DeviceBytes} bytes, before the change {initial.DeviceBytes})")]);
+        var differences = Differences(initial, previous, observed, ordering);
+        if (differences.Count > 0)
+            return (ConfigurationOutcome.Changed, differences);
+        if (beforeChange)
+            return observed.Generation == initial.Generation ? (ConfigurationOutcome.Unchanged, []) :
+                (ConfigurationOutcome.Unknown, [FormattableString.Invariant(
+                    $"its configuration generation changed from {initial.Generation} to {observed.Generation}, so another change happened meanwhile")]);
+        return rollbackFailed
+            ? (ConfigurationOutcome.Unknown, ["restoring the previous settings reported an error, although the driver now reports them"])
+            : (ConfigurationOutcome.Restored, []);
+    }
+
+    private static List<string> Differences(WriteCacheState initial, CacheConfiguration previous, WriteCacheState observed, bool? ordering)
+    {
+        var found = new List<string>();
+        if (observed.Enabled != initial.Enabled)
+            found.Add(observed.Enabled ? "enabled (was disabled)" : "disabled (was enabled)");
+        if (observed.BudgetBytes != initial.BudgetBytes)
+            found.Add(FormattableString.Invariant($"RAM budget {observed.BudgetBytes >> 20} MiB (was {initial.BudgetBytes >> 20} MiB)"));
+        if (observed.UnsafeDefer != initial.UnsafeDefer)
+            found.Add(observed.UnsafeDefer ? "Fast (was Strict)" : "Strict (was Fast)");
+        if ((observed.Options ?? new()) != (initial.Options ?? new()))
+            found.Add("allocation or drain options differ");
+        if (previous.WriteOrdering is { } wanted && (ordering ?? false) != wanted)
+            found.Add(wanted ? "write ordering off (was on)" : "write ordering on (was off)");
+        if (observed.Faulted != initial.Faulted || observed.LastError != initial.LastError)
+            found.Add(FormattableString.Invariant($"error 0x{observed.LastError:X8} (was 0x{initial.LastError:X8})"));
+        if (observed.Errors != initial.Errors)
+            found.Add(FormattableString.Invariant($"lifetime error count {observed.Errors} (was {initial.Errors})"));
+        if (observed.Removed != initial.Removed)
+            found.Add(observed.Removed ? "removed" : "no longer removed");
+        if (observed.Suspended != initial.Suspended)
+            found.Add(observed.Suspended ? "suspended" : "no longer suspended");
+        // A barrier that starts on its own (an application flush) is activity, not configuration.
+        static bool Serving(WriteCacheState s) => (s with { Flags = s.Flags & ~8u }).Operational;
+        if (found.Count == 0 && Serving(observed) != Serving(initial))
+            found.Add(Serving(observed) ? "now serving requests" : "enabled but not serving requests");
+        return found;
+    }
+
+    private static string FailureMessage(Exception failure, Exception? rollbackFailure, bool beforeChange,
+        ConfigurationOutcome outcome, WriteCacheState? observed, bool? ordering, IReadOnlyList<string> findings)
+    {
+        var text = new System.Text.StringBuilder("The new settings were not applied");
+        text.Append(beforeChange ? $": the cache could not be emptied first ({failure.Message})" : $" ({failure.Message})");
+        if (rollbackFailure is not null)
+            text.Append($" and the previous settings could not be restored ({rollbackFailure.Message})");
+        text.Append(". ");
+        var now = observed is null ? null : DescribeState(observed, ordering);
+        text.Append(outcome switch
+        {
+            ConfigurationOutcome.Unchanged => $"The driver confirms that its settings are unchanged: {now}.",
+            ConfigurationOutcome.Restored => $"The previous settings were restored, and the driver confirms them: {now}.",
+            ConfigurationOutcome.Changed => $"The driver reports a different state than before ({string.Join("; ", findings)}). The cache is now: {now}.",
+            _ => $"QueueCache cannot confirm the cache's state: {string.Join("; ", findings)}." +
+                (now is null ? "" : $" Last reading: {now}.") + " Refresh its status before changing it again."
+        });
+        if (outcome is ConfigurationOutcome.Changed or ConfigurationOutcome.Unknown)
+            text.Append(' ').Append(Recovery(outcome == ConfigurationOutcome.Unknown ? null : observed));
+        return text.ToString();
+    }
+
+    /// <param name="state">The confirmed state of the same cache; null when it is unknown.</param>
+    private static string Recovery(WriteCacheState? state)
+    {
+        const string untouched = "Nothing was retried, no writes were discarded, and saved settings were not changed.";
+        if (state is null)
+            return untouched;
+        if (state.Faulted || state.LastError != 0)
+            return untouched + (state.DirtyBytes != 0
+                ? " The writes not yet on disk stay in RAM"
+                : " No writes wait in RAM, but the disk reported an error, so earlier writes may not be stored safely") +
+                ": fix the disk, then use Retry (qcache policy retry) to write and flush them again, and apply the settings once that succeeds.";
+        if (state.DirtyBytes != 0)
+            return untouched + " The writes not yet on disk stay in RAM: flush the cache, then apply the settings again.";
+        return untouched + " Apply the settings again or keep the cache as it is.";
+    }
+
+    /// <summary>One line of what the driver reports: enabled, budget, preset, status with the fault code, bytes
+    /// not yet on disk (and in flight), and the cache instance and generation the reading belongs to.</summary>
+    internal static string DescribeState(WriteCacheState state, bool? ordering) => FormattableString.Invariant(
+        $"{(state.Enabled ? "enabled" : "disabled")} {state.BudgetBytes >> 20} MiB {(state.UnsafeDefer ? "Fast" : "Strict")} cache") +
+        (ordering == true ? " with write ordering" : "") + " (" + state.RuntimeStatus +
+        (state.Faulted || state.LastError != 0 ? FormattableString.Invariant($", error 0x{state.LastError:X8}") : "") + "); " +
+        (state.DirtyBytes == 0 ? "no writes waiting in RAM" : FormattableString.Invariant(
+            $"{state.DirtyBytes:N0} bytes not yet on disk kept in RAM ({state.InFlightBytes:N0} being written)")) +
+        FormattableString.Invariant($"; cache instance {state.Instance}, generation {state.Generation}");
 
     // Driver order: preset and options only while disabled; Configure frees the old memory before
     // allocating the new size, so it is the step most likely to fail and runs last before Enable.
@@ -281,20 +440,6 @@ public static class ConfigurationManager
                 if (timer.Elapsed >= limit) throw;
                 Thread.Sleep(TimeSpan.FromMilliseconds(Math.Max(1, Math.Min(100, (limit - timer.Elapsed).TotalMilliseconds))));
             }
-        }
-    }
-
-    private static string Describe(ICacheControl device)
-    {
-        try
-        {
-            var state = device.GetWriteCacheState();
-            return $"{(state.Enabled ? "enabled" : "disabled")}, {state.BudgetBytes >> 20} MiB, " +
-                $"{(state.UnsafeDefer ? "Fast" : "Strict")}{(device.ReadWriteOrdering() == true ? " with write ordering" : "")}, error 0x{state.LastError:X8}";
-        }
-        catch (Exception exception)
-        {
-            return $"unknown ({exception.Message})";
         }
     }
 

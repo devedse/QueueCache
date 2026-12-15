@@ -42,6 +42,7 @@ still to do. Open items link to their details.
 | [Found by code review, never observed: on a volume with 512-byte sectors, an unbuffered write of 256 KiB or more that covered its first or last 4 KiB cache block only partly could lose its sectors in that block, leave a cache flush waiting for good, or write them into a reused block of other data, when a write to another sector of that block completed during its copy](#large-writes-no-longer-share-a-partly-covered-cache-block-with-an-offloaded-copy) | ✅ | The build after 0.4.932.1: only a write covering whole 4 KiB blocks copies on an offloaded thread; one with a partly covered edge block copies on the request worker, like every smaller write (stabilization R2). Not yet run on the VM (`shared-block-writes`) |
 | [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) released the cached clean copy of each 4 KiB block it touched, even while an offloaded read of other sectors of that block still used the copy; and a clean copy that such a read used when a newer write replaced it stayed findable, so older sectors could come back once the newer copy was released](#a-direct-write-no-longer-releases-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ✅ | The build after 0.4.932.1: a clean copy dropped or replaced while a read uses it leaves the block index at once and is released when the last such read finishes (stabilization R2b). Host model checks only; not yet run on the VM, and no test forces the timing |
 | [Found by review: when driver setup failed, even when it could not restore the previous driver registration, Setup still offered a restart (an unattended `/VERYSILENT` install without `/NORESTART` restarted at once) and exited 0, so the updater and unattended installs reported success; its message boxes ignored `/SUPPRESSMSGBOXES`, so an unattended install could wait for a click](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | The build after 0.4.932.1: driver setup runs before Setup decides on a restart; after a failure Setup neither offers nor performs one and exits 101, 105 or 109 (stabilization R8). Text and updater checks only; the compiled installer has not run on the VM |
+| [Found by review: when a settings change (Apply, Pause, Resume, the app's Cache settings, a saved profile at startup) could not empty the cache first, the error said its settings were unchanged without asking the driver, although the driver disables the cache before it drains: a failed drain write left it disabled and faulted with writes still in RAM, and a failed disk flush left it disabled and faulted](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | The build after 0.4.932.1: after any failure the same cache is read back under the same configuration lock and the error says whether it is confirmed unchanged, confirmed restored, changed (with its state, the bytes still in RAM and how to recover) or unknown; the app shows the same and never a paused cache with writes in RAM as idle (stabilization R6). Host tests only; not yet run against the driver |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -1000,6 +1001,62 @@ last page and log (`Need to restart Windows? No`) and that Windows does not rest
 A real rollback failure and recovery from the retained backup on an offline SYSTEM
 hive are not yet rehearsed. A driver setup killed with exit code 1 (for example by
 `taskkill /F`) still reads as the script's own exit 1.
+
+### A failed settings change reports what the driver reads back
+
+Found by review (stabilization R6). Every settings change (`qcache policy apply`, pause
+and resume, the app's Cache settings, a saved profile at startup, a disk image's cache)
+first disables and drains the cache. Up to 0.4.932.1, when that Disable failed, the
+error said "Its existing settings are unchanged" without asking the driver. The driver
+clears Enabled before it drains (`QcCacheBarrier`) and returns the failure afterwards:
+a failed drain write left the cache disabled and faulted with its writes still in RAM,
+and a failed lower flush left it disabled and faulted with nothing in RAM. A failed
+restore after a later step reported a reading without comparing it, and a successful
+restore was not read back at all.
+
+**Fix (the build after 0.4.932.1):** after any failure in the change, management reads
+the same device back under the same configuration lock and compares it with the state
+read before the change: identity (cache instance, volume size) first, then enabled,
+RAM budget, preset, options, write ordering, fault, last error and the error count.
+The error then says which of these holds:
+
+- **unchanged**: the change failed before the driver changed anything, and the cache
+  reports the same settings, health and configuration generation;
+- **restored**: the previous settings were applied again and the readback confirms them;
+- **changed**: what differs, and the cache's state now (enabled or not, status and fault
+  code, bytes not yet on disk and in flight), with what to do: fix the disk, Retry
+  (`qcache policy retry`), then apply again;
+- **unknown**: the readback failed, another cache instance or volume size answered, the
+  generation moved, or restoring reported an error; nothing is claimed and the error
+  asks for a refresh.
+
+`ConfigurationNotAppliedException` carries the outcome, the readback and its
+differences, and keeps the original, restore and readback errors separately; it
+replaces the `PreviousSettingsRestored` flag. Nothing is retried, re-enabled or
+discarded to bring the earlier picture back, and saved settings still change only after
+a successful change. The CLI and the service report the message. The app shows it on
+the volume, as a warning when unchanged or restored and as an error otherwise, reads the
+driver again at once, and rediscovers volumes when the outcome is unknown. A paused cache
+that still holds writes now reads **Paused, writes pending** in the app (needing
+attention), `qcache volume list` and `qcache status` (it was **Paused**), and the app
+shows a faulted cache with nothing in RAM as **Disk error** (it was **All writes on
+disk**). The driver is unchanged: its state report was already right. A failed Disable
+does not advance the configuration generation, so management compares the settings
+themselves rather than the generation.
+
+**Verification gap:** host tests only, on Linux, with fake drivers: a Disable refused
+before any change, a Disable that cleared Enabled and then failed a drain write with
+8 MiB kept, a lower flush failing with nothing in RAM, a failed readback, another cache
+instance, a moved generation, a changed volume size, a fault while the new settings
+start (the restore stops at the driver's refusal and does not enable again), a failed
+restore with and without a readback, and genuine restores; headless app checks for each
+outcome. Not yet run against the driver. On a disposable lab volume with a Fast cache
+whose writes stay in RAM (Deferred draining): arm `qcache lab-fault <volume> 1` (drain
+write error) and apply a new size, then on a drained cache arm fault 3 (lower flush
+error) and pause it; each time compare the CLI error with `qcache policy status --json`
+and the app's volume card, then Retry and check that the kept bytes drain and the file
+reads back. `policies/settings-rollback` (lab faults 6 and 7) and `stress-races` now
+require the restored outcome and need one run on this build.
 
 ## Verification record
 
