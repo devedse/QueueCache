@@ -26,7 +26,7 @@ Contents: [Decisions](#current-decisions-and-when-to-repeat-tests) ·
 | Changed-region image checkpoints (#28) | Keep eligible older-candidate reuse with full read-back and safe full-save fallback. A small change to half-filled 1 GiB images saved **21–22% elapsed time** in the short plan-182 observation. **Mostly empty images have no consistent time gain** in plans 180/181. Protect current/original images and explicit exports. [Evidence](#checkpoint-reuse-28). | Changes to payload mapping, source hashing, verification, candidate ownership or host storage, or a materially different image size/occupancy. These are single observations; logical-byte reduction alone does not establish physical I/O or general speed gains. |
 | Asynchronous split RAM-disk reads | **Accepted, default adaptive** (1M Q8T1 +79.84%; Q1 and four readers unchanged). | Changes to provider workers, the Direct read path or chunking; a `ram-read-async` or `ram-read-async-lifecycle` regression. |
 | Cached read-hit bookkeeping (copy flag 4) | **Accepted, default on** (1M Q8T1 +7.92%, Q1T1 +4.52%, four readers +3.46%). | Changes to the read-hit path, pinning, recency lists or the slot index; a `cache-read-bookkeeping` regression. |
-| [Interleaved 4 KiB fills](#resident-locality-226) | Keep the allocator unchanged. At about 83% in order, resident reads and rewrites lost throughput in all pairs. The size of the loss varied widely. | Test a bounded placement hint only with identical input order on both sides. Include the cost of initial fills and an already ordered control. |
+| [Interleaved 4 KiB fills](#resident-locality-226) | Keep the default allocator. At about 83% in order, resident reads and rewrites lost throughput in all pairs. The size of the loss varied widely. The [four-cursor experiment](#placement-227) is off by default. | Require the same-driver comparison with identical input order, including initial fill costs and ordered and shuffled controls. |
 | Large RAM-disk writes | **No speedup available on this VM**: four writers ≤ +5% over one; queued writes already exceed user-mode copy rates into cold memory. Split writes (September) and streaming stores (plan 120) both rejected. | Different hardware with a measured gap between `ram-write-reference` disk writes and its memory-copy rows. |
 | Inline split RAM-disk reads | Retained for queue depth 1, several submitters, paging and synchronous callers. | As above. |
 | Shared whole-read queue (and the two earlier whole-read offloads) | Removed: each gave a whole 1 MiB read to one worker. | Not as such. |
@@ -121,6 +121,40 @@ state. PrimoCache also has a post-run Ceph near-full warning; its onset and
 effect are unknown; the warnings cleared after restoration. Controls and exact runs are in the decisions table and the sections below.
 
 ## Results, newest first
+
+<a id="placement-227"></a>
+### Four allocation cursors by disk offset (December 15, plan 227)
+
+The [paired experiment](TESTING.md#paired-allocator-experiment) remembers the
+next expected disk block for up to four runs. Only new slots use the hint.
+Each cursor starts its search in the existing free bitmap. Cursors reserve
+no memory slots and never move data. The per-cache hint state is 72 bytes
+on x64. No thread identity is needed.
+
+An isolated Linux x64 host check compared the slot selector at `8f6ea26`
+with both modes of the experiment. A temporary native host-test fixture used
+the allocator functions with a stand-in for the Windows bit-scan intrinsic.
+The host test supplied the same 65,536 offsets per shape. It checked the
+returned indices for uniqueness and bounds. With the hint off, every slot
+matched the original. Timings are median CPU nanoseconds per selection,
+including the input load and result store, over nine samples of 32 passes.
+The test rotated the three modes and excluded bitmap initialization.
+
+| Input | Original ns | Off ns | On ns | In order off → on |
+|---|---:|---:|---:|---:|
+| Sequential | 1.63 | 1.70 | 2.01 | 100% → 100% |
+| Four ranges, six blocks per turn | 1.63 | 1.70 | 4.47 | 83.33% → 100% |
+| Shuffled across the file | 1.64 | 1.71 | 2.71 | 0 → 3 ordered links out of about 64,500 |
+
+A separate small compile-time check with 4,096 slots showed the limit.
+At five alternating ranges the ordered share went from 83.17% to 83.43%,
+and at eight from 83.13% to 83.33%. The checks also exercised allocation
+and reuse in one, two and seven chunks and reset to a smaller cache.
+
+The host loop excludes Windows I/O, locking, index updates and payload
+copies. It shows an added selection cost. It cannot establish a net speedup
+or predict performance from a game's memory map. Windows driver measurements
+and byte checks under Driver Verifier are still outstanding.
 
 <a id="resident-locality-226"></a>
 ### Resident reads and rewrites after interleaved fills (December 14, plan 226)

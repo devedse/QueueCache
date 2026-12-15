@@ -1716,13 +1716,13 @@ NTSTATUS QcCacheInitialize(QC_CACHE* c, PDEVICE_OBJECT self, PDEVICE_OBJECT lowe
     c->Self = self;
     // Failing attach on the boot disk would stop Windows; forward inline instead.
     c->LowerCallItem = IoAllocateWorkItem(self);
-    c->Head = c->Tail = c->OpenChunk = NoSlot;
+    c->Head = c->Tail = c->Open.ChunkIndex = NoSlot;
     c->ChunkHead[0] = c->ChunkHead[1] = NoSlot;
     c->CleanHead[0] = c->CleanHead[1] = c->CleanTail[0] = c->CleanTail[1] = NoSlot;
     // Measured (plan 96, 1 MiB sequential RAM hits): prefetch +19-21% Q1; coalescing within a chunk
     // +33% Q1 and up to +11% Q8; together no loss. Bookkeeping (plan 120): 1M Q8T1 +7.9%, Q1T1 +4.5%,
     // four readers +3.5% in a same-build comparison. QcLabCopyFlags can still turn them off for A/B.
-    c->CopyFlags = QcCopyPrefetch | QcCopyCoalesce | QcCopyBookkeeping | QcCopyOffloadMisses;
+    c->CopyFlags = QcDefaultCopyFlags;
     // Read recall (readrecall.h) replaces bimodal insertion; QcLabReadRecall 0 restores it for A/B.
     c->ReadRecall = 1;
     c->ReadAware = QcDefaultReadAware;
@@ -1820,7 +1820,7 @@ static void FreeSlots(QC_CACHE* c)
     if (c->Chunks)
         ExFreePoolWithTag(c->Chunks, Tag);
     c->Chunks = nullptr;
-    c->Head = c->Tail = c->OpenChunk = NoSlot;
+    c->Head = c->Tail = c->Open.ChunkIndex = NoSlot;
     c->ChunkHead[0] = c->ChunkHead[1] = NoSlot;
     if (c->Buckets)
         ExFreePoolWithTag(c->Buckets, Tag);
@@ -2422,10 +2422,17 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
         status = command.Value || command.BudgetBytes ? STATUS_INVALID_PARAMETER : MeasureLayout(c);
         break;
     case QcLabCopyFlags:
-        if (command.Value > (QcCopyPrefetch | QcCopyCoalesce | QcCopyBookkeeping | QcCopyOffloadMisses) || command.BudgetBytes)
+        if ((command.Value > QcDefaultCopyFlags && command.Value != (QcDefaultCopyFlags | QcCopyPlacement)) || command.BudgetBytes)
             status = STATUS_INVALID_PARAMETER;
         else
+        {
+            if ((c->CopyFlags ^ static_cast<LONG>(command.Value)) & QcCopyPlacement)
+            {
+                c->Open = {NoSlot, 0};
+                QcResetPlacement(c->Placement);
+            }
             InterlockedExchange(&c->CopyFlags, static_cast<LONG>(command.Value));
+        }
         break;
     case QcLabReadRecall:
         if (command.Value > 1 || command.BudgetBytes)
@@ -3109,7 +3116,7 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
             QcEpochNeedsVersion(FlushOrdering(c), c->Slots[index].Dirty, c->Slots[index].Epoch, writeEpoch))
         {
             const auto previous = index;
-            index = AllocateSlot(c);
+            index = AllocateSlot(c, block);
             auto slot = &c->Slots[index];
             slot->Length = Chunk;
             slot->Offset.QuadPart = block;
@@ -3634,7 +3641,7 @@ static NTSTATUS Read(QC_CACHE* c, PIRP irp, bool hitOnly = false, bool allowRead
             const bool recalled = RecallReadFill(c, block); // Before ReadRoom evicts its victim.
             if (ReadRoom(c))
             {
-                index = AllocateSlot(c, false, true);
+                index = AllocateSlot(c, block, false, true);
                 auto fill = &c->Slots[index];
                 fill->Offset.QuadPart = block;
                 fill->Length = Chunk;

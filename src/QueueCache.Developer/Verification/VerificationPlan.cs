@@ -46,7 +46,7 @@ public sealed record TreeDecisionCase(
 /// <summary>Versioned scenarios are data; they never choose filenames themselves.</summary>
 public static class VerificationPlan
 {
-    public const int Version = 226;
+    public const int Version = 227;
     public const string ParallelCopiesSuite = "parallel-copies";
     public const int StressDefaultSeconds = 240;
     /// <summary>Suites that raise the cache's lifetime error count on purpose through lab faults and recover each with
@@ -109,6 +109,8 @@ public static class VerificationPlan
         "trim-file",
         "cache-concurrency",
         CacheLocality.Suite,
+        CachePlacement.Suite,
+        CachePlacement.CheckSuite,
         "cache-sustained",
         "cache-map-cost",
         "cache-recall",
@@ -233,6 +235,8 @@ public static class VerificationPlan
         "paging-coherence" => [new("paging-coherence", "paging-coherence")],
         PagingReadProgressScenario.Suite => [new("paging-read-progress-v215", PagingReadProgressScenario.Suite)],
         "cache-concurrency" => [new("concurrent-neighbor-sectors", "concurrent-sectors")],
+        CachePlacement.CheckSuite => [new("placement-v227-sectors", "concurrent-sectors"),
+            new("placement-v227-partial-and-cold", "partial-read-accounting")],
         "partial-read-accounting" => [new("partial-read-accounting", "partial-read-accounting")],
         var suite when IsRamReadSuite(suite) => [new("ram-read-reference", "ram-read-reference")],
         "flush-order" => [new("flush-order-v224", "flush-order")],
@@ -587,6 +591,12 @@ public static class VerificationPlan
             throw new ArgumentException("Cache exercises require --budget-mib divisible by eight for complete fitting stream files.");
         if (options.Suite == CacheLocality.Suite && (options.BudgetMiB != CacheLocality.BudgetMiB || options.Repeats > 3))
             throw new ArgumentException("cache-locality requires --budget-mib 512 and --repeats 1..3.");
+        if (options.Suite == CachePlacement.Suite &&
+            (options.BudgetMiB != CachePlacement.BudgetMiB || options.Repeats != CachePlacement.Repeats || options.DurationSeconds != CachePlacement.Seconds))
+            throw new ArgumentException("cache-placement requires --budget-mib 512, --repeats 3 and --duration-seconds 5.");
+        if (options.Suite == CachePlacement.CheckSuite &&
+            (options.BudgetMiB != CachePlacement.BudgetMiB || options.Repeats != 1 || options.DiskSpd is not null))
+            throw new ArgumentException("cache-placement-check requires --budget-mib 512, --repeats 1 and no DiskSpd.");
         if (options.Suite == "cache-recall" && options.BudgetMiB < 1024)
             throw new ArgumentException("cache-recall requires --budget-mib of at least 1024 so its whole-file passes are not dominated by request overhead.");
         if (options.Suite is "disk-removal" or "disk-removal-windows")

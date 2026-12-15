@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "qcstats.h"
 #include "cachepolicy-check.h"
+#include "cacheplacement-check.h"
 #include "readselection-check.h"
 #include "readrecall-check.h"
 #include "usagepath-check.h"

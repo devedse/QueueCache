@@ -3,6 +3,7 @@
 #include <ntifs.h>
 #include <ntddstor.h> // DEVICE_DATA_SET_RANGE (asynchronous TRIM fences)
 #include "cachepolicy.h"
+#include "cacheplacement.h"
 
 #define IOCTL_QCACHE_STATE_V1 CTL_CODE(0x8844UL, 0xD10UL, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_QCACHE_CONTROL_V1 CTL_CODE(0x8844UL, 0xD11UL, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
@@ -357,8 +358,7 @@ enum : ULONG
     // Diagnostic only: count block/memory adjacency into the V18 diagnostics. No
     // parameters; holds the cache lock for one pass over the slots.
     QcLabMeasureLayout,
-    // Lab: Value = QcCopyPrefetch | QcCopyCoalesce for RAM-hit copies (both on by default).
-    // Changes only how hits are copied, never what is cached; read live, runtime only.
+    // Lab: runtime copy controls (0..15), or 31 for the placement comparison.
     QcLabCopyFlags,
     // Lab: Value 1 (default) = read recall (readrecall.h), 0 = the earlier bimodal insertion.
     // Changes only where a read miss enters the clean list; clears the history. Runtime only.
@@ -421,7 +421,9 @@ enum : ULONG
     // An ordinary read that misses (up to 1 MiB) runs on an offloaded-read thread instead of the request
     // worker, which waited for each disk read so misses reached the disk one at a time (issue #14). It is
     // kept in the cache as on the worker: writes wait for overlapping offloaded reads. On by default (plan 125).
-    QcCopyOffloadMisses = 8
+    QcCopyOffloadMisses = 8,
+    QcCopyPlacement = 16, // Plan 227, lab only. Applies to new slots, including read fills.
+    QcDefaultCopyFlags = QcCopyPrefetch | QcCopyCoalesce | QcCopyBookkeeping | QcCopyOffloadMisses
 };
 struct QC_SLOT
 {
@@ -566,7 +568,9 @@ struct QC_CACHE
     ULONG Capacity, Head, Tail, Count, SectorBytes, DrainCapacity;
     // Mutex: chunk allocator (cacheblocks.inl). ChunkHead[0] partially free, [1] wholly free.
     QC_CHUNK* Chunks;
-    ULONG ChunkHead[2], OpenChunk, OpenNext;
+    ULONG ChunkHead[2];
+    QC_SLOT_CURSOR Open;
+    QC_PLACEMENT Placement;
     BOOLEAN Enabled, Barrier, Suspended, Stop, ResumeEnabled;
     // Request worker owns these fields. QUERY_REMOVE drains and disables the
     // cache; CANCEL_REMOVE (or a lower veto) restores only the prior enablement.
@@ -603,7 +607,7 @@ struct QC_CACHE
     volatile LONG ReadRecall; // QcLabReadRecall mode.
     volatile LONG64 RecalledFills, RecallDenied;
     volatile LONG CallerPath; // QcCallerPath mode, read by dispatch.
-    volatile LONG CopyFlags;  // QcLabCopyFlags, read by RAM-hit copies.
+    volatile LONG CopyFlags;  // QcLabCopyFlags, read by RAM-hit copies and the slot allocator.
     volatile LONG ReadAware;  // QcLabReadAware limit (0 off, QcDefaultReadAware), read by drainers.
     // Foreground lower reads in flight and the last completion (NowMs), from every
     // read the filter sends down for a request (worker, offload threads, direct path).

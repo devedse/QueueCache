@@ -64,8 +64,19 @@ public sealed partial class VerificationRunner
         }
     }
 
-    private async Task ExerciseMap(string id, CancellationToken token, int fillRunBlocks = 0) =>
-        await Worker(Job("layout-map") with { Reply = storage.PathFor(id + "-map.json"), Value = (ulong)fillRunBlocks }, token);
+    private async Task ExerciseMap(string id, CancellationToken token, CacheExerciseCase? scenario = null,
+        WriteCacheState? allocation = null)
+    {
+        var path = await Worker(Job("layout-map") with
+        {
+            Reply = storage.PathFor(id + "-map.json"), Value = (ulong)(scenario?.FillRunBlocks ?? 0)
+        }, token);
+        if (scenario?.CopyFlags is not { } flags) return;
+        var evidence = JsonSerializer.Deserialize<CachePlacement.MapEvidence>(await File.ReadAllTextAsync(path, token))
+            ?? throw new InvalidDataException("Missing placement map.");
+        CachePlacement.ValidateMap(evidence.Map, evidence.Instance,
+            allocation ?? throw new InvalidDataException("Missing placement allocation."), scenario.FillRunBlocks, flags);
+    }
 
     private async Task<DiskSpdScore?> MeasureExercise(CacheExerciseCase scenario, CancellationToken token)
     {
@@ -102,7 +113,28 @@ public sealed partial class VerificationRunner
             await Disk(scenario.Id + "-fill", Path.Combine(workDirectory, "writer.dat"),
                 ["-b1M", "-o8", "-t1", "-w0", $"-d{Math.Max(10, options.BudgetMiB / 128)}", "-W0"], token);
         }
-        if (options.Suite == CacheLocality.Suite)
+        CacheLayoutSnapshot? filled = null;
+        if (options.Suite == CachePlacement.Suite)
+        {
+            var flags = scenario.CopyFlags ?? throw new InvalidDataException("Missing planned placement flags.");
+            await Control(WriteCacheAction.LabCopyFlags, token, flags);
+            // Same-budget configuration can keep the allocation. Start both
+            // arms at the same empty bitmap boundary, even across a reversed pair.
+            await Control(WriteCacheAction.LabResetFreeOrder, token);
+            var path = await Worker(Job("placement-fill") with
+            {
+                WorkDirectory = workDirectory, Value = (ulong)scenario.FillRunBlocks, PlacementFlags = flags,
+                Reply = storage.PathFor(scenario.Id + "-fill.json")
+            }, token);
+            var fill = JsonSerializer.Deserialize<CachePlacement.FillEvidence>(await File.ReadAllTextAsync(path, token))
+                ?? throw new InvalidDataException("Missing placement fill.");
+            filled = fill.AfterReadback;
+            if (filled.State.Instance != original!.State.Instance || fill.RunBlocks != scenario.FillRunBlocks ||
+                fill.Writes != CachePlacement.FileBytes / CachePlacement.BlockBytes ||
+                fill.VerifiedBytes != CachePlacement.FileBytes || fill.WriteLoopSeconds <= 0)
+                throw new InvalidDataException("Placement fill changed identity or did not cover the planned file.");
+        }
+        else if (options.Suite == CacheLocality.Suite)
         {
             await Worker(Job("locality-fill") with
             {
@@ -123,8 +155,10 @@ public sealed partial class VerificationRunner
         if (sustained && scenario.Repeat == 1)
             await ResidentReread(scenario.Id + "-fresh", token);
         await WaitForQuiet(scenario.Id + "-start", token);
-        await ExerciseMap(scenario.Id + "-before", token, scenario.FillRunBlocks);
+        await ExerciseMap(scenario.Id + "-before", token, scenario, filled?.State);
         var before = await LayoutSnapshot(scenario.Id + "-before.json", token);
+        if (scenario.CopyFlags is { } planned)
+            CachePlacement.ValidateBoundary(filled!.State, before.State, before.Diagnostics.CopyFlags, planned);
         var stop = storage.PathFor(scenario.Id + ".stop");
         var ready = storage.PathFor(scenario.Id + ".ready.json");
         using var children = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -160,6 +194,7 @@ public sealed partial class VerificationRunner
                 "-Z1M", $"-d{scenario.Seconds}", "-W0" };
             if (!sustained) arguments.Add($"-f{perFileMiB}M");
             if (scenario.Workload is "mixed" or "random-read") arguments.Add(scenario.Workload == "mixed" ? "-r64K" : "-r4K");
+            if (options.Suite == CachePlacement.Suite) arguments.Add($"-z{CachePlacement.Seed}");
             if (scenario.DisableAffinity) arguments.Add("-n");
             ProcessScheduling? scheduling = null;
             if (scenario.Priority is { } priority)
@@ -197,10 +232,19 @@ public sealed partial class VerificationRunner
                 throw new IOException("Cache identity or error state changed during the exercise.");
             var after = await LayoutSnapshot(scenario.Id + "-after.json", token);
             CacheExerciseEvidence.Validate(before, after, score.Bytes, scenario.Workload, scenario.BackgroundDrain);
+            if (scenario.CopyFlags is { } expected)
+            {
+                var blockBytes = scenario.Workload == "random-read" ? 4096 : 1 << 20;
+                if (score.Operations <= 0 || score.Bytes != checked(score.Operations * blockBytes))
+                    throw new InvalidDataException("Placement score has no completions or an unexpected transfer size.");
+                CachePlacement.ValidateBoundary(before.State, after.State, after.Diagnostics.CopyFlags, expected);
+                if (samples.Any(sample => sample.Diagnostics?.CopyFlags != expected))
+                    throw new InvalidDataException("Missing or unexpected placement flags during scoring.");
+            }
             if (scenario.CallerBackoff >= 0)
                 storage.Write(scenario.Id + "-routing.json",
                     CacheExerciseEvidence.CallerRouting(before, after, score.Bytes, scenario.CallerBackoff));
-            await ExerciseMap(scenario.Id + "-after", token, scenario.FillRunBlocks);
+            await ExerciseMap(scenario.Id + "-after", token, scenario, after.State);
             if (sustained)
             {
                 // A real period of low usage precedes any explicit flush. Preserve both boundaries.
@@ -327,5 +371,7 @@ public sealed partial class VerificationRunner
     private sealed record ExercisePoll(DateTimeOffset Utc, ulong Generation, ulong Instance, int Chunks, int TotalChunks,
         ulong Errors, int LastError, TelemetryClock? Clock);
 
-    private sealed record ExerciseSample(DateTimeOffset Utc, WriteCacheState State, TelemetryClock? Clock);
+    private sealed record ExerciseSample(DateTimeOffset Utc, WriteCacheState State, TelemetryClock? Clock,
+        ExerciseDiagnostics? Diagnostics);
+    private sealed record ExerciseDiagnostics(ulong? CopyFlags);
 }

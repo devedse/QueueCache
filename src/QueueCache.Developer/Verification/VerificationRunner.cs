@@ -167,6 +167,8 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
     /// <summary>Suites whose cases may SKIP on hardware that lacks the capability (TRIM, a second volume on
     /// the disk). The run then completes as COMPLETED_WITH_SKIPS, never as COMPLETED.</summary>
     public static bool AllowsSkips(string suite) => suite is "trim-file" or "trim-cache" or "volumes";
+    private static bool ChangesCopyFlags(string suite) => suite is CachePlacement.Suite or CachePlacement.CheckSuite
+        or "cache-read-misses" or "cache-read-bookkeeping" or "tree-decision" or "read-tail-decision";
     private WorkerJob Job(string operation) => new(operation, options.Volume, "", fileTarget ?? original?.Target)
     { Suite = options.Suite, BudgetMiB = options.BudgetMiB, SystemInstance = options.SystemInstance, SystemBytes = options.SystemBytes, RecoverableVm = options.RecoverableVm };
 
@@ -291,7 +293,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
             RamReadReferenceWindows = VerificationPlan.IsRamReadSuite(options.Suite) ? RamReadReferencePlan.CasesFor(options) : [],
             ComparisonCases = ComparisonPlan.IsComparison(options.Suite) ? ComparisonPlan.CasesFor(options.Suite, options.Repeats, options.GrowthMarkers) : [],
             CacheExerciseTargets = exercises.Count == 0 ? [] : options.Suite == "cache-recall"
-                ? CacheExercisePlan.RecallTargets(options.BudgetMiB) : options.Suite is CacheLocality.Suite or "caller-backoff" or "priority-cost" or "priority-affinity"
+                ? CacheExercisePlan.RecallTargets(options.BudgetMiB) : options.Suite is CacheLocality.Suite or CachePlacement.Suite or "caller-backoff" or "priority-cost" or "priority-affinity"
                 ? CacheExercisePlan.Targets(options.BudgetMiB, 1) : CacheExercisePlan.AllTargets(options.BudgetMiB),
             Provenance = VerificationWorker.Provenance(executable),
             DiskSpdSha256 = options.DiskSpd is null ? null : Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(options.DiskSpd)))
@@ -391,10 +393,21 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                     diskLease = new FileStream(Path.Combine(leases, LeaseKey(target) + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             captured = !comparison && options.Suite != "trim-file" && !IsSystemSuite(options.Suite);
-            if (options.Suite is "cache-read-misses" or "cache-read-bookkeeping" or "tree-decision" or "read-tail-decision")
+            if (ChangesCopyFlags(options.Suite))
             {
                 originalCopyFlags = original.CopyFlags
                     ?? throw new InvalidDataException("Missing original runtime copy flags; refusing to start a suite that changes them.");
+                if (options.Suite is CachePlacement.Suite or CachePlacement.CheckSuite)
+                {
+                    CachePlacement.ValidateOriginal(original, await LayoutSnapshot("copy-flags-original.json", deadline.Token));
+                    // Probe the new bit before preparing files. Older drivers reject it.
+                    copyFlagsMutationStarted = true;
+                    await Control(WriteCacheAction.LabCopyFlags, deadline.Token, CachePlacement.CandidateFlags);
+                    var probe = await LayoutSnapshot("placement-probe.json", deadline.Token);
+                    CachePlacement.ValidateBoundary(original.State, probe.State, probe.Diagnostics.CopyFlags, CachePlacement.CandidateFlags);
+                    if (options.Suite == CachePlacement.Suite)
+                        await Control(WriteCacheAction.LabCopyFlags, deadline.Token, CachePlacement.ProductFlags);
+                }
                 if (options.Suite == "cache-read-misses")
                 {
                     var copyFlagsEvidence = await LayoutSnapshot("copy-flags-original.json", deadline.Token);
@@ -625,6 +638,8 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                         "parallel-copies-2048" or "parallel-copies-1024")
                         caseChecks = JsonSerializer.Deserialize<CheckResult[]>(await File.ReadAllTextAsync(reply, deadline.Token))
                             ?? throw new InvalidDataException("Missing file-only check results.");
+                    if (options.Suite == CachePlacement.CheckSuite)
+                        CachePlacement.ValidateCheck(original!, await LayoutSnapshot(test.Id + "-checked.json", deadline.Token));
                     if (test.Operation == PagingReadProgressScenario.Suite)
                         PagingReadProgressScenario.ValidateChecks(caseChecks ?? throw new InvalidDataException("Missing paging-read checks."));
                     if (test.Operation == "ram-read-reference")
@@ -646,7 +661,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                     {
                         WorkDirectory = workDirectory,
                         BudgetMiB = options.BudgetMiB,
-                        Value = exercises.Count == 0 ? 0UL : options.Suite == "cache-recall" ? 2UL : options.Suite is CacheLocality.Suite or "caller-backoff" or "priority-cost" or "priority-affinity" ? 3UL : 1UL
+                        Value = exercises.Count == 0 ? 0UL : options.Suite == "cache-recall" ? 2UL : options.Suite is CacheLocality.Suite or CachePlacement.Suite or "caller-backoff" or "priority-cost" or "priority-affinity" ? 3UL : 1UL
                     }, deadline.Token, 900);
                 }
                 finally { preparationSeconds = preparing.Elapsed.TotalSeconds; }
@@ -775,6 +790,11 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
         }
         var finalizing = Stopwatch.StartNew();
         var complete = failure is null && restorationFailure is null && RunStorage.Complete(expected, storage.Results, allowSkipped: AllowsSkips(options.Suite));
+        if (complete && options.Suite == CachePlacement.Suite)
+        {
+            try { CachePlacementReport.Report(storage); }
+            catch (Exception ex) { complete = false; failure = "Placement comparison failed: " + ex; Log("ERROR: " + failure); }
+        }
         if (complete && readTailDecision.Count > 0)
         {
             try
@@ -1740,7 +1760,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
             foreach (var ownership in new[] { "ram-read-reference-owned.json", StressOwnership }.Select(name => Path.Combine(path, name)))
                 if (File.Exists(ownership))
                     await Worker(Job("ram-read-cleanup") with { OraclePath = ownership }, token, 300);
-            var mutatesCopyFlags = suite is "cache-read-misses" or "cache-read-bookkeeping" or "tree-decision" or "read-tail-decision";
+            var mutatesCopyFlags = ChangesCopyFlags(suite);
             ulong? recoveryCopyFlags = null;
             if (mutatesCopyFlags && original.CopyFlags is null && suite == "cache-read-misses")
             {

@@ -482,6 +482,8 @@ ones in use:
 | `system-*` | Guarded checks on the OS disk | Explicit acknowledgement and off-disk output |
 | `write-performance` | 72 fitting-file write cases: random 4K Q1/Q32, sequential 1M Q1/Q8, Off/Eager/Idle, timing off/on | `--budget-mib 2048`; ~35-55 min |
 | `cache-locality` | [Resident placement comparison](#resident-placement-comparison), four windows per repetition measuring 1 MiB Q8 reads and rewrites after controlled 4 KiB fills | Standalone, `--budget-mib 512 --repeats 3 --duration-seconds 5`, DiskSpd |
+| `cache-placement` | [Paired allocator experiment](#paired-allocator-experiment), 24 windows comparing the same input with the hint off and on | Standalone, `--budget-mib 512 --repeats 3 --duration-seconds 5`, DiskSpd and a driver supporting lab flags 31 |
+| `cache-placement-check` | Neighboring-sector writes, partial reads and concurrent cold misses with the placement hint enabled | Standalone, `--budget-mib 512 --repeats 1`, NTFS with 512-byte logical sectors, no DiskSpd |
 | `cache-recall`, `cache-sustained`, `cache-map-cost`, `cache-concurrency` | Read recall, long mixed use with byte oracles, map polling cost, concurrent streams. Plan 129 primes the write profile before RAM-only write counters start; the scored window still requires zero lower I/O | `cache-sustained` defaults to a 30-minute soak |
 | `ram-read-reference` | RAM-disk Direct and Standard reads, 1M and 4K, one and four threads. Since plan 168 each owned 2 GiB disk waits up to 60 s for RAM headroom first, because the previous disk's memory can still be returning to Windows after its stop | Product default |
 | `ram-read-async` | Same-build off/adaptive comparison of asynchronous split reads, 18 windows | Prints a screen verdict |
@@ -533,6 +535,53 @@ at least the file size and show at least 97% or 81–87% in disk order respectiv
 Normal readiness, telemetry, RAM-only counters and restoration checks apply.
 Compare paired rates and latency, including writes. A layout effect alone
 cannot establish the cost or benefit of a new allocator.
+
+### Paired allocator experiment
+
+Plan 227 adds two standalone suites. Follow section 2 on an idle NTFS data
+disk with 512-byte logical sectors and 4 KiB aligned clusters. Check both
+loaded hashes. The experimental driver starts at copy flags 15. The runner
+requires those flags and write ordering off, then probes 31. An older driver
+refuses the probe.
+
+Run the byte checks under Driver Verifier. They keep 31 active through
+neighboring-sector writes and cold and partial reads, checking the cache
+instance, error count and flags after each case. The runner restores 15.
+
+```powershell
+qcache developer verify Q: --suite cache-placement-check --budget-mib 512 --repeats 1 --output C:\QueueCache-Results
+```
+
+For the timed comparison, turn Verifier off and repeat the section 2
+checklist. This suite returns to 15 after the probe and before file preparation.
+
+```powershell
+qcache developer verify Q: --suite cache-placement --budget-mib 512 --repeats 3 --duration-seconds 5 --diskspd <path> --output C:\QueueCache-Results
+```
+
+Each pair starts with an empty free-order reset, then uses the same 256 MiB
+file and the same 65,536 synchronous 4 KiB writes. Flag 16 adds four
+allocation cursors keyed by the next expected
+disk block. The test compares 15 and 31, reversing the order in repetition 2.
+Read the fill time separately from the DiskSpd scores. It includes issuing
+the writes and excludes payload generation and the full byte comparison.
+
+| Fill order | Scored workload, one thread at depth eight | Purpose |
+|---|---|---|
+| Four ranges, six blocks per turn | 1 MiB sequential reads | Primary target |
+| Same interleaving | 1 MiB sequential rewrites | Existing-slot cost |
+| Sequential | 1 MiB sequential reads | Already ordered control |
+| Shuffled across the file | 4 KiB random reads | Random fill cost and hit control |
+
+Inspect `-fill.json`, both maps, snapshots and telemetry for each case.
+The baseline interleaved map must be 81–87% in order. The candidate can
+score lower or higher. Sequential maps must be at least 97% in order and
+shuffled maps at most 5%. Fill, readback and scored intervals require
+unchanged lower-I/O attempt counters. The runner flushes between phases.
+Check the restored copy flags. A complete run writes `cache-placement.json`
+with paired changes and medians for both throughput and fill time.
+`TARGET_MET` applies only to the interleaved read target. Check every
+`INVESTIGATE` row, including increases in fill time, before applying section 6.
 
 ## 5. Reading results
 

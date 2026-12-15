@@ -24,7 +24,7 @@ public sealed record WorkerJob(string Operation, string Volume, string Reply, Di
     long? DrainSeedBytes = null, string? StartFile = null,
     string? ProcessEvidence = null, ComparisonProvider? Provider = null, string? PrimoCli = null,
     bool DurableCheckpoint = false, bool WriteThroughGeneration2 = false, bool GrowthMarkers = false,
-    bool ProtectTelemetryWorkingSet = false);
+    bool ProtectTelemetryWorkingSet = false, ulong? PlacementFlags = null);
 /// <summary>ReadRecall: QcLabReadRecall mode at capture (null: the driver has none), restored afterwards.</summary>
 public sealed record RecoverySnapshot(int SchemaVersion, DiskTarget Target, WriteCacheState State,
     bool Timing, string Profiles, DateTimeOffset Captured, string Machine, ulong? ReadRecall = null,
@@ -784,6 +784,8 @@ public static class VerificationWorker
                     state = await AwaitCleanAsync(state, device.GetWriteCacheState, ConfigurationManager.EnsureHealthy,
                         waited => Stage(FormattableString.Invariant($"pending background writes drained on their own after {waited.TotalSeconds:F1} s")));
                 var capturedDiagnostics = device.GetDiagnostics();
+                if (capturedDiagnostics.CopyFlags == CachePlacement.CandidateFlags)
+                    throw new InvalidDataException("A placement experiment is already active. Check its run and restoration before starting another suite.");
                 var capturedSnapshot = new RecoverySnapshot(1, target, state, device.GetPerformance().TimingEnabled != 0,
                     Profiles(), DateTimeOffset.UtcNow, Environment.MachineName, capturedDiagnostics.ReadRecall?.Mode,
                     capturedDiagnostics.CallerRouting?.Backoff, capturedDiagnostics.CopyFlags, capturedDiagnostics.FlushOrder?.Mode);
@@ -951,6 +953,13 @@ public static class VerificationWorker
             case "control":
                 device.Control(job.Action, value: job.Value);
                 result = device.GetWriteCacheState();
+                break;
+            case "placement-fill":
+                if (job.Suite != CachePlacement.Suite || job.BudgetMiB != CachePlacement.BudgetMiB ||
+                    job.PlacementFlags is not (CachePlacement.ProductFlags or CachePlacement.CandidateFlags))
+                    throw new ArgumentException("Unexpected placement fill request.");
+                result = CachePlacement.Fill(device, WorkloadFile(target, job.WorkDirectory,
+                    CacheExercisePlan.Targets(job.BudgetMiB, 1).Single().Name), checked((int)job.Value), job.PlacementFlags.Value);
                 break;
             case "locality-fill":
                 if (job.Suite != CacheLocality.Suite || job.BudgetMiB != CacheLocality.BudgetMiB)

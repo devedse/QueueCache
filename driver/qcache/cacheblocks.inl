@@ -74,8 +74,8 @@ static void Link(QC_CACHE* c, ULONG i)
         s->DirtySince = NowMs();
     }
 }
-// Free slots are tracked per 256 KiB chunk (64 slots, one bit each). Allocation fills one
-// open chunk upwards and then opens a wholly free chunk, else the partial chunk whose state
+// Free slots are tracked per 256 KiB chunk (64 slots, one bit each). Each cursor fills
+// its open chunk upwards and then opens a wholly free chunk, else the partial chunk whose state
 // changed last. Measured: only the order inside a chunk matters, and descending or scattered
 // order inside one costs up to 45% (CACHE_LAYOUT_INVESTIGATION_20261008.md). The lists change
 // only when a chunk changes state, so every operation is O(1).
@@ -130,35 +130,39 @@ static void ResetChunks(QC_CACHE* c)
         c->Chunks[j].Free = ~0ULL;
         LinkChunk(c, j);
     }
-    c->OpenChunk = NoSlot;
-    c->OpenNext = 0;
+    c->Open = {NoSlot, 0};
+    QcResetPlacement(c->Placement);
 }
-static ULONG TakeSlot(QC_CACHE* c)
+static ULONG TakeSlot(QC_CACHE* c, QC_SLOT_CURSOR& cursor)
 {
     for (int attempt = 0; attempt < 2; ++attempt)
     {
-        if (c->OpenChunk != NoSlot && c->OpenNext < SlotsPerSlab)
+        if (cursor.ChunkIndex != NoSlot && cursor.Next < SlotsPerSlab)
         {
-            const auto bits = c->Chunks[c->OpenChunk].Free & (~0ULL << c->OpenNext);
+            // Another cursor may have used any of these slots since our last
+            // allocation. Always consult the live bitmap, even on an exact match.
+            const auto bits = c->Chunks[cursor.ChunkIndex].Free & (~0ULL << cursor.Next);
             if (bits)
             {
                 ULONG bit;
                 _BitScanForward64(&bit, bits);
-                c->OpenNext = bit + 1;
-                const auto i = c->OpenChunk * SlotsPerSlab + bit;
+                cursor.Next = bit + 1;
+                const auto i = cursor.ChunkIndex * SlotsPerSlab + bit;
                 SetSlotFree(c, i, false);
                 return i;
             }
         }
-        c->OpenChunk = c->ChunkHead[1] != NoSlot ? c->ChunkHead[1] : c->ChunkHead[0];
-        c->OpenNext = 0;
+        cursor.ChunkIndex = c->ChunkHead[1] != NoSlot ? c->ChunkHead[1] : c->ChunkHead[0];
+        cursor.Next = 0;
     }
     NT_ASSERT(FALSE); // Callers make room first (Count < Capacity), as with the old free list.
     return NoSlot;
 }
-static ULONG AllocateSlot(QC_CACHE* c, bool dirty = true, bool read = false)
+static ULONG AllocateSlot(QC_CACHE* c, LONGLONG blockOffset, bool dirty = true, bool read = false)
 {
-    const auto i = TakeSlot(c);
+    auto& cursor = (c->CopyFlags & QcCopyPlacement)
+        ? QcPlacementCursor(c->Placement, static_cast<ULONGLONG>(blockOffset) / Chunk) : c->Open;
+    const auto i = TakeSlot(c, cursor);
     auto s = &c->Slots[i];
     s->Dirty = dirty;
     s->ReadClass = read;

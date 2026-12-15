@@ -46,7 +46,7 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 226, "plan 226 adds the opt-in resident layout comparison");
+        Check(VerificationPlan.Version == 227, "plan 227 adds the paired placement experiment");
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&
@@ -1751,6 +1751,20 @@ internal static class VerificationRunnerTests
                 // CI's build task runs at below-normal priority. These fixture cases
                 // explicitly satisfy the real runner gate; no driver or DiskSpd runs.
                 hostProcess.PriorityClass = System.Diagnostics.ProcessPriorityClass.Normal;
+                {
+                    var parent = store.PathFor("placement-unsupported");
+                    var runner = new VerificationRunner(executable, [.. prefix, "--fake-verification", "placement-unsupported"], store.PathFor("leases"));
+                    var exit = await runner.RunAsync(new("Q:", CachePlacement.Suite, Output: parent, DiskSpd: executable,
+                        BudgetMiB: 512, Repeats: 3, DurationSeconds: 5), null, CancellationToken.None);
+                    var directory = Directory.GetDirectories(parent).Single();
+                    using var status = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "status.json")));
+                    var restore = JsonSerializer.Deserialize<WorkerJob>(File.ReadAllText(Directory.GetFiles(directory, "*-restore.job.json").Single()));
+                    Check(exit != 0 && status.RootElement.GetProperty("Status").GetString() == "INCOMPLETE" &&
+                        status.RootElement.GetProperty("Expected").GetInt32() == 24 && status.RootElement.GetProperty("Collected").GetInt32() == 0 &&
+                        File.Exists(Path.Combine(directory, "placement-probe.json")) && !Directory.GetFiles(directory, "*-prepare.job.json").Any() &&
+                        restore?.RequireCopyFlagsRestore == true && File.Exists(Path.Combine(directory, "restored.json")) &&
+                        File.Exists(Path.Combine(directory, "FINISHED.txt")), "ignored placement bit stops before file preparation and requires flag restoration");
+                }
                 foreach (var mode in new[] { "concurrent-empty-checks", "concurrent-failed-checks" })
                 {
                     var parent = store.PathFor(mode);
@@ -2258,6 +2272,13 @@ internal static class VerificationRunnerTests
             reply = new RecoverySnapshot(1, new QueueCache.Operations.DiskTarget('Q', 99999, 50L << 30, "fixture-only") { DiskBytes = 50L << 30 },
                 new QueueCache.Management.WriteCacheState(0, 0, 50UL << 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
                 false, "[]", DateTimeOffset.UtcNow, Environment.MachineName);
+        if (mode == "placement-unsupported")
+        {
+            if (reply is RecoverySnapshot capture)
+                reply = capture with { State = capture.State with { Instance = 7 }, CopyFlags = 15, FlushOrderMode = 0 };
+            if (job.Operation == "snapshot")
+                reply = new { State = new { Instance = 7 }, Diagnostics = new { CopyFlags = 15 }, Performance = new { } };
+        }
         RunStorage.AtomicJson(job.Reply, reply);
         return 0;
     }

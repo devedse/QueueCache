@@ -118,6 +118,11 @@ internal static class VerificationCommands
                                  1M Q8T1 target, Q1T1 and Q2T4 controls; 18 cases at --repeats 3.
               cache-locality     Same file with sequential or interleaved fills, then resident 1 MiB Q8 reads and rewrites.
                                  --budget-mib 512, --repeats 1..3, DiskSpd. Four windows per repetition.
+              cache-placement    Opt-in same-build copy flags 15/31 with identical interleaved, sequential and shuffled 4 KiB fills.
+                                 Resident 1 MiB Q8 read/rewrite targets and sequential read / random 4 KiB read controls.
+                                 --budget-mib 512 --repeats 3 --duration-seconds 5, DiskSpd. 24 windows.
+              cache-placement-check Neighbor sectors, partial reads and concurrent cold misses with flags 31.
+                                 --budget-mib 512 --repeats 1, no DiskSpd. Requires NTFS with 512-byte sectors.
               cache-concurrency  Separate fitting files; 1/2/4 streams at total Q8, Q1 control, RAM-only and background-drain writes.
               cache-sustained    Six mixed read/write episodes with concurrent byte oracles and idle rereads, never clearing.
                                  --repeats 1, --soak-seconds 1800 (default); minimum 120 is a smoke test.

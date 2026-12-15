@@ -1,6 +1,7 @@
 using System.Text.Json;
 using QueueCache.Developer.Verification;
 using QueueCache.Management;
+using QueueCache.Operations;
 
 internal static class CacheExerciseTests
 {
@@ -58,6 +59,54 @@ internal static class CacheExerciseTests
             Reject(() => CacheLocality.ValidateMap(map with { Used = new byte[1024] }, 7, run));
             Reject(() => CacheLocality.ValidateMap(map, 7, run == 6 ? 64 : 6));
         }
+#pragma warning disable CA1416 // Pure plan, address and comparison contracts in the Windows-targeted assembly.
+        var paired = locality with { Suite = CachePlacement.Suite };
+        VerificationPlan.Validate(paired);
+        var windows = CacheExercisePlan.Cases(paired);
+        Check(windows.Count == 24 && windows.Select(c => c.Id).Distinct().Count() == 24 &&
+              windows.All(c => c.Id.StartsWith("placement-v227-") && c.QueueDepth == 8 && c.Streams == 1 &&
+                  c.Seconds == 5 && !c.BackgroundDrain), "Placement is a short, fixed, opt-in comparison.");
+        var shapes = windows.GroupBy(c => (c.Workload, c.FillRunBlocks)).ToArray();
+        Check(shapes.Select(g => g.Key).SequenceEqual([("read", 6), ("write", 6), ("read", 64), ("random-read", 0)]) &&
+              shapes.All(g => g.Select(c => c.CopyFlags).SequenceEqual([15UL, 31UL, 31UL, 15UL, 15UL, 31UL])),
+            "All four placement pairs alternate modes and preserve identical inputs.");
+        Reject(() => VerificationPlan.Validate(paired with { BudgetMiB = 1024 }));
+        Reject(() => VerificationPlan.Validate(paired with { Repeats = 2 }));
+        Reject(() => VerificationPlan.Validate(paired with { DurationSeconds = 4 }));
+        Reject(() => VerificationPlan.Validate(paired with { CaseFilter = "run6" }));
+        Reject(() => VerificationPlan.Validate(paired with { DiskSpd = null }));
+        var byteChecks = paired with { Suite = CachePlacement.CheckSuite, DiskSpd = null, Repeats = 1 };
+        VerificationPlan.Validate(byteChecks);
+        Check(VerificationPlan.Integrity(byteChecks).Select(test => test.Operation)
+                .SequenceEqual(["concurrent-sectors", "partial-read-accounting"]) &&
+            CacheExercisePlan.Cases(byteChecks).Count == 0 && VerificationPlan.Integrity(paired).Count == 0,
+            "Placement byte tests run separately from the timing-off comparison.");
+        Reject(() => VerificationPlan.Validate(byteChecks with { Repeats = 3 }));
+        Reject(() => VerificationPlan.Validate(byteChecks with { DiskSpd = Environment.ProcessPath }));
+        foreach (var run in new[] { 0, 6, 64 })
+        {
+            var offsets = CachePlacement.FillOffsets(run);
+            Check(offsets.SequenceEqual(CachePlacement.FillOffsets(run)) &&
+                offsets.Order().SequenceEqual(Enumerable.Range(0, 65536).Select(i => i * 4096)),
+                "Each fill issues the same deterministic permutation of every file block once.");
+            var links = offsets.Chunk(64).Sum(chunk => chunk.Zip(chunk.Skip(1)).Count(pair => pair.Second == pair.First + 4096));
+            Check(run == 64 ? links == 63 * 1024 : run == 6 ? links == 210 * 256 : links < 100,
+                "Sequential, interleaved and shuffled inputs have distinct adjacency.");
+        }
+        Reject(() => CachePlacement.FillOffsets(2));
+        var pairedSamples = windows.Select(c => new CachePlacementReport.Sample(c.Id, c.CopyFlags == 15 ? 100 : 107,
+            c.FillRunBlocks == 0 && c.CopyFlags == 31 ? 104 : 100)).ToArray();
+        var comparisons = CachePlacementReport.Compare(pairedSamples);
+        Check(comparisons.Count == 8 && comparisons.Count(c => c.Outcome == "TARGET_MET") == 1 &&
+              comparisons.Single(c => c.Outcome == "INVESTIGATE") is { RunBlocks: 0, Metric: "Fill ms" } &&
+              comparisons.All(c => c.PairedChangesPercent.Length == 3), "A target win cannot hide a slower random fill.");
+        Reject(() => CachePlacementReport.Compare(pairedSamples[..^1]));
+        Reject(() => CachePlacementReport.Compare([pairedSamples[1], .. pairedSamples[1..]]));
+        Reject(() => CachePlacementReport.Compare([pairedSamples[0] with { FillMilliseconds = 0 }, .. pairedSamples[1..]]));
+        pairedSamples[0] = pairedSamples[0] with { MiBPerSecond = 108 };
+        Check(CachePlacementReport.Compare(pairedSamples).Any(c => c.Outcome == "TARGET_NOT_MET"),
+            "Overlapping ranges and a reversed pair block a placement win despite the higher median.");
+#pragma warning restore CA1416
         var concurrency = CacheExercisePlan.Cases(options);
         foreach (var streams in new[] { 1, 2, 4 })
         {
@@ -207,6 +256,48 @@ internal static class CacheExerciseTests
         var performance = JsonSerializer.Deserialize<CachePerformance>("{\"Frequency\":10000000}")!;
         var diagnostics = new CacheDiagnostics(0, 0, 0, 0, 0, 0, 0, 0, 0) { Attribution = JsonSerializer.Deserialize<CacheAttribution>("{}")! };
         var before = new CacheLayoutSnapshot(state, performance, diagnostics);
+#pragma warning disable CA1416 // In-memory snapshots and map validation only, without device access.
+        var initial = new RecoverySnapshot(1, new DiskTarget('Q', 1, 8L << 30, "fixture"), state, false,
+            "", DateTimeOffset.UtcNow, "test", CopyFlags: 15, FlushOrderMode: 0);
+        CachePlacement.ValidateOriginal(initial, before with { Diagnostics = diagnostics with { CopyFlags = 15 } });
+        Reject(() => CachePlacement.ValidateOriginal(initial, before));
+        Reject(() => CachePlacement.ValidateRecovery(initial with { CopyFlags = null }));
+        Reject(() => CachePlacement.ValidateRecovery(initial with { CopyFlags = 31 }));
+        Reject(() => CachePlacement.ValidateRecovery(initial with { FlushOrderMode = 1 }));
+        Reject(() => CachePlacement.ValidateRecovery(initial with { FlushOrderMode = null }));
+        var checkedBytes = before with { State = disabled, Diagnostics = diagnostics with { CopyFlags = 31 } };
+        CachePlacement.ValidateCheck(initial, checkedBytes);
+        Reject(() => CachePlacement.ValidateCheck(initial, before));
+        Reject(() => CachePlacement.ValidateCheck(initial, checkedBytes with { State = disabled with { Instance = 8 } }));
+        Reject(() => CachePlacement.ValidateCheck(initial, checkedBytes with { State = disabled with { Errors = 1 } }));
+        var prepared = state with { BudgetBytes = 512UL << 20, PayloadCapacity = 480UL << 20, Options = new(Drain: DrainAlgorithm.Deferred) };
+        var start = before with { State = prepared, Diagnostics = diagnostics with { FlushOrder = JsonSerializer.Deserialize<CacheFlushOrder>("{\"Mode\":0}") } };
+        CachePlacement.ValidateStart(start);
+        Reject(() => CachePlacement.ValidateStart(start with { State = prepared with { OccupiedSlots = 65 } }));
+        Reject(() => CachePlacement.ValidateStart(start with { State = prepared with { Flags = prepared.Flags & ~32u } }));
+        Reject(() => CachePlacement.ValidateStart(start with { State = prepared with { Options = new() } }));
+        CachePlacement.ValidateBoundary(state, state, 31, 31);
+        Reject(() => CachePlacement.ValidateBoundary(state, state, 15, 31));
+        Reject(() => CachePlacement.ValidateBoundary(state, state, null, 31));
+        Reject(() => CachePlacement.ValidateBoundary(state, state with { Generation = 4 }, 31, 31));
+        Reject(() => CachePlacement.ValidateBoundary(state, state with { Instance = 8 }, 31, 31));
+        var full = new CacheLayoutMap(262144, 3, 1024, Enumerable.Repeat((byte)64, 1024).ToArray(),
+            new byte[1024], new byte[1024], Enumerable.Repeat((byte)63, 1024).ToArray());
+        var allocation = prepared with { PayloadCapacity = 256UL << 20 };
+        var broken = full with { Ordered = Enumerable.Repeat((byte)52, 1024).ToArray() };
+        CachePlacement.ValidateMap(full, 7, allocation, 64, 15);
+        CachePlacement.ValidateMap(full, 7, allocation, 6, 31);
+        CachePlacement.ValidateMap(broken, 7, allocation, 6, 15);
+        CachePlacement.ValidateMap(broken, 7, allocation, 6, 31); // No gain is still a valid result.
+        CachePlacement.ValidateMap(full with { Ordered = new byte[1024] }, 7, allocation, 0, 31);
+        Reject(() => CachePlacement.ValidateMap(full, 7, allocation, 6, 15));
+        Reject(() => CachePlacement.ValidateMap(full, 7, allocation, 0, 31));
+        Reject(() => CachePlacement.ValidateMap(broken, 7, allocation, 64, 31));
+        Reject(() => CachePlacement.ValidateMap(full, 8, allocation, 6, 31));
+        Reject(() => CachePlacement.ValidateMap(full, 7, prepared, 6, 31));
+        Reject(() => CachePlacement.ValidateMap(full with { Generation = 4 }, 7, allocation, 6, 31));
+        Reject(() => CachePlacement.ValidateMap(full with { Used = new byte[1024] }, 7, allocation, 6, 31));
+#pragma warning restore CA1416
         var after = before with { State = state with { AcceptedBytes = 4096, ReadHitBytes = 4096 } };
         var callerFirst = before with { Diagnostics = diagnostics with { CallerRouting = new(256, 10, 0, 0, 0, 0, 0, 0, 0) } };
         var callerLast = after with { Diagnostics = diagnostics with { CallerRouting = new(256, 20, 0, 0, 0, 0, 0, 5, 0) } };
