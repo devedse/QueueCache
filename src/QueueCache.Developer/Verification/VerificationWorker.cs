@@ -1076,6 +1076,12 @@ public static class VerificationWorker
                 var sectorChecks = await ConcurrentSectorOracle.Run(target, device, job.WorkDirectory!, job.Reply + ".evidence");
                 RunStorage.AtomicJson(job.Reply, sectorChecks);
                 return sectorChecks.All(c => c.Result == "PASS") ? 0 : 1;
+            case var shared when SharedBlockWritePlan.IsOperation(shared):
+                var sharedChecks = await ConcurrentSectorOracle.RunSharedBlock(target, device, job.WorkDirectory!, job.Reply + ".evidence",
+                    SharedBlockWritePlan.ModeOf(shared));
+                RunStorage.AtomicJson(job.Reply, sharedChecks);
+                ReportFailures(sharedChecks, Console.Error);
+                return sharedChecks.Length > 0 && sharedChecks.All(c => c.Result is "PASS" or "SKIP") ? 0 : 1;
             case "partial-read-accounting":
                 var partialChecks = PartialReadScenarios.Run(target, device, job.WorkDirectory!, job.BudgetMiB,
                     observation => RunStorage.AtomicJson(job.Reply + "." + observation.Id + ".json", observation)).ToList();

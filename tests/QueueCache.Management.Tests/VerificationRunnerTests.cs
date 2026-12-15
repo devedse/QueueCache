@@ -46,7 +46,7 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 225, "plan 225 fixes the ordered end check of the cost and sustained experiments, without expanding the retained matrix");
+        Check(VerificationPlan.Version == 228, "plan 228 adds the standalone shared-block-writes suite (R2) without expanding the retained matrix");
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&
@@ -1786,6 +1786,24 @@ internal static class VerificationRunnerTests
                         "partial accounting failures retain completion and independent restoration evidence");
                     OwnedProcess.EnsureStopped(directory);
                 }
+                foreach (var mode in new[] { "shared-block-incomplete", "shared-block-offloaded" })
+                {
+                    var parent = store.PathFor(mode);
+                    var runner = new VerificationRunner(executable, [.. prefix, "--fake-verification", mode], store.PathFor("leases"));
+                    var exit = await runner.RunAsync(new("Q:", Suite: SharedBlockWritePlan.Suite, Output: parent),
+                        new InlineProgress(_ => { }), CancellationToken.None);
+                    var directory = Directory.GetDirectories(parent).Single();
+                    using var state = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "status.json")));
+                    using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "manifest.json")));
+                    Check(exit != 0 && state.RootElement.GetProperty("Status").GetString() == "INCOMPLETE" &&
+                        state.RootElement.GetProperty("Expected").GetInt32() == 3 &&
+                        state.RootElement.GetProperty("Collected").GetInt32() == 1 &&
+                        manifest.RootElement.GetProperty("ExpectedCases")[0].GetString() == "shared-block-writes-v228-fast",
+                        "shared-block cases stop at incomplete or failed byte/offload checks: " + mode);
+                    Check(File.Exists(Path.Combine(directory, "restored.json")) && File.Exists(Path.Combine(directory, "FINISHED.txt")),
+                        "shared-block failures retain completion and independent restoration evidence");
+                    OwnedProcess.EnsureStopped(directory);
+                }
                 foreach (var mode in new[] { "ram-reference-empty", "ram-reference-failed" })
                 foreach (var suiteName in new[] { "ram-read-reference" })
                 {
@@ -2240,6 +2258,17 @@ internal static class VerificationRunnerTests
         if (job.Operation == "partial-read-accounting")
             reply = mode == "partial-empty-checks" ? Array.Empty<QueueCache.Operations.CheckResult>() :
                 new QueueCache.Operations.CheckResult[] { new("fixture-partial", "FAIL", "fixture accounting mismatch") };
+        if (SharedBlockWritePlan.IsOperation(job.Operation))
+        {
+            var sharedPrefix = SharedBlockWritePlan.CheckPrefix(SharedBlockWritePlan.ModeOf(job.Operation));
+            var complete = SharedBlockWritePlan.Layouts.Select(layout => $"{sharedPrefix}/{layout.Name}")
+                .Append(sharedPrefix + "/after-flush").Append(sharedPrefix + "/after-disable")
+                .Select(name => new QueueCache.Operations.CheckResult(name, "PASS", "fixture")).ToArray();
+            reply = mode == "shared-block-incomplete" ? complete[..^1] : mode == "shared-block-offloaded"
+                ? complete.Select(check => check.Name.EndsWith("/trailing-edge", StringComparison.Ordinal)
+                    ? check with { Result = "FAIL", Detail = "fixture: a partial-edge write copy was offloaded" } : check).ToArray()
+                : complete;
+        }
         if (job.Operation is "disk-removal-eject" or "disk-removal-eject-windows")
             reply = new QueueCache.Operations.DiskEjectResult(new(99999, "fixture-only", "fixture", ["Q:"], true, null),
                 mode == "removal-veto" ? 23u : 0, mode == "removal-veto" ? 8u : 0, mode == "removal-veto" ? "fixture-device" : "",

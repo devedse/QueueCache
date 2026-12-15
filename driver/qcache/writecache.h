@@ -451,7 +451,9 @@ struct QC_CHUNK
 static constexpr ULONG QcPagingReadSlots = 64;
 static constexpr ULONG QcPagingPinBlocks = 256; // 1 MiB of 4 KiB cache blocks.
 // An offloaded request: a read, or the payload copy of a large write whose
-// blocks the request worker already admitted (and marked Filling).
+// blocks the request worker already admitted (and marked Filling). A write copy
+// always covers whole 4 KiB blocks (QcWholeBlocks), so its exact byte range is
+// also its block range for every overlap check.
 struct QC_PAGING_READ
 {
     PIRP Irp; // Null when free.

@@ -39,6 +39,8 @@ still to do. Open items link to their details.
 | [Hard disks, SATA and NVMe SSDs](#not-yet-proven) | ❌ | One Ceph-backed VM measured; one iSCSI-booted PC ran functional checks |
 | [Test-VM fixture margins (RAM-disk headroom, fragmented lab volume)](#not-yet-proven) | ❌ | Test harness only |
 | Found by code review, never observed: when a volume's first length query failed, a request that had found the query in progress but had not yet started waiting could wait until a later query succeeded, possibly forever (the driver signalled a failed query's outcome and then withdrew the signal, which could also erase a later success's signal). If that request was the volume's request worker, the volume's queued I/O and its removal waited with it | ✅ | The build after 0.4.932.1: the query's state and its completion signal change together under one lock, so every request that joined a query returns when that query ends, successful or not, without repeating it; a later request retries a failed query, and the length, sector size and RAM-disk identity are stored before the volume is marked ready. Not yet run on the VM; no lab hook forces the interleaving |
+| [Found by code review, never observed: on a volume with 512-byte sectors, an unbuffered write of 256 KiB or more that covered its first or last 4 KiB cache block only partly could lose its sectors in that block, leave a cache flush waiting for good, or write them into a reused block of other data, when a write to another sector of that block completed during its copy](#large-writes-no-longer-share-a-partly-covered-cache-block-with-an-offloaded-copy) | ✅ | The build after 0.4.932.1: only a write covering whole 4 KiB blocks copies on an offloaded thread; one with a partly covered edge block copies on the request worker, like every smaller write (stabilization R2). Not yet run on the VM (`shared-block-writes`) |
+| [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) releases the cached clean copy of each 4 KiB block it touches, even while an offloaded read of other sectors of that block still uses the copy](#a-direct-write-can-release-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ❌ | Open: not reproduced, no fix yet; needs one file read and written in sector units at the same moment |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -660,6 +662,25 @@ policy; old/new comparisons use a runtime switch in the current build instead of
 downgrading. The `qcachelab` service name and `labWriteCache` package key are kept
 for upgrades and do not mean a separate driver edition.
 
+### A direct write can release a cached block that a read of its other sectors still uses
+
+Found by code review while tracing stabilization item R2 on the build after
+0.4.932.1; never observed. A write the driver sends straight to the disk (`DirectWrite`:
+Strict write-through and paging writes kept off the cache; also the barrier fallback of
+a write larger than the cache's write share) drops the cached clean copy of every 4 KiB
+block it touches (`InvalidateCleanRange`), and that helper does not check pins. Before
+the write, the request worker waits only for offloaded reads whose bytes overlap it. An
+offloaded read of other sectors of the same block (a partly cached miss, or a large
+RAM hit) keeps running and still uses the released copy: if the slot is reused for
+another block before that read copies from it, the read can return that block's bytes,
+and its unpin then underflows the new owner's pin count (the slot is never released
+again), or, for a copy already marked to go when unpinned, releases the slot a second
+time and damages the cache's index and lists. NTFS with 4 KiB clusters never puts two
+files in one block, so this needs a program that reads and writes one file in 512-byte
+units at the same moment on a 512-byte-sector volume. A fix should keep a pinned clean
+copy allocated (drop only the written sectors from its valid mask, or retire it when
+unpinned) and needs a regression test; it is not part of the R2 change.
+
 ### Desktop telemetry is partial
 
 The app shows live state and bounded history, but interval versus lifetime labels,
@@ -847,6 +868,56 @@ accepted. The earlier VirtIO rejection (virtio-win issue #1574) therefore no
 longer applies to this VM; when that changed was not recorded. TRIM correctness
 is verified on a VHDX (`trim-cache`): trimmed pending data is dropped, not
 written, and everything else reads back exactly.
+
+### Large writes no longer share a partly covered cache block with an offloaded copy
+
+Found by code review (stabilization item R2), never observed on a run. The cache keeps
+4 KiB blocks with one valid bit per 512-byte sector, but its "being filled" flag
+(`Filling`) belongs to the whole block. Up to 0.4.932.1, a fitting non-paging write of
+256 KiB or more that spans at most 256 blocks handed its payload copy to an
+offloaded-request thread. That copy's entry protects its exact byte range: a later
+write waits only if its bytes overlap (`QcCacheProcess`, `PagingReadsOverlap`), and a
+caller-thread write declines only then. On a volume with 512-byte sectors a write of
+256 KiB + 512 bytes at a block boundary covers only the first sector of its last block,
+so a 512-byte write to the second sector of that block did not wait. Its admission
+checked pins, in-flight drains and sealed groups but not `Filling`, reused the block the
+copy was still filling, and its `FinishWrite` cleared `Filling` for the whole block. A
+drainer could then write the block's valid sectors (only the second one) and mark it
+clean or release it before the first copy published its sector:
+
+- the first write's sector was never written to the disk (it was gone once its clean
+  block was evicted), while its bytes still counted as unwritten, so every later flush,
+  disable or shutdown drain waited for good;
+- if the block had been released and reused, the late copy wrote into another block's
+  buffer and its publication marked that block's sector valid and its fill finished;
+- with write ordering on, a write-through large write seals its group when admitted,
+  so the neighbour created a newer version without the copy's sectors; the copy then
+  filled either that newer version (leaving the older one marked filling, so its group
+  never drained) or the older one (hidden behind the newer one until written out).
+
+The leading edge (a write starting one sector before a block boundary) and two
+offloaded writes sharing a block behaved the same. Reads were safe: a read whose bytes
+overlap waits, and one of other sectors copies only its own sectors.
+
+**Fix (the build after 0.4.932.1):** only a write whose start and end are both on 4 KiB
+block boundaries is offloaded (`QcWholeBlocks`); one with a partly covered edge block is
+copied on the request worker, which takes nothing else until it has published it, as
+for every write below 256 KiB. An offloaded copy then owns whole blocks, so every
+request touching one of them overlaps its bytes and waits, and no admission meets
+another request's `Filling` block (asserted in checked builds). Rounding every
+byte-range check against an offloaded copy to 4 KiB blocks instead was rejected: the
+worker's write and read waits, the caller-thread decline, read offload and page-in
+progress would all have had to agree, and the measured workloads (DiskSpd,
+CrystalDiskMark, NTFS cluster I/O) already write whole blocks. Unaligned large writes
+lose only their parallel copy. No lower I/O, wait or drain was added to admission.
+
+**Verification gap:** host and compile-time checks only. `shared-block-writes` (plan
+228) races such writes against a 512-byte neighbour in Fast, Strict and ordered Fast,
+compares every byte through the cache, after a flush and after disable, and requires
+that no partial-edge copy is offloaded while a whole-block control is; it has not run on
+the VM. The race itself is timing-dependent: no lab hold exists for an offloaded copy,
+so a pass on an older driver could not prove the interleaving, but the counter check
+fails there at the first offloaded partial-edge pair.
 
 ## Verification record
 

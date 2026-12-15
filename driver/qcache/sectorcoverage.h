@@ -36,6 +36,17 @@ static_assert(QcSectorMask(3584, 512) == 128);
 static_assert(QcSectorMask(512, 1024) == 6);
 static_assert(QcCovers(6, 512, 1024));
 static_assert(!QcCovers(6, 0, 1024));
+// True when [offset, offset + length) starts and ends on 4 KiB block boundaries, so every block it
+// touches is wholly its own. Only such a write hands its payload copy to an offloaded-request thread
+// (R2): an offloaded copy's range is compared by bytes, while Filling is one flag per block, so a
+// byte-disjoint request could otherwise share, publish and drain a partly covered edge block mid-copy.
+constexpr bool QcWholeBlocks(long long offset, unsigned long long length)
+{
+    return offset % 4096 == 0 && length % 4096 == 0;
+}
+static_assert(QcWholeBlocks(0, 262144) && QcWholeBlocks(8192, 4096) && QcWholeBlocks(1LL << 40, 1048576));
+static_assert(!QcWholeBlocks(0, 262144 + 512) && !QcWholeBlocks(4096 - 512, 262144 + 512) &&
+              !QcWholeBlocks(512, 262144) && !QcWholeBlocks(4096 + 512, 262144 - 512));
 // Sectors of the 4 KiB block at blockStart that a sector-aligned TRIM range covers.
 constexpr unsigned QcTrimMask(long long blockStart, long long rangeStart, unsigned long long rangeLength)
 {

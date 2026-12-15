@@ -62,6 +62,23 @@ internal sealed class AlignedFile : IDisposable
         if (count != data.Length)
             throw new IOException("Short unbuffered write.");
     }
+    /// <summary>Fills the transfer buffer without writing, so <see cref="WritePrepared"/> submits at once
+    /// (racing writers whose buffer copy must not delay their request).</summary>
+    public void Prepare(byte[] data)
+    {
+        if (data.Length == 0 || data.Length > capacity)
+            throw new ArgumentException("Transfer does not fit the buffer.");
+        Marshal.Copy(data, 0, memory, data.Length);
+    }
+    /// <summary>Writes the first <paramref name="length"/> bytes placed by <see cref="Prepare"/>.</summary>
+    public void WritePrepared(long offset, int length)
+    {
+        Seek(offset, length);
+        if (!WriteFile(handle, memory, (uint)length, out var count, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (count != length)
+            throw new IOException("Short unbuffered write.");
+    }
     public void Read(long offset, byte[] data)
     {
         Seek(offset, data.Length);

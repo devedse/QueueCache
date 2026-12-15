@@ -36,7 +36,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 225, "plan 225 lets ordered cost and sustained cases end at the checkpoint's ordered boundary");
+        Check(VerificationPlan.Version == 228, "plan 228 adds the shared-block-writes suite (R2); 226 and 227 belong to the unmerged placement experiment");
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
         Check(VerificationPlan.Integrity(progressOptions).Single().Id == "paging-read-progress-v215" &&
@@ -968,6 +968,7 @@ internal static class DiagnosticContracts
         RunComparisonContracts(Check, Reject);
         CompareDrainContracts.Run(Check, Reject);
         CompareDrainReadContracts.Run(Check, Reject);
+        SharedBlockWriteContracts.Run(Check, Reject);
         DrainLockContracts.Run(Check, Reject);
         RunTreeDecisionContracts(Check, Reject);
         RunReadTailDecisionContracts(Check, Reject);

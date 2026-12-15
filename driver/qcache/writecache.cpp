@@ -3105,6 +3105,11 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
     for (auto block = firstBlock; block < end; block += Chunk)
     {
         auto index = FindSlot(c, block);
+        // R2: admission never meets another request's Filling block. The foreground owner finishes
+        // its own copy before it admits anything else, and an offloaded copy owns whole blocks
+        // (QcWholeBlocks), so any write touching them overlaps its bytes and waits (QcCacheProcess)
+        // or declines (caller path). A new version here would hide that copy's sectors.
+        NT_ASSERT(index == NoSlot || !c->Slots[index].Filling);
         if (index == NoSlot || c->Slots[index].InFlight || c->Slots[index].Pins ||
             QcEpochNeedsVersion(FlushOrdering(c), c->Slots[index].Dirty, c->Slots[index].Epoch, writeEpoch))
         {
@@ -3161,9 +3166,14 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
     // A large write's copy can run on an offloaded-request thread, in parallel with
     // other copies. Its entry keeps the range owned until FinishWrite: overlapping
     // writes and reads wait for it (their Filling blocks are not readable) and
-    // controls wait for every entry, exactly as for offloaded reads.
+    // controls wait for every entry, exactly as for offloaded reads. Those waits
+    // compare bytes, so only a write of whole blocks is offloaded (R2): a partly
+    // covered edge block could otherwise take a byte-disjoint neighbour's write,
+    // whose FinishWrite clears the block's Filling mid-copy and lets a drainer
+    // write and retire it before this copy publishes its sectors. Such a write
+    // copies here, as every write below QcCopyOffloadMinBytes does.
     if (!callerPath && !pagingIo && length >= QcCopyOffloadMinBytes && blocks <= QcPagingPinBlocks &&
-        c->ReadThreads[0].Thread && c->CompleteRequest)
+        QcWholeBlocks(offset.QuadPart, length) && c->ReadThreads[0].Thread && c->CompleteRequest)
     {
         KIRQL irql;
         KeAcquireSpinLock(&c->PagingLock, &irql);
@@ -3833,6 +3843,8 @@ bool QcCacheOffloadPagingRead(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes, bool 
 }
 // Payload copy of a write admitted by the request worker (Write). Its blocks are
 // the newest, Filling versions: nothing can replace them while the entry exists.
+// The write covers whole blocks (QcWholeBlocks), so every request touching one of
+// them overlaps the entry's bytes and waits; no other request shares a block.
 static NTSTATUS CopyOffloadedWrite(QC_CACHE* c, const QC_PAGING_READ* entry, ULONG* slots)
 {
     const auto offset = entry->Start;

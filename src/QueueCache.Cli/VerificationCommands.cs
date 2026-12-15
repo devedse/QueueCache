@@ -117,6 +117,10 @@ internal static class VerificationCommands
               cache-read-bookkeeping Same-build copy flags 11/15 (one lookup per block, run-based recency moves):
                                  1M Q8T1 target, Q1T1 and Q2T4 controls; 18 cases at --repeats 3.
               cache-concurrency  Separate fitting files; 1/2/4 streams at total Q8, Q1 control, RAM-only and background-drain writes.
+              shared-block-writes 256 KiB + 512 B writes sharing their first or last 4 KiB cache block with a concurrent
+                                 512-byte write, a partly valid block and a whole-block control; Fast, Strict, ordered Fast.
+                                 Bytes through the cache, after flush + drop-clean and after disable; write-copy offload
+                                 counters (partial edges never offloaded). NTFS 512-byte sectors (4Kn: SKIP); no DiskSpd.
               cache-sustained    Six mixed read/write episodes with concurrent byte oracles and idle rereads, never clearing.
                                  --repeats 1, --soak-seconds 1800 (default); minimum 120 is a smoke test.
               cache-map-cost     Resident 4K reads with map polling off, every 2 s, and every 250 ms.
