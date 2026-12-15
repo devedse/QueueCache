@@ -64,7 +64,7 @@ static UNICODE_STRING AllowedDriverKey;
 static BOOLEAN ClassCoverage, LegacySelector;
 // Lab bisection aid for the volume-filter branch (service value DiagnosticMode, read
 // once at load): 1 = attach as a pure pass-through filter (no cache, no threads),
-// 2 = do not mirror DO_POWER_PAGABLE, 4 = skip paging classification at dispatch,
+// 2 = do not mirror DO_POWER_PAGABLE, 4 = skip paging classification at dispatch (and its counters, V34's included),
 // 8 = never query the length/geometry (see EnsureDeviceGeometry). Lab faults for the
 // optional setup steps (stabilization R9): 16 = no budget control device, 32 = every
 // volume attached as if its shutdown notification failed (no cache), 64 = no volume
@@ -1241,6 +1241,7 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
             QC_DIAGNOSTICS diagnostics;
             QcCacheDiagnostics(&ext->Cache, &diagnostics);
             auto returned = outputLength >= sizeof(diagnostics) ? sizeof(diagnostics) :
+                outputLength >= QcDiagnosticsV33Size ? QcDiagnosticsV33Size :
                 outputLength >= QcDiagnosticsV32Size ? QcDiagnosticsV32Size :
                 outputLength >= QcDiagnosticsV31Size ? QcDiagnosticsV31Size :
                 outputLength >= QcDiagnosticsV30Size ? QcDiagnosticsV30Size :
@@ -1287,7 +1288,7 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
                 returned == QcDiagnosticsV26Size ? 26 : returned == QcDiagnosticsV27Size ? 27 :
                 returned == QcDiagnosticsV28Size ? 28 : returned == QcDiagnosticsV29Size ? 29 :
                 returned == QcDiagnosticsV30Size ? 30 : returned == QcDiagnosticsV31Size ? 31 :
-                returned == QcDiagnosticsV32Size ? 32 : 33;
+                returned == QcDiagnosticsV32Size ? 32 : returned == QcDiagnosticsV33Size ? 33 : 34;
             diagnostics.Size = static_cast<ULONG>(returned);
             RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &diagnostics, returned);
             IoReleaseRemoveLock(&ext->RemoveLock, irp);

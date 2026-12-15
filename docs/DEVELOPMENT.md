@@ -107,6 +107,15 @@ the cache disabled, faulted and suspended with its unwritten data in RAM; D0 res
 cache only after a complete drain, and explicit Retry recovers it. Diagnostics V33 counts
 those failed drains and the device power requests sent down.
 
+Paging requests are classified by the file they belong to (`RequestFileObject` in
+`writecache.cpp`): ordinary file-cache and mapped-file traffic may use RAM, page-file
+and unknown-origin requests may not. Below the file system that file is normally only in
+the request's original file object, a field Windows reserves; the function states which
+sources it reads and why each stays valid while QueueCache owns the request
+(stabilization R11). Diagnostics V34 counts which source decided each paging request.
+Keep that function free of allocations, locks, waits and file queries: page-file writes
+pass through it under memory pressure.
+
 While an explicit flush drains a healthy enabled Fast cache, independent reads
 may pass queued application flushes. Those flushes remain queued and cannot finish
 early. Read selection still checks every older write for overlap and stops at

@@ -46,7 +46,7 @@ public sealed record TreeDecisionCase(
 /// <summary>Versioned scenarios are data; they never choose filenames themselves.</summary>
 public static class VerificationPlan
 {
-    public const int Version = 229;
+    public const int Version = 230;
     public const string ParallelCopiesSuite = "parallel-copies";
     public const int StressDefaultSeconds = 240;
     /// <summary>Suites that raise the cache's lifetime error count on purpose through lab faults and recover each with
@@ -224,7 +224,7 @@ public static class VerificationPlan
             new("system-active-image-fast", "system-active-image"),
             new("system-active-image-strict", "system-active-image")
         ],
-        "system-paging-recognition" => [new("system-paging-recognition", "system-paging-recognition")],
+        "system-paging-recognition" => [new("system-paging-recognition-v230", "system-paging-recognition")],
         "system-paging-ordering" => [new("system-paging-ordering-v212", "system-paging-ordering")],
         "system-ordering-drain" => [new("system-ordering-drain-v213", "system-ordering-drain")],
         "system-paging-ordering-drain" => [new("system-paging-ordering-drain-v214", "system-paging-ordering-drain")],
@@ -246,7 +246,7 @@ public static class VerificationPlan
         "flush-order-fua-sustained" => [new("flush-order-fua-sustained", "flush-order-fua-sustained")],
         "ordering-faults" => [new("ordering-faults", "ordering-faults")],
         "stress-races" => [new("stress-races", "stress-races")],
-        "app-write-profile" => [new("app-write-profile", "app-write-profile")],
+        "app-write-profile" => [new("app-write-profile-v230", "app-write-profile")],
         "pressure" => [new("pressure-integrity-v190", "pressure")],
         "full" => [new("file-integrity", "files"), new("policy-integrity", "policies")],
         "trim-diagnostic" => [new("trim-cache-enabled", "files", true), new("trim-cache-disabled", "files", false)],

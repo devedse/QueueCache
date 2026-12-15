@@ -55,6 +55,9 @@ internal static class VerificationCommands
                                  Leaves C: disabled/released and records a matching pre-active baseline.
               system-active-image Guarded Fast and Strict 349 MiB BMP byte workloads using normal C: activation.
                                  Accepts reconciled system usage paths and restores C: disabled/released.
+              system-paging-recognition Guarded C: page-file recognition under bounded memory pressure; no cache change but
+                                 drop-clean. Zero reference misses, no split page-file request without the paging flag;
+                                 reports which request field gave each paging request its file object (Diagnostics V34).
               policies           Sector regressions, sustained foreground/drain proof, six policies and disk-byte verification.
                                  No DiskSpd needed.
               stress-races       Lab NTFS volume and its sibling at once: versioned 4K..4M writers, cancelled overlapped
@@ -63,6 +66,8 @@ internal static class VerificationCommands
                                  --repeats 1, --soak-seconds 60..3600 (default 240). Lab disk volumes only.
               pressure           Deferred-age, Idle, watermark and capacity/backpressure byte checks.
                                  Separate from full; no DiskSpd needed.
+              app-write-profile  Buffered, flushed and memory-mapped 256 MiB writes into a fresh 1 GiB Fast cache: each must
+                                 reach RAM; reports the file-object source of their paging writes and the lower writes.
               paging-read-progress  Mapped page-in behind queued application flush during held explicit flush;
                                  --budget-mib 256, non-OS NTFS lab. Native/service witnesses and byte oracles.
               flush-order        Sixteen dependency/version/fault/capacity/TRIM/flush/direct-fallback/setting checks for write ordering, on lab NTFS.

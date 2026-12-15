@@ -13,6 +13,18 @@ Paging-file and unknown-origin requests take coherent ordered lower I/O. Paging
 read misses are not newly retained; resident sectors still serve coherent reads.
 See the [T085 design](history/T085_APPLICATION_CACHING_DESIGN.md).
 
+How a paging request is classified (stabilization R11): the driver needs the file it
+belongs to and asks Windows whether that is a paging file. Below the file system the
+filter's own stack location is empty, so it reads, in order, that location, the
+request's original file object, and for a request the file system split, the master
+request's original file object or the file system's stack location in it. The original
+file object is a field Windows reserves; nothing documented replaces it, and without it
+no buffered or mapped write could be admitted. A request without a recognisable file
+object is unknown origin: never admitted to RAM or kept, ordered direct path. A split
+request that lacks the paging flag is not classified at all and is treated as ordinary
+I/O. Diagnostics V34 counts which field decided each paging request and how many split
+requests lacked the flag ([known issues](KNOWN_ISSUES.md#paging-recognition-reads-a-field-windows-reserves)).
+
 ## Where the cache sits (volume filter)
 
 QueueCache filters volumes: it is the topmost volume filter, directly below the file

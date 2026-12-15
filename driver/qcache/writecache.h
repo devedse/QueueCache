@@ -19,7 +19,8 @@
 //   QcRangesForceDirect (1): paging-marked requests touching these ranges always
 //     take the ordered direct path (verification of that path on test disks).
 //   QcRangesReference (2): observe-only extents of known paging files; the driver
-//     counts paging requests inside them that per-request recognition missed.
+//     counts paging requests inside them that per-request recognition missed and
+//     (V34) paging-file requests outside them and unflagged split requests inside them.
 // Count 0 clears the selected set.
 #define IOCTL_QCACHE_SPECIAL_RANGES_V1 CTL_CODE(0x8844UL, 0xD17UL, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 struct QC_SPECIAL_RANGE
@@ -90,6 +91,16 @@ enum : ULONGLONG
     QcDrainPhase,
     QcLowerFlushPhase,
     QcLowerReadPhase
+};
+// V34 (stabilization R11): the field that supplied a paging request's file object, in the order RequestFileObject
+// (writecache.cpp) consults them; it indexes PagingReadSources and PagingWriteSources.
+enum : ULONG
+{
+    QcPagingSourceOwnStack,       // this filter's own stack location (documented field)
+    QcPagingSourceOriginal,       // the request's Tail.Overlay.OriginalFileObject (reserved field)
+    QcPagingSourceMasterOriginal, // a split request's master: its Tail.Overlay.OriginalFileObject (reserved field)
+    QcPagingSourceMasterStack,    // a split request's master: its current, the file system's, stack location
+    QcPagingSources
 };
 struct QC_DIAGNOSTICS
 {
@@ -214,6 +225,17 @@ struct QC_DIAGNOSTICS
     // 4 = D3) and lower completion status (32 bits) of the last of those; and the time of the last power-down from the
     // start of its drain to its lower completion, in 100 ns units.
     ULONGLONG PowerBarrierFailures, PowerRequestsForwarded, LastPowerState, LastPowerStatus, LastPowerDownTime;
+    // V34 (stabilization R11), counted at dispatch with the V10 classification counters, for every paging request
+    // (routed or not): the paging reads and writes whose file object came from each QcPagingSource; those that found a
+    // pointer that is not a file object (unknown origin, also counted in PagingNoFileObject); and paging requests that
+    // are associated requests (a file system split them with IoMakeAssociatedIrp). Then associated reads and writes
+    // without IRP_PAGING_IO whose master request has it (routed as ordinary I/O, never classified), and those of them
+    // inside a registered reference extent; the driver counts the second after the first and reads it first, so a
+    // snapshot never shows more. Last, requests recognised as paging-file I/O outside every registered reference extent
+    // (the page file grew after its extents were registered).
+    ULONGLONG PagingReadSources[QcPagingSources], PagingWriteSources[QcPagingSources];
+    ULONGLONG PagingNotFileObjects, PagingSplitRequests, UnflaggedPagingSplits, UnflaggedSplitReferenceHits;
+    ULONGLONG PagingFileOutsideReference;
 };
 static constexpr ULONG QcDiagnosticsV1Size = 80;
 static constexpr ULONG QcDiagnosticsV2Size = 216;
@@ -247,7 +269,11 @@ static constexpr ULONG QcDiagnosticsV29Size = 1464;
 static constexpr ULONG QcDiagnosticsV30Size = 1488;
 static constexpr ULONG QcDiagnosticsV31Size = 1536;
 static constexpr ULONG QcDiagnosticsV32Size = 1560;
-static_assert(sizeof(QC_DIAGNOSTICS) == 1600);
+static constexpr ULONG QcDiagnosticsV33Size = 1600;
+static_assert(sizeof(QC_DIAGNOSTICS) == 1704);
+static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingReadSources) == QcDiagnosticsV33Size);
+static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingNotFileObjects) == QcDiagnosticsV33Size + 64);
+static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingFileOutsideReference) == QcDiagnosticsV33Size + 96);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PowerBarrierFailures) == QcDiagnosticsV32Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, SnapshotPreparationsOffloaded) == QcDiagnosticsV31Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, CriticalIoPreparations) == QcDiagnosticsV30Size);
@@ -706,6 +732,10 @@ struct QC_CACHE
     QC_SPECIAL_RANGE ForceDirect[QcSpecialRangeMax], Reference[QcSpecialRangeMax];
     volatile LONG64 PagingAdmittedWrites, PagingAdmittedBytes, PagingDirectWrites;
     volatile LONG64 PagingFileRequests, PagingNoFileObject, PagingHighIrql, PagingReferenceMisses;
+    // V34 (stabilization R11) classification evidence; dispatch increments only (QcCacheRecordPagingIo).
+    volatile LONG64 PagingReadSources[QcPagingSources], PagingWriteSources[QcPagingSources];
+    volatile LONG64 PagingNotFileObjects, PagingSplitRequests, UnflaggedPagingSplits, UnflaggedSplitReferenceHits;
+    volatile LONG64 PagingFileOutsideReference;
 };
 FORCEINLINE bool QcTrackedUsageNotification(PIO_STACK_LOCATION stack)
 {

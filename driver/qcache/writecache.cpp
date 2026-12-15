@@ -328,6 +328,17 @@ void QcCacheDiagnostics(QC_CACHE* c, QC_DIAGNOSTICS* output)
     output->PagingReferenceMisses = InterlockedCompareExchange64(&c->PagingReferenceMisses, 0, 0);
     output->ForceDirectRanges = c->ForceDirectCount;
     output->ReferenceRanges = c->ReferenceCount;
+    for (ULONG index = 0; index < QcPagingSources; ++index)
+    {
+        output->PagingReadSources[index] = InterlockedCompareExchange64(&c->PagingReadSources[index], 0, 0);
+        output->PagingWriteSources[index] = InterlockedCompareExchange64(&c->PagingWriteSources[index], 0, 0);
+    }
+    output->PagingNotFileObjects = InterlockedCompareExchange64(&c->PagingNotFileObjects, 0, 0);
+    output->PagingSplitRequests = InterlockedCompareExchange64(&c->PagingSplitRequests, 0, 0);
+    // Hits before splits: RecordUnflaggedSplit counts the split first, so a snapshot never shows more hits.
+    output->UnflaggedSplitReferenceHits = InterlockedCompareExchange64(&c->UnflaggedSplitReferenceHits, 0, 0);
+    output->UnflaggedPagingSplits = InterlockedCompareExchange64(&c->UnflaggedPagingSplits, 0, 0);
+    output->PagingFileOutsideReference = InterlockedCompareExchange64(&c->PagingFileOutsideReference, 0, 0);
     KeReleaseSpinLock(&c->SnapshotLock, irql);
 }
 static void RecordMaximum(volatile LONG64* target, ULONG value)
@@ -341,31 +352,96 @@ static void RecordMaximum(volatile LONG64* target, ULONG value)
         current = observed;
     }
 }
-// T085. The file object a paging request belongs to. Below the volume the
-// current stack location carries none: the file system passes its own paging IRP
-// down (OriginalFileObject is the file the memory or cache manager wrote) or
-// splits it into associated IRPs whose master still holds the file system's
-// stack location. Each source stays referenced while this request is outstanding.
-// Anything that is not a file object is unknown, which keeps the direct path.
-static PFILE_OBJECT RequestFileObject(PIRP irp)
+// T085, stabilization R11. The file object a paging request belongs to, or nullptr: unknown origin, which is never
+// admitted to RAM or kept and takes the ordered direct path (ApplicationPaging, DirectWrite). The first source found
+// wins; *source receives its QcPagingSource, or QcPagingSourceNone / QcPagingSourceNotFile. KNOWN_ISSUES ("Paging
+// recognition reads a field Windows reserves") has the per-shape table and the evidence still needed.
+// 1. This filter's own stack location (IO_STACK_LOCATION.FileObject, documented). File systems leave it empty in the
+//    paging requests they send to the volume (plan-42 VM evidence; the WDK FastFAT sample never sets it).
+// 2. The request's Tail.Overlay.OriginalFileObject, which the IRP reference reserves for the system. A paging request
+//    built by the memory or cache manager carries its file there and in the file system's stack location, and a file
+//    system passes it down unsplit for a single run. No documented field gives a driver below the file system that
+//    file, and no range map replaces it (a page file grows at run time): without it every buffered and mapped write
+//    would take the direct path (T085: 0 of 256 MiB admitted). Kept, with V34 counting each request it decides. A
+//    request a driver builds itself has it zero (IoAllocateIrp initializes the packet): unknown origin.
+// 3. A request the file system split (IRP_ASSOCIATED_IRP, a documented flag, and the documented
+//    AssociatedIrp.MasterIrp): the master's original file object, else the master's current stack location, which is
+//    the file system's own while the master waits for its associated requests. The I/O manager, or a file system that
+//    intercepts their completion, completes the master only after all its associated requests have completed
+//    (IoMakeAssociatedIrp), so the master stays allocated while this request is outstanding here. Its CurrentLocation
+//    is 1..StackCount once the master was sent to a driver; StackCount + 1 (never sent: the current location lies
+//    past its stack) or any other value is not read.
+// The object found is the file object the file system uses for the same request. The memory or cache manager that
+// issued the paging request keeps it referenced until that request completes, which cannot happen while QueueCache owns
+// this request (for a split request, this associated request). Reads only: no lock, allocation or wait, at any IRQL up
+// to DISPATCH_LEVEL. A pointer whose object is not a file object is unknown origin.
+static constexpr ULONG QcPagingSourceNone = QcPagingSources, QcPagingSourceNotFile = QcPagingSources + 1;
+static PFILE_OBJECT RequestFileObject(PIRP irp, ULONG* source = nullptr)
 {
+    ULONG from = QcPagingSourceOwnStack;
     auto fileObject = IoGetCurrentIrpStackLocation(irp)->FileObject;
     if (!fileObject)
+    {
+        from = QcPagingSourceOriginal;
         fileObject = irp->Tail.Overlay.OriginalFileObject;
+    }
     if (!fileObject && (irp->Flags & IRP_ASSOCIATED_IRP) && irp->AssociatedIrp.MasterIrp)
     {
         const auto master = irp->AssociatedIrp.MasterIrp;
+        from = QcPagingSourceMasterOriginal;
         fileObject = master->Tail.Overlay.OriginalFileObject;
-        if (!fileObject && master->CurrentLocation <= master->StackCount)
+        if (!fileObject && master->CurrentLocation > 0 && master->CurrentLocation <= master->StackCount)
+        {
+            from = QcPagingSourceMasterStack;
             fileObject = IoGetCurrentIrpStackLocation(master)->FileObject;
+        }
     }
-    return fileObject && fileObject->Type == IO_TYPE_FILE ? fileObject : nullptr;
+    if (!fileObject)
+        from = QcPagingSourceNone;
+    else if (fileObject->Type != IO_TYPE_FILE)
+    {
+        from = QcPagingSourceNotFile;
+        fileObject = nullptr;
+    }
+    if (source)
+        *source = from;
+    return fileObject;
+}
+// Stabilization R11 evidence. A file system may split a paging request into associated requests that do not carry
+// IRP_PAGING_IO (the WDK FastFAT sample's FatMultipleAsync and FatPagingFileIo never set their Flags); QueueCache routes
+// those as ordinary I/O and never classifies them. Counts associated reads and writes whose master request is paging
+// I/O, and those inside a registered reference (paging-file) extent: split page-file I/O that an active cache would
+// treat as ordinary writes. Flags and AssociatedIrp.MasterIrp are documented; the master stays allocated while this
+// request is outstanding (RequestFileObject). Dispatch, up to DISPATCH_LEVEL.
+static void RecordUnflaggedSplit(QC_CACHE* c, PIRP irp)
+{
+    if (!(irp->Flags & IRP_ASSOCIATED_IRP))
+        return;
+    const auto stack = IoGetCurrentIrpStackLocation(irp);
+    if (stack->MajorFunction != IRP_MJ_READ && stack->MajorFunction != IRP_MJ_WRITE)
+        return;
+    const auto master = irp->AssociatedIrp.MasterIrp;
+    if (!master || !(master->Flags & IRP_PAGING_IO))
+        return;
+    const bool read = stack->MajorFunction == IRP_MJ_READ;
+    const LONGLONG offset = read ? stack->Parameters.Read.ByteOffset.QuadPart : stack->Parameters.Write.ByteOffset.QuadPart;
+    const ULONG length = read ? stack->Parameters.Read.Length : stack->Parameters.Write.Length;
+    InterlockedIncrement64(&c->UnflaggedPagingSplits);
+    KIRQL irql;
+    KeAcquireSpinLock(&c->RangeLock, &irql);
+    const bool inside = RangesOverlap(c->Reference, c->ReferenceCount, offset, offset + length);
+    KeReleaseSpinLock(&c->RangeLock, irql);
+    if (inside)
+        InterlockedIncrement64(&c->UnflaggedSplitReferenceHits); // After the split (QcCacheDiagnostics reads it first).
 }
 // Returns true for a request recognised as paging-file I/O.
 bool QcCacheRecordPagingIo(QC_CACHE* c, PIRP irp)
 {
     if (!(irp->Flags & IRP_PAGING_IO))
+    {
+        RecordUnflaggedSplit(c, irp);
         return false;
+    }
     auto stack = IoGetCurrentIrpStackLocation(irp);
     ULONG length;
     LONGLONG offset;
@@ -387,35 +463,48 @@ bool QcCacheRecordPagingIo(QC_CACHE* c, PIRP irp)
     }
     else
         return false;
+    const bool write = stack->MajorFunction == IRP_MJ_WRITE;
     // T085 recognition evidence, counted for every paging request (cache active or
     // not). A reference miss is a request inside a known paging-file extent that
-    // per-request recognition would have treated as application traffic.
-    auto fileObject = RequestFileObject(irp);
+    // per-request recognition would have treated as application traffic. V34 (R11)
+    // adds which field supplied the file object.
+    ULONG source = QcPagingSourceNone;
+    auto fileObject = RequestFileObject(irp, &source);
+    if (irp->Flags & IRP_ASSOCIATED_IRP)
+        InterlockedIncrement64(&c->PagingSplitRequests);
+    if (source < QcPagingSources)
+        InterlockedIncrement64(write ? &c->PagingWriteSources[source] : &c->PagingReadSources[source]);
     bool pagingFile = false;
     if (!fileObject)
     {
         InterlockedIncrement64(&c->PagingNoFileObject);
-        if (stack->MajorFunction == IRP_MJ_WRITE) InterlockedIncrement64(&c->PagingWriteNoFileObject);
+        if (write) InterlockedIncrement64(&c->PagingWriteNoFileObject);
+        if (source == QcPagingSourceNotFile) InterlockedIncrement64(&c->PagingNotFileObjects);
     }
     else if (KeGetCurrentIrql() > APC_LEVEL)
     {
         InterlockedIncrement64(&c->PagingHighIrql);
-        if (stack->MajorFunction == IRP_MJ_WRITE) InterlockedIncrement64(&c->PagingWriteHighIrql);
-    }
-    else if (FsRtlIsPagingFile(fileObject))
-    {
-        InterlockedIncrement64(&c->PagingFileRequests);
-        if (stack->MajorFunction == IRP_MJ_WRITE) InterlockedIncrement64(&c->PagingFileWriteRequests);
-        pagingFile = true;
+        if (write) InterlockedIncrement64(&c->PagingWriteHighIrql);
     }
     else
     {
+        pagingFile = FsRtlIsPagingFile(fileObject) != FALSE;
+        if (pagingFile)
+        {
+            InterlockedIncrement64(&c->PagingFileRequests);
+            if (write) InterlockedIncrement64(&c->PagingFileWriteRequests);
+        }
+        // A recognised paging-file request outside every registered reference extent (V34) shows that a map of
+        // extents taken earlier would have missed it: the page file grew since.
         KIRQL irql;
         KeAcquireSpinLock(&c->RangeLock, &irql);
-        const bool miss = RangesOverlap(c->Reference, c->ReferenceCount, offset, offset + length);
+        const bool registered = c->ReferenceCount != 0;
+        const bool inside = RangesOverlap(c->Reference, c->ReferenceCount, offset, offset + length);
         KeReleaseSpinLock(&c->RangeLock, irql);
-        if (miss)
+        if (!pagingFile && inside)
             InterlockedIncrement64(&c->PagingReferenceMisses);
+        else if (pagingFile && registered && !inside)
+            InterlockedIncrement64(&c->PagingFileOutsideReference);
     }
     // These last-request fields are diagnostic breadcrumbs, not an atomic tuple.
     InterlockedExchange64(&c->PagingLastMajor, stack->MajorFunction);
@@ -1005,6 +1094,7 @@ static bool RangesOverlap(const QC_SPECIAL_RANGE* ranges, ULONG count, LONGLONG 
 // check runs at PASSIVE/APC_LEVEL only (FsRtlIsPagingFile's contract). Growth
 // of a paging file keeps its file object, so no layout map is needed. Unknown
 // origin, high IRQL, a paging file or a forced-direct range: ordered direct path.
+// Callers own irp (not yet completed or forwarded), as RequestFileObject requires.
 static bool ApplicationPaging(QC_CACHE* c, PIRP irp, LONGLONG first, LONGLONG end)
 {
     auto fileObject = RequestFileObject(irp);

@@ -81,9 +81,10 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     public const int OrderedFlushWireSize = 1488;
     public const int PageFileGrowthWireSize = 1536;
     public const int SnapshotPreparationWireSize = 1560;
-    /// <summary>The newest version: the buffer callers offer, so the driver returns every known field.</summary>
     public const int PowerRequestWireSize = 1600;
-    public const int CurrentWireSize = PowerRequestWireSize;
+    /// <summary>The newest version: the buffer callers offer, so the driver returns every known field.</summary>
+    public const int PagingClassificationWireSize = 1704;
+    public const int CurrentWireSize = PagingClassificationWireSize;
     public CacheAttribution? Attribution { get; init; }
     public CacheUsagePaths? UsagePaths { get; init; }
     public CacheUsageActivities? UsageActivity { get; init; }
@@ -148,6 +149,10 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     /// <summary>V33 (stabilization R3): device set-power requests the request worker sent down, including power-downs
     /// whose drain failed; null on older drivers.</summary>
     public CachePowerRequests? PowerRequests { get; init; }
+    /// <summary>V34 (stabilization R11): which request field supplied each paging request's file object, split and
+    /// unflagged split requests, and page-file requests outside the registered reference extents; null on older
+    /// drivers.</summary>
+    public CachePagingClassification? PagingClassification { get; init; }
     public static CacheDiagnostics Decode(ReadOnlySpan<byte> bytes)
     {
         var expectedVersion = bytes.Length switch
@@ -185,6 +190,7 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             PageFileGrowthWireSize => 31u,
             SnapshotPreparationWireSize => 32u,
             PowerRequestWireSize => 33u,
+            PagingClassificationWireSize => 34u,
             _ => 0u
         };
         if (expectedVersion == 0 || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != expectedVersion ||
@@ -460,6 +466,19 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
                                                   powerRequests.LastPowerDownTime != 0)))
                 throw new InvalidDataException("Inconsistent device power counters.");
         }
+        CachePagingClassification? pagingClassification = null;
+        if (bytes.Length >= PagingClassificationWireSize)
+        {
+            var fields = new ulong[13];
+            for (var i = 0; i < fields.Length; ++i)
+                fields[i] = BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PowerRequestWireSize + 8 * i)..]);
+            pagingClassification = new(new(fields[0], fields[1], fields[2], fields[3]),
+                new(fields[4], fields[5], fields[6], fields[7]), fields[8], fields[9], fields[10], fields[11], fields[12]);
+            // Live interlocked counters, individually atomic. The driver counts an unflagged split before its reference
+            // hit and reads the hits first, so only that pair is ordered within a snapshot.
+            if (pagingClassification.UnflaggedSplitReferenceHits > pagingClassification.UnflaggedSplits)
+                throw new InvalidDataException("Inconsistent unflagged split counters.");
+        }
         if (writeThroughGroups is { Available: > 1 })
             throw new InvalidDataException("Invalid write-through availability.");
         if (flushOrder is { Mode: > 2 } || flushOrder is { CurrentEpoch: 0 } or { DrainingEpoch: 0 } ||
@@ -501,7 +520,8 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             OrderedFlushes = orderedFlushes,
             PageFileGrowth = pageFileGrowth,
             SnapshotPreparations = snapshotPreparations,
-            PowerRequests = powerRequests
+            PowerRequests = powerRequests,
+            PagingClassification = pagingClassification
         };
     }
 }
@@ -610,6 +630,48 @@ public sealed record CacheSnapshotPreparations(ulong Offloaded, ulong Fallbacks,
 /// Lifetime counts except the Last fields.</summary>
 public sealed record CachePowerRequests(ulong BarrierFailures, ulong Forwarded, ulong LastState, ulong LastStatus,
     ulong LastPowerDownTime);
+/// <summary>V34 (stabilization R11): the request field that supplied the file object of paging reads or writes, counted
+/// at dispatch for every paging request, routed or not (none when the lab DiagnosticMode 4 skips classification).
+/// OwnStack: the filter's own stack location (documented). Original: the request's original file object, a field the IRP
+/// reference reserves for the system (an unsplit paging request the file system passed down). MasterOriginal and
+/// MasterStack: for a request the file system split into associated requests, the master request's original file object
+/// or its current (the file system's) stack location. Requests without a file object are V10 NoFileObject.</summary>
+public sealed record CachePagingSources(ulong OwnStack, ulong Original, ulong MasterOriginal, ulong MasterStack)
+{
+    public ulong Total => OwnStack + Original + MasterOriginal + MasterStack;
+    /// <summary>Decided through a field reserved for the system (either original file object).</summary>
+    public ulong Reserved => Original + MasterOriginal;
+    public CachePagingSources Since(CachePagingSources before)
+    {
+        if (OwnStack < before.OwnStack || Original < before.Original || MasterOriginal < before.MasterOriginal ||
+            MasterStack < before.MasterStack)
+            throw new InvalidDataException("Paging classification counters decreased; the driver changed.");
+        return new(OwnStack - before.OwnStack, Original - before.Original, MasterOriginal - before.MasterOriginal,
+            MasterStack - before.MasterStack);
+    }
+}
+/// <summary>V34 (stabilization R11), lifetime counts. Reads and Writes: where paging requests' file objects came from.
+/// NotFileObjects: paging requests whose pointer was not a file object (unknown origin, also in NoFileObject).
+/// SplitRequests: paging requests that are associated requests (split by the file system). UnflaggedSplits: associated
+/// reads and writes without the paging flag whose master request is paging I/O; the driver routes them as ordinary I/O
+/// and never classifies them. UnflaggedSplitReferenceHits: those inside a registered reference (paging-file) extent,
+/// that is split page-file I/O an active cache would treat as ordinary. PagingFileOutsideReference: requests recognised
+/// as paging-file I/O outside every registered reference extent (the page file grew after registration).</summary>
+public sealed record CachePagingClassification(CachePagingSources Reads, CachePagingSources Writes, ulong NotFileObjects,
+    ulong SplitRequests, ulong UnflaggedSplits, ulong UnflaggedSplitReferenceHits, ulong PagingFileOutsideReference)
+{
+    public CachePagingClassification Since(CachePagingClassification before)
+    {
+        if (NotFileObjects < before.NotFileObjects || SplitRequests < before.SplitRequests ||
+            UnflaggedSplits < before.UnflaggedSplits || UnflaggedSplitReferenceHits < before.UnflaggedSplitReferenceHits ||
+            PagingFileOutsideReference < before.PagingFileOutsideReference)
+            throw new InvalidDataException("Paging classification counters decreased; the driver changed.");
+        return new(Reads.Since(before.Reads), Writes.Since(before.Writes), NotFileObjects - before.NotFileObjects,
+            SplitRequests - before.SplitRequests, UnflaggedSplits - before.UnflaggedSplits,
+            UnflaggedSplitReferenceHits - before.UnflaggedSplitReferenceHits,
+            PagingFileOutsideReference - before.PagingFileOutsideReference);
+    }
+}
 /// <summary>V28. Presence is the loaded driver's system-volume ordering capability. Clears counts invalidations; since
 /// plan 220 an overlapping write or TRIM removes only its part of the set (a full clear only on lifecycle events or when a
 /// split does not fit). Last clear reason:

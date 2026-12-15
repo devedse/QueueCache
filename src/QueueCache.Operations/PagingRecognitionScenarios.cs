@@ -12,6 +12,9 @@ namespace QueueCache.Operations;
 /// "reference misses": requests inside a paging-file extent that recognition would have admitted as application
 /// traffic. Any miss fails the check. It also checks that program files read back correctly through the cache
 /// after that pressure (see <see cref="VerifyImages"/>); the only cache change is dropping clean data first.
+/// Since plan 230 (stabilization R11, Diagnostics V34) it also reports which request field supplied each paging
+/// request's file object, and fails if split paging-file requests reached the volume without the paging flag (routed
+/// as ordinary I/O, so an active cache would admit page-file data); see <see cref="Classification"/>.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public static class PagingRecognitionScenarios
@@ -57,6 +60,35 @@ public static class PagingRecognitionScenarios
         return bypass is null ? checks : [bypass, .. checks];
     }
 
+    /// <summary>Stabilization R11 (Diagnostics V34) over the same pressure window: where paging reads and writes found
+    /// their file object (the own stack location; the original file object, a field Windows reserves; or a split
+    /// request's master), split paging requests, and paging-file requests outside the extents registered at the start
+    /// (the page file grew; the file object still identified them, which a static extent map would not). A split request without the
+    /// paging flag inside a paging-file extent fails: QueueCache routes it as ordinary I/O, so an active cache would
+    /// admit page-file data. Older drivers report SKIP, never a pass.</summary>
+    internal static CheckResult Classification(CachePagingClassification? before, CachePagingClassification? after)
+    {
+        const string id = "system-paging/classification-sources";
+        if (before is null || after is null)
+            return new(id, "SKIP", "The loaded driver predates paging classification sources (Diagnostics V34).");
+        var delta = after.Since(before);
+        static string Sources(CachePagingSources sources) => FormattableString.Invariant(
+            $"own stack location {sources.OwnStack}, original file object {sources.Original}, split master {sources.MasterOriginal} (original) and {sources.MasterStack} (stack)");
+        var evidence = "Paging reads: " + Sources(delta.Reads) + "; paging writes: " + Sources(delta.Writes) +
+            FormattableString.Invariant($"; pointer not a file object {delta.NotFileObjects}; split paging requests {delta.SplitRequests}; ") +
+            FormattableString.Invariant($"split requests without the paging flag {delta.UnflaggedSplits}, inside a paging-file extent {delta.UnflaggedSplitReferenceHits}; ") +
+            FormattableString.Invariant($"paging-file requests outside the registered extents {delta.PagingFileOutsideReference}.");
+        if (delta.UnflaggedSplitReferenceHits != 0)
+            throw new IOException("Split paging-file requests without the paging flag reached the volume; QueueCache routes them as " +
+                "ordinary I/O, so an active cache would admit page-file data. " + evidence);
+        return delta.Reads.Total + delta.Writes.Total == 0
+            ? new(id, "SKIP", evidence + " No paging request found a file object, so the sources were not exercised.")
+            : new(id, "PASS", evidence + (delta.PagingFileOutsideReference != 0
+                ? " Paging-file requests fell outside the extents registered at the start (the page file grew, or the map missed" +
+                  " a file) and were still recognised by their file object, which a static extent map would not have done."
+                : ""));
+    }
+
     public static IReadOnlyList<CheckResult> Run(DiskTarget target, CacheDevice device)
     {
         target.ValidateCurrent();
@@ -88,6 +120,7 @@ public static class PagingRecognitionScenarios
                 $"Reference: {map.Ranges.Count} range(s) of {string.Join(", ", map.Files)}. {pressure}",
                 diagnosticsBefore.FlushOrder is { Mode: > 0 } ? null : diagnosticsBefore.PagingFileBypasses,
                 diagnosticsBefore.FlushOrder is { Mode: > 0 } ? null : diagnosticsAfter.PagingFileBypasses);
+            checks = [.. checks, Classification(diagnosticsBefore.PagingClassification, diagnosticsAfter.PagingClassification)];
             if (diagnosticsBefore.FlushOrder is { Mode: > 0 })
             {
                 var a = diagnosticsBefore.PagingOrder ?? throw new IOException("Ordered paging requires V28 diagnostics.");

@@ -36,7 +36,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 229, "plan 229 adds the ram-reset suite (R4); 228 added shared-block-writes (R2); 226 and 227 belong to the unmerged placement experiment");
+        Check(VerificationPlan.Version == 230, "plan 230 versions app-write-profile and system-paging-recognition for paging classification sources (R11); 229 added the ram-reset suite (R4); 228 added shared-block-writes (R2); 226 and 227 belong to the unmerged placement experiment");
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
         Check(VerificationPlan.Integrity(progressOptions).Single().Id == "paging-read-progress-v215" &&
@@ -273,8 +273,8 @@ internal static class DiagnosticContracts
         Power(2, 5, 4, 0, 1_234_567);
         var power = CacheDiagnostics.Decode(powerWire);
         Check(power.PowerRequests == new CachePowerRequests(2, 5, 4, 0, 1_234_567) && power.PowerBarriers == 3 &&
-            power.SnapshotPreparations == new CacheSnapshotPreparations(5, 1, 1) &&
-            CacheDiagnostics.CurrentWireSize == CacheDiagnostics.PowerRequestWireSize, "V33 device power field offsets");
+            power.SnapshotPreparations == new CacheSnapshotPreparations(5, 1, 1) && power.PagingClassification is null,
+            "V33 device power field offsets; no paging classification counters");
         Power(0, 1, 1, 0xC000000E, 0);
         Check(CacheDiagnostics.Decode(powerWire).PowerRequests == new CachePowerRequests(0, 1, 1, 0xC000000E, 0),
             "V33 reports a failed lower power-up status as 32 bits");
@@ -292,6 +292,47 @@ internal static class DiagnosticContracts
             Power(values);
             Reject(() => CacheDiagnostics.Decode(powerWire));
         }
+        // V34 (stabilization R11) appends where each paging read and write found its file object (own stack location,
+        // original file object, a split request's master original file object or master stack location), pointers that
+        // were not file objects, split paging requests, unflagged splits and their reference hits, and paging-file
+        // requests outside the reference extents.
+        Power(2, 5, 4, 0, 1_234_567);
+        var classificationWire = new byte[CacheDiagnostics.PagingClassificationWireSize];
+        powerWire.CopyTo(classificationWire, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(classificationWire, 34);
+        BinaryPrimitives.WriteUInt32LittleEndian(classificationWire.AsSpan(4), (uint)classificationWire.Length);
+        void Classification(params ulong[] values)
+        {
+            for (var i = 0; i < values.Length; ++i)
+                BinaryPrimitives.WriteUInt64LittleEndian(classificationWire.AsSpan(CacheDiagnostics.PowerRequestWireSize + 8 * i), values[i]);
+        }
+        Classification(1, 20, 3, 4, 5, 60, 7, 8, 2, 9, 11, 10, 12);
+        var classification = CacheDiagnostics.Decode(classificationWire);
+        Check(classification.PagingClassification == new CachePagingClassification(new CachePagingSources(1, 20, 3, 4),
+                new CachePagingSources(5, 60, 7, 8), 2, 9, 11, 10, 12) &&
+            classification.PowerRequests == new CachePowerRequests(2, 5, 4, 0, 1_234_567) &&
+            classification.PagingClassification.Writes.Total == 80 && classification.PagingClassification.Writes.Reserved == 67 &&
+            CacheDiagnostics.CurrentWireSize == CacheDiagnostics.PagingClassificationWireSize, "V34 paging classification field offsets");
+        Classification(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        Check(CacheDiagnostics.Decode(classificationWire).PagingClassification is { Reads.Total: 0, Writes.Total: 0, UnflaggedSplits: 0 },
+            "V34 before any paging request");
+        var classificationVersion = (byte[])classificationWire.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(classificationVersion, 33);
+        Reject(() => CacheDiagnostics.Decode(classificationVersion));
+        // The driver counts an unflagged split before its reference hit and reads the hits first.
+        Classification(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0);
+        Reject(() => CacheDiagnostics.Decode(classificationWire));
+        var sincePaging = new CachePagingClassification(new(1, 20, 3, 4), new(5, 60, 7, 8), 2, 9, 11, 10, 12)
+            .Since(new CachePagingClassification(new(1, 10, 3, 0), new(5, 50, 0, 8), 1, 9, 10, 10, 2));
+        Check(sincePaging == new CachePagingClassification(new(0, 10, 0, 4), new(0, 10, 7, 0), 1, 0, 1, 0, 10),
+            "V34 classification differences between two samples");
+        try
+        {
+            new CachePagingClassification(new(1, 2, 3, 4), new(5, 6, 7, 8), 0, 0, 0, 0, 0)
+                .Since(new CachePagingClassification(new(1, 3, 3, 4), new(5, 6, 7, 8), 0, 0, 0, 0, 0));
+            throw new Exception("A decreasing paging classification counter was accepted.");
+        }
+        catch (InvalidDataException) { }
         var seedWire = SpecialRangeMap.Encode([new DiskRange(4096, 8192)], SpecialRangeKind.SafePaging);
         Check(BinaryPrimitives.ReadUInt32LittleEndian(seedWire.AsSpan(12)) == 3 && seedWire.Length == 40,
             "Safe paging seeds use the separate range set without altering older flags");
