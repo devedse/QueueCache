@@ -1676,11 +1676,12 @@ static void Drainer(PVOID context)
                                     FindSlot(c, slot->Offset.QuadPart) == completedIndex;
                 if (retain || slot->Pins)
                 {
-                    slot->RetireWhenUnpinned = !retain;
                     Unlink(c, completedIndex);
                     slot->Dirty = FALSE;
                     slot->ReadClass = FALSE;
                     Link(c, completedIndex);
+                    if (!retain)
+                        RetireClean(c, completedIndex); // A read still copies it: out of the index until it unpins.
                 }
                 else
                     RetireSlot(c, completedIndex);
@@ -3132,7 +3133,7 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
                     if (old->ValidSectors & (1UL << sector))
                         RtlCopyMemory(slot->Buffer + sector * 512, old->Buffer + sector * 512, 512);
                 if (old->Dirty) slot->DirtySince = old->DirtySince;
-                else old->RetireWhenUnpinned = TRUE;
+                else RetireClean(c, previous); // Pinned by a read: no later lookup may find it once this version retires.
             }
             IndexSlot(c, index);
             c->State.DirtyBytes += QcValidBytes(slot->ValidSectors);
@@ -3278,7 +3279,7 @@ static NTSTATUS FinishWrite(QC_CACHE* c, PIRP irp, LONGLONG offset, ULONG length
     return STATUS_SUCCESS;
 }
 // Foreground admission remains single-owner. Pins protect exact cached versions
-// from drainer retirement while lower reads and payload copies run without Mutex.
+// from retirement and reuse while lower reads and payload copies run without Mutex.
 // pinned: an offloaded-read thread's scratch (QcPagingPinBlocks entries, range already
 // bounded). An offloaded read runs concurrently with the request worker, which
 // may add a clean read-fill or a newer version for these blocks. It therefore
@@ -3536,7 +3537,8 @@ static NTSTATUS Read(QC_CACHE* c, PIRP irp, bool hitOnly = false, bool allowRead
     if (NT_SUCCESS(status))
     {
         // A pinned version is immutable and stays allocated (writers create a new
-        // version; eviction, retirement and trim skip it), so its buffer and valid
+        // version; eviction and retirement skip it; a drain, direct write or TRIM that
+        // drops it only takes it out of the index, RetireClean), so its buffer and valid
         // mask are stable: copy the whole range with one Mutex release instead of
         // one per 64 blocks, which convoyed parallel offloaded reads on Mutex.
         ULONGLONG hitBytes = 0, missBytes = 0;
@@ -3982,13 +3984,16 @@ static void SortTrimRanges(DEVICE_DATA_SET_RANGE* ranges, ULONG count)
 }
 // Mutex held. One cached version whose block overlaps a TRIM: a clean copy is
 // released; a dirty version loses the trimmed sectors and is retired when none remain.
+// The request worker trims only after every offloaded read finished, with no caller-thread
+// read possible, so nothing pins its versions. An ordered TRIM's completion (cleanOnly) runs
+// on an offload thread beside reads that may pin a clean copy: RetireClean keeps it for them.
 static void TrimSlot(QC_CACHE* c, ULONG i, unsigned mask, bool cleanOnly = false)
 {
     auto slot = &c->Slots[i];
     NT_ASSERT(!slot->InFlight); // overlapping writes were awaited and no batch started since
     if (!slot->Dirty)
     {
-        RetireSlot(c, i);
+        RetireClean(c, i);
         return;
     }
     // A later discard cannot erase a journal predecessor retained by an earlier

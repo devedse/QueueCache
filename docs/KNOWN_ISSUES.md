@@ -40,7 +40,7 @@ still to do. Open items link to their details.
 | [Test-VM fixture margins (RAM-disk headroom, fragmented lab volume)](#not-yet-proven) | ❌ | Test harness only |
 | Found by code review, never observed: when a volume's first length query failed, a request that had found the query in progress but had not yet started waiting could wait until a later query succeeded, possibly forever (the driver signalled a failed query's outcome and then withdrew the signal, which could also erase a later success's signal). If that request was the volume's request worker, the volume's queued I/O and its removal waited with it | ✅ | The build after 0.4.932.1: the query's state and its completion signal change together under one lock, so every request that joined a query returns when that query ends, successful or not, without repeating it; a later request retries a failed query, and the length, sector size and RAM-disk identity are stored before the volume is marked ready. Not yet run on the VM; no lab hook forces the interleaving |
 | [Found by code review, never observed: on a volume with 512-byte sectors, an unbuffered write of 256 KiB or more that covered its first or last 4 KiB cache block only partly could lose its sectors in that block, leave a cache flush waiting for good, or write them into a reused block of other data, when a write to another sector of that block completed during its copy](#large-writes-no-longer-share-a-partly-covered-cache-block-with-an-offloaded-copy) | ✅ | The build after 0.4.932.1: only a write covering whole 4 KiB blocks copies on an offloaded thread; one with a partly covered edge block copies on the request worker, like every smaller write (stabilization R2). Not yet run on the VM (`shared-block-writes`) |
-| [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) releases the cached clean copy of each 4 KiB block it touches, even while an offloaded read of other sectors of that block still uses the copy](#a-direct-write-can-release-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ❌ | Open: not reproduced, no fix yet; needs one file read and written in sector units at the same moment |
+| [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) released the cached clean copy of each 4 KiB block it touched, even while an offloaded read of other sectors of that block still used the copy; and a clean copy that such a read used when a newer write replaced it stayed findable, so older sectors could come back once the newer copy was released](#a-direct-write-no-longer-releases-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ✅ | The build after 0.4.932.1: a clean copy dropped or replaced while a read uses it leaves the block index at once and is released when the last such read finishes (stabilization R2b). Host model checks only; not yet run on the VM, and no test forces the timing |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -662,25 +662,6 @@ policy; old/new comparisons use a runtime switch in the current build instead of
 downgrading. The `qcachelab` service name and `labWriteCache` package key are kept
 for upgrades and do not mean a separate driver edition.
 
-### A direct write can release a cached block that a read of its other sectors still uses
-
-Found by code review while tracing stabilization item R2 on the build after
-0.4.932.1; never observed. A write the driver sends straight to the disk (`DirectWrite`:
-Strict write-through and paging writes kept off the cache; also the barrier fallback of
-a write larger than the cache's write share) drops the cached clean copy of every 4 KiB
-block it touches (`InvalidateCleanRange`), and that helper does not check pins. Before
-the write, the request worker waits only for offloaded reads whose bytes overlap it. An
-offloaded read of other sectors of the same block (a partly cached miss, or a large
-RAM hit) keeps running and still uses the released copy: if the slot is reused for
-another block before that read copies from it, the read can return that block's bytes,
-and its unpin then underflows the new owner's pin count (the slot is never released
-again), or, for a copy already marked to go when unpinned, releases the slot a second
-time and damages the cache's index and lists. NTFS with 4 KiB clusters never puts two
-files in one block, so this needs a program that reads and writes one file in 512-byte
-units at the same moment on a 512-byte-sector volume. A fix should keep a pinned clean
-copy allocated (drop only the written sectors from its valid mask, or retire it when
-unpinned) and needs a regression test; it is not part of the R2 change.
-
 ### Desktop telemetry is partial
 
 The app shows live state and bounded history, but interval versus lifetime labels,
@@ -918,6 +899,67 @@ that no partial-edge copy is offloaded while a whole-block control is; it has no
 the VM. The race itself is timing-dependent: no lab hold exists for an offloaded copy,
 so a pass on an older driver could not prove the interleaving, but the counter check
 fails there at the first offloaded partial-edge pair.
+
+### A direct write no longer releases a cached block that a read of its other sectors still uses
+
+Found by code review while tracing stabilization item R2 on the build after 0.4.932.1;
+never observed. A read pins the cached version of each 4 KiB block it reads and then
+copies from it without the cache lock; the pin is what keeps that version from being
+released and reused. A write the driver sends straight to the disk (`DirectWrite`:
+Strict write-through and paging writes kept off the cache; also a page-file learner's
+write and the barrier fallback of a write larger than the cache's write share) dropped
+the cached clean copy of every block it touched (`InvalidateCleanRange`) without
+checking pins. The request worker waits only for offloaded reads whose bytes overlap
+the write, so an offloaded read of other sectors of the same block (a partly cached
+miss, or a RAM hit of 256 KiB or more) kept using a released copy. Once the slot was
+reused for another block, the read returned that block's bytes, and its unpin then
+underflowed the new owner's pin count (the slot was never released again) or, for a
+copy already marked to go when unpinned, released the slot a second time and damaged
+the cache's index and lists. With write ordering on, an ordered TRIM's completion,
+which runs on an offload thread beside reads, dropped clean copies the same way.
+
+The same trace found an older gap. A clean copy that a read pinned when a newer write
+replaced it, or when its own write-out finished without being kept (keep written data
+off, a disabled cache, or a newer version already waiting), was only marked to go when
+unpinned and stayed in the block index behind the newer version. If that newer version
+was released first (written out and not kept, evicted, or dropped by a direct write)
+while the read still ran, lookups found the older copy again: reads of the replaced
+sectors returned older data, and a write to another sector of the block copied the
+older sectors into its new version, so the drain could write them back over newer data
+on the disk.
+
+NTFS with 4 KiB clusters never puts two files in one block, so both need a program that
+reads and writes one file in 512-byte units at the same moment on a volume with 512-byte
+sectors, with the second write, drain or eviction falling within the read.
+
+**Fix (the build after 0.4.932.1):** a clean copy that is dropped or replaced while a
+read pins it leaves the block index at once and keeps its buffer, valid sectors and
+list place for the reads that pinned it; the last of them releases it (`RetireClean`;
+the release then skips the index). A pinned copy is therefore never released or reused,
+an indexed clean copy is always its block's newest version, and later lookups find the
+newer version or nothing and read the disk. Unpinned copies are released at once, as
+before. Dropping only the written sectors from a pinned copy's valid mask was rejected:
+readers copy from a pinned copy without the lock and rely on its mask not changing,
+the clean-byte counters would have needed adjusting, a copy left with no valid sectors
+would have stayed in the index and blocked read fills of its block, and the older gap
+would have stayed open. A drain pins only the dirty versions it writes and drops its
+pin before a version turns clean, so a direct write never meets a drain's pin; eviction
+already skipped pinned copies, and a TRIM on the request worker starts only after every
+offloaded read has finished. No lock, wait, allocation or lower I/O was added; releasing
+a slot tests one more flag.
+
+**Verification gap:** host checks only. A randomized model of the block store (kept
+outside the repository) ran the real `cacheblocks.inl` and `TrimSlot` with pinned reads,
+cached and direct writes, drains with and without kept writes, read fills, evictions and
+ordered TRIM completions. Without TRIMs the code before the fix failed 4,410 of 5,000
+runs (a pinned copy released, or a lookup returning older sectors); without direct
+writes or TRIMs it still failed 2,566 of 5,000 (the older gap). The fix passed
+20,000 runs of 1,000 steps that reached every changed path, with the disk equal to the
+last written data after draining. The Windows build and the VM have not run it.
+`shared-block-writes` was not extended: without a lab hold on an offloaded read, a run
+cannot show that the read still pinned the block when the direct write dropped it, and
+on the old driver the released slot is rarely reused before the read copies, so a pass
+would not tell the builds apart.
 
 ## Verification record
 

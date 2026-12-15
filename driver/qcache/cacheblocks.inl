@@ -3,6 +3,8 @@
 // Caller holds the cache mutex. These helpers never allocate, wait or perform I/O.
 // Mutex protects the fixed-size index and every pending payload. Bucket chains are
 // newest-first: an immutable in-flight version can coexist with one newer pending version.
+// An indexed clean version is always its block's newest: one that readers still pin after
+// it was replaced or dropped is already out of the index (RetireClean).
 static ULONG Bucket(QC_CACHE* c, LONGLONG offset)
 {
     return static_cast<ULONG>((static_cast<ULONGLONG>(offset) / Chunk) % c->Capacity);
@@ -176,12 +178,33 @@ static void RetireSlot(QC_CACHE* c, ULONG i)
 {
     NT_ASSERT(c->Slots[i].Pins == 0 && !c->Slots[i].InFlight && !c->Slots[i].Filling);
     auto s = &c->Slots[i];
-    UnindexSlot(c, i);
+    if (!s->RetireWhenUnpinned) // Otherwise RetireClean already took it out of the index.
+        UnindexSlot(c, i);
     Unlink(c, i);
     s->Length = 0;
     s->InFlight = FALSE;
     SetSlotFree(c, i, true);
     --c->Count;
+}
+// Drops a clean version that must no longer be used: a newer version replaced it, it was
+// written out and is not kept, or a direct write or TRIM changed its block. Unpinned, it is
+// retired now. A read may still pin it, including a read of other sectors of the block, which
+// does not wait for those requests (they wait only for reads whose bytes they overlap). Then it
+// leaves the index now, so no later lookup finds it, not even after the block's newer version
+// retires, while its buffer, valid sectors and list stay as they are for the reads that pinned
+// it; the last UnpinSlot retires it (R2b). Retiring it at once let a slot still being copied be
+// reused for another block, and the read's unpin then hit the new owner's pins.
+static void RetireClean(QC_CACHE* c, ULONG i)
+{
+    auto s = &c->Slots[i];
+    NT_ASSERT(!s->Dirty && !s->InFlight && !s->Filling);
+    if (!s->Pins)
+        RetireSlot(c, i);
+    else if (!s->RetireWhenUnpinned)
+    {
+        UnindexSlot(c, i);
+        s->RetireWhenUnpinned = TRUE;
+    }
 }
 // remember: record the block in the read-recall history (readrecall.h). Clean lists hold a
 // just-read block with DirtySince 0 (see DemoteReadFill); its fill was its last use.
@@ -277,6 +300,8 @@ static NTSTATUS MeasureLayout(QC_CACHE* c)
 // Called after overlapping dirty/in-flight versions have drained (or when none
 // existed), before forwarding an uncached write. Caller owns range ordering.
 // Only intersecting blocks become stale; unrelated clean payload must survive.
+// A drain batch pins only the dirty versions it writes and drops its pin before the
+// version turns clean, so a pinned clean version here belongs to a read (RetireClean).
 static void InvalidateCleanRange(QC_CACHE* c, LONGLONG offset, ULONG length)
 {
     if (!length || !c->Capacity)
@@ -286,7 +311,7 @@ static void InvalidateCleanRange(QC_CACHE* c, LONGLONG offset, ULONG length)
     {
         auto i = FindSlot(c, block);
         if (i != NoSlot && !c->Slots[i].Dirty)
-            RetireSlot(c, i);
+            RetireClean(c, i);
     }
 }
 static bool EvictOldest(QC_CACHE* c)

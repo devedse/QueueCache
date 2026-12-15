@@ -153,8 +153,11 @@ to the offloaded-request threads. A read it cannot do either keeps its place in 
 back to the front, so newer reads could overtake it for as long as reads kept arriving).
 Every read retains the identities of its pinned cache entries, including entries
 that were absent. Concurrent fills cannot cause it to copy or release a version
-it never pinned. Ordinary misses are retained from driver-owned staging buffers;
-paging misses are never retained.
+it never pinned. A pinned entry stays allocated and unchanged until the read
+finishes: when a newer write replaces it, or a drain, a write sent straight to the
+disk or a TRIM drops it, it only leaves the block index, so no other request finds
+it, and the read's release frees it (stabilization R2b). Ordinary misses are
+retained from driver-owned staging buffers; paging misses are never retained.
 
 `qcache developer performance Q: --caller-path false` turns the caller path off
 until the next boot (for comparisons); Diagnostics V14-V16 count caller-path

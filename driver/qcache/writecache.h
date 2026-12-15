@@ -431,6 +431,7 @@ struct QC_SLOT
     BOOLEAN InFlight;
     BOOLEAN Dirty, ReadClass;
     ULONG Pins;
+    // RetireWhenUnpinned: clean, pinned by a read and already out of the index (RetireClean); the last unpin retires it.
     BOOLEAN Filling, RetireWhenUnpinned;
     BOOLEAN PieceStart; // Strict (#16): this dirty version began a separate piece of unwritten data (StrictPieces)
     ULONG ValidSectors; // sectorcoverage.h: unknown sectors must never be read from this buffer or drained
