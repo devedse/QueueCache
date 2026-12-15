@@ -94,8 +94,11 @@ public sealed partial class VerificationRunner
                         HighPercent: scenario.BackgroundDrain ? 80 : 100, MaxDirtyAgeMs: scenario.BackgroundDrain ? 5000 : 3600000)
                 }
             }, token, 300);
-            await Control(WriteCacheAction.Flush, token);
-            await Control(WriteCacheAction.DropClean, token);
+            if (options.Suite != CachePlacement.Suite)
+            {
+                await Control(WriteCacheAction.Flush, token);
+                await Control(WriteCacheAction.DropClean, token);
+            }
         }
         await Control(WriteCacheAction.PerformanceTiming, token, 0);
         if (scenario.CallerBackoff >= 0)
@@ -120,7 +123,7 @@ public sealed partial class VerificationRunner
             await Control(WriteCacheAction.LabCopyFlags, token, flags);
             // Same-budget configuration can keep the allocation. Start both
             // arms at the same empty bitmap boundary, even across a reversed pair.
-            await Control(WriteCacheAction.LabResetFreeOrder, token);
+            await Worker(Job("placement-reset"), token, options.PreparationFlushSeconds);
             var path = await Worker(Job("placement-fill") with
             {
                 WorkDirectory = workDirectory, Value = (ulong)scenario.FillRunBlocks, PlacementFlags = flags,

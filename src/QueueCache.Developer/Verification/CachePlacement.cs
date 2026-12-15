@@ -85,6 +85,16 @@ public static class CachePlacement
     internal sealed record FillEvidence(int RunBlocks, int VerifiedBytes, int Writes, double WriteLoopSeconds,
         CacheLayoutSnapshot Before, CacheLayoutSnapshot After, CacheLayoutSnapshot AfterReadback);
 
+    // Keep these calls together in one traced worker. A volume metadata write
+    // between separate workers can refill the deferred cache before the reset.
+    // The driver still checks emptiness under its lock. Never retry a refusal.
+    public static void Reset(Action<WriteCacheAction> control)
+    {
+        control(WriteCacheAction.Flush);
+        control(WriteCacheAction.DropClean);
+        control(WriteCacheAction.LabResetFreeOrder);
+    }
+
     public static void ValidateStart(CacheLayoutSnapshot before)
     {
         // File-open metadata may occupy a few slots after DropClean. Limit it to

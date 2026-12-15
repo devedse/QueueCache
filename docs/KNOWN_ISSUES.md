@@ -718,6 +718,12 @@ cache or a disk.
   boundary would split one of their requests, and since plan 170 reserve their whole
   allocation first. Before that, a run's own small files could leave a gap that
   split them on every attempt (release attempt 16).
+  In the experimental `cache-placement` suite (plan 227), writes of 4 and
+  8 KiB between preparation and the empty-cache reset stopped two runs on
+  0.4.930.1. The driver correctly refused both resets. The runner now issues
+  flush, drop-clean and reset in one traced worker to shorten that gap.
+  A racing write can still stop the run. The same VM also refused a 512 MiB
+  budget twice when available RAM fell below the required margin.
 - **Edge cases:** `stress-races` now covers flush, live resize, teardown,
   drop-clean, slowed and transiently failing lower writes, refused and rolled-back
   settings, Strict switches, cancelled requests, 4 MiB requests and RAM disks

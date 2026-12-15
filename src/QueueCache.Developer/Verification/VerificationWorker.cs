@@ -954,6 +954,12 @@ public static class VerificationWorker
                 device.Control(job.Action, value: job.Value);
                 result = device.GetWriteCacheState();
                 break;
+            case "placement-reset":
+                if (job.Suite != CachePlacement.Suite || job.BudgetMiB != CachePlacement.BudgetMiB)
+                    throw new ArgumentException("Unexpected placement reset request.");
+                CachePlacement.Reset(action => device.Control(action));
+                result = device.GetWriteCacheState();
+                break;
             case "placement-fill":
                 if (job.Suite != CachePlacement.Suite || job.BudgetMiB != CachePlacement.BudgetMiB ||
                     job.PlacementFlags is not (CachePlacement.ProductFlags or CachePlacement.CandidateFlags))

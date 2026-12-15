@@ -559,8 +559,10 @@ checklist. This suite returns to 15 after the probe and before file preparation.
 qcache developer verify Q: --suite cache-placement --budget-mib 512 --repeats 3 --duration-seconds 5 --diskspd <path> --output C:\QueueCache-Results
 ```
 
-Each pair starts with an empty free-order reset, then uses the same 256 MiB
-file and the same 65,536 synchronous 4 KiB writes. Flag 16 adds four
+Each arm starts with an empty free-order reset. One traced worker issues
+the preparation flush, drops clean slots and immediately requests the reset.
+Any refusal stops the run. Both arms then use the same 256 MiB file and
+the same 65,536 synchronous 4 KiB writes. Flag 16 adds four
 allocation cursors keyed by the next expected
 disk block. The test compares 15 and 31, reversing the order in repetition 2.
 Read the fill time separately from the DiskSpd scores. It includes issuing

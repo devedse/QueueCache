@@ -105,7 +105,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
 
     private async Task<string> Worker(WorkerJob job, CancellationToken token, int timeoutSeconds = 120)
     {
-        if (job.Operation is not ("control" or "configure" or "restore" or "campaign-prepare"))
+        if (job.Operation is not ("control" or "configure" or "restore" or "campaign-prepare" or "placement-reset"))
             return await ExecuteWorker(job, token, timeoutSeconds);
         // Continue sampling while a management command is stuck, including during final recovery.
         var trace = storage.PathFor($"control-trace-{Interlocked.Increment(ref sequence):D5}");

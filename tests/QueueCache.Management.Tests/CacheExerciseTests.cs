@@ -272,6 +272,21 @@ internal static class CacheExerciseTests
         Reject(() => CachePlacement.ValidateCheck(initial, checkedBytes with { State = disabled with { Errors = 1 } }));
         var prepared = state with { BudgetBytes = 512UL << 20, PayloadCapacity = 480UL << 20, Options = new(Drain: DrainAlgorithm.Deferred) };
         var start = before with { State = prepared, Diagnostics = diagnostics with { FlushOrder = JsonSerializer.Deserialize<CacheFlushOrder>("{\"Mode\":0}") } };
+        var resetSteps = new List<WriteCacheAction>();
+        CachePlacement.Reset(resetSteps.Add);
+        Check(resetSteps.SequenceEqual([WriteCacheAction.Flush, WriteCacheAction.DropClean, WriteCacheAction.LabResetFreeOrder]),
+            "placement reset flushes and drops clean slots before requiring an empty allocation");
+        foreach (var stopAt in resetSteps)
+        {
+            var attempted = new List<WriteCacheAction>();
+            Reject(() => CachePlacement.Reset(action =>
+            {
+                attempted.Add(action);
+                if (action == stopAt) throw new InvalidDataException("control refused");
+            }));
+            Check(attempted.SequenceEqual(resetSteps.Take(resetSteps.IndexOf(stopAt) + 1)),
+                "placement setup stops at the first refusal without retrying");
+        }
         CachePlacement.ValidateStart(start);
         Reject(() => CachePlacement.ValidateStart(start with { State = prepared with { OccupiedSlots = 65 } }));
         Reject(() => CachePlacement.ValidateStart(start with { State = prepared with { Flags = prepared.Flags & ~32u } }));
