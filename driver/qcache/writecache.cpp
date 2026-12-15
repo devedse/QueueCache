@@ -1830,8 +1830,9 @@ static void StopWorkers(QC_CACHE* c, bool reuse)
     WakeDrainers(c);
     KeSetEvent(&c->Stopping, IO_NO_INCREMENT, FALSE);
     ReleaseCache(c);
-    // Remove-lock drain (or the control's wait for every offloaded entry) already completed every offloaded IRP;
-    // a thread still finishes any queued entry before it observes PagingStop.
+    // Remove-lock drain (or the control's wait for every offloaded entry but an ordered flush or snapshot
+    // preparation) already completed every other offloaded IRP; a thread still finishes any queued entry before it
+    // observes PagingStop (a flush whose wait is met still flushes: WaitForFlushEpoch).
     KIRQL irql;
     KeAcquireSpinLock(&c->PagingLock, &irql);
     c->PagingStop = TRUE;
@@ -1949,14 +1950,21 @@ static void ChangeWorkersItem(PDEVICE_OBJECT, PVOID context)
 // this worker would queue its own page-in behind itself (a kernel or driver image is not the page file, so
 // dispatch does not forward it), so a system work item makes the change while this worker serves page-ins and
 // RAM hits, as for lower calls (CallLowerAndWait). Without the work item (its allocation failed at attach) the
-// change runs here, as those lower calls do.
+// change never runs here, where a routed page-in would wait behind it: a start fails, so Configure or the ordering
+// selection fails with the cache unchanged; a stop is skipped, leaving threads without memory or ordering (as
+// before R5) until QcCacheDestroy joins them.
 static NTSTATUS ChangeWorkers(QC_CACHE* c, bool start)
 {
     if (!c->LowerCallItem)
     {
         if (start)
-            return StartWorkers(c);
-        StopWorkers(c, true);
+        {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "QueueCache: no cache threads on this volume: its work item was not allocated at attach\n");
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: cache threads kept until removal: no work item to stop them on\n");
         return STATUS_SUCCESS;
     }
     QC_WORKER_CHANGE change{c, start, STATUS_SUCCESS};
@@ -1982,8 +1990,9 @@ static NTSTATUS EnsureWorkers(QC_CACHE* c)
     return WorkersRunning(c) ? STATUS_SUCCESS : ChangeWorkers(c, true);
 }
 // Request worker, Mutex not held: after a release, a Configure (a failed one leaves no memory) or an ordering
-// selection, stops the optional threads once the cache no longer needs them. Every offloaded entry has finished
-// (the control waited for them) and nothing is dirty without memory. A removed volume keeps them until
+// selection, stops the optional threads once the cache no longer needs them. Every offloaded entry but an ordered
+// flush or snapshot preparation has finished (the control waited for them); those finish before their thread exits,
+// their wait met with ordering off. Nothing is dirty without memory. A removed volume keeps them until
 // QcCacheDestroy.
 static void SettleWorkers(QC_CACHE* c)
 {
@@ -2465,7 +2474,10 @@ static NTSTATUS WaitForFlushEpoch(QC_CACHE* c, const QC_PAGING_READ* entry)
         KeWaitForSingleObject(&c->Changed, Executive, KernelMode, FALSE, &interval);
         AcquireCache(c);
     }
-    return c->Gone ? STATUS_DEVICE_NOT_CONNECTED : c->Stop ? STATUS_DEVICE_NOT_READY : c->State.LastError;
+    // Stop fails only a wait it cut short (teardown). The optional threads stop (R5) only with ordering off, which
+    // meets the wait (see above), so an ordered flush offloaded before that stop still sends its lower flush.
+    const bool unmet = FlushOrdering(c) && c->EpochResets == entry->FlushResets && c->DrainEpoch < entry->FlushEpoch;
+    return c->Gone ? STATUS_DEVICE_NOT_CONNECTED : (c->Stop && unmet) ? STATUS_DEVICE_NOT_READY : c->State.LastError;
 }
 static NTSTATUS RunOrderedFlush(QC_CACHE* c, const QC_PAGING_READ* entry)
 {

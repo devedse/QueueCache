@@ -1184,6 +1184,14 @@ worker goes down on that worker without a range fence, as with asynchronous TRIM
 An active cache has the same threads, drain parallelism and offload decisions as
 before. Lab faults 12, 13 and 14 (`qcache lab-fault <volume> 12`) fail the next start at
 its first thread, after half the offloaded-request threads, or at its last thread.
+After a second review, a volume whose work item could not be allocated at attach no
+longer changes its threads on the request worker itself (where a page-in routed to that
+worker would wait behind the change): its Configure or ordering selection fails with
+insufficient resources and the cache stays without RAM or threads. And stopping the
+threads no longer fails an explicit flush that write ordering had handed to one of them:
+only a wait for ordered groups that the stop cut short (removal) fails; once ordering is
+off (only after a barrier that drained and flushed everything) the flush still sends
+its lower flush and succeeds.
 
 Not changed: an active cache's idle drainers still wake every 100 ms (the Deferred, age
 and idle triggers rely on those checks), as do drainers above the configured
@@ -1194,13 +1202,13 @@ scratch (16 KiB), stays in its device extension.
 lifecycle functions compiled with g++ against stub Windows headers with strict warnings.
 A host model (kept outside the repository) ran those functions with simulated threads,
 events, spin locks and work items: 20 activation and release cycles on the work item
-and the inline path (24 threads each time, every handle waited for and closed once,
-stop flags and events reset, unused drainers idle after a restart); threads kept with
+and the inline path, since removed (24 threads each time, every handle waited for and
+closed once, stop flags and events reset, unused drainers idle after a restart); threads kept with
 RAM, with ordering and on a removed volume; lab faults 12 to 14 and simulated creation
 failures at the 1st, 6th, 17th and 24th thread (nothing left running, the next
 activation works); and teardown. Three deliberate bugs (an event, a handle or the stop
-flag not reset) each failed it. The Windows build (warnings as errors) and the VM have
-not run it. On the VM: count the System process's threads that start in
+flag not reset) each failed it; the second review's two changes were checked by reading
+only. The Windows build (warnings as errors) and the VM have not run it. On the VM: count the System process's threads that start in
 `qcachelab.sys` (Process Explorer, System, Threads) with no cache, after attaching
 several lab VHDX volumes (one more each, not 25), after `qcache configure` (24 more),
 after `qcache policy remove` (24 fewer), and after 20 such cycles (no growth); arm lab

@@ -591,7 +591,8 @@ struct QC_CACHE
 {
     PDEVICE_OBJECT Lower;
     // Request worker only, one use at a time: lower calls that may page-fault (CallLowerAndWait) and starting or
-    // stopping the optional threads (ChangeWorkers). Null: both run inline (allocation failed at attach).
+    // stopping the optional threads (ChangeWorkers). Null (allocation failed at attach): lower calls run inline; the
+    // optional threads never start (Configure fails) and a stop is skipped.
     PIO_WORKITEM LowerCallItem;
     // "Mutex" in comments: exclusive push lock, never taken recursively or held across
     // a wait or I/O. A KMUTEX handed ownership to the next waiter, which convoyed
