@@ -38,14 +38,31 @@ and runs the updater's explanation of each code; it also runs on Linux
 (`pwsh -File build/Test-SetupOutcome.ps1`). It also includes `build/Test-BuildVariant.ps1`
 (also on Linux): the driver projects default to Lab and separate the variants' outputs, and
 synthetic packages and CAB manifests of an unspecified, wrong or mixed variant are rejected.
+`build/Test-ProductionPackage.ps1` (stabilization R13; Windows PowerShell 5.1 and PowerShell 7,
+also on Linux: `pwsh -File build/Test-ProductionPackage.ps1`) checks the installer's platform
+directives and production refusals as text, and that `Install-Driver.ps1` decides the package
+and the platform before anything else and the production checks before the registration
+backup. It runs setup's own checks on synthetic Windows versions, editions and machines,
+package records, PE images (the Authenticode digest against an independent computation,
+signed, padded and altered images), catalogs and signatures, and in PowerShell 7 the
+production assembly's checks on synthetic submissions, returned drivers and application
+packages, and `Test-PackageLayout.ps1` on production packages and license notices. Each of 28
+mutations of those checks made it fail. `build/Test-SetupNative.ps1` also reads this machine's
+Windows version, edition and native machine as setup does, compares them with the registry,
+and reads a real signature (the .NET host's) as the production check does.
 For each native driver, `build/Build-DriverPackages.ps1` checks the version, the build
 variant in its version resource, native x64 PE headers and CodeView GUID/age against the PDB,
 stamps the UTC date and build version with StampInf, runs InfVerif /h and generates a catalog
 with Inf2Cat for Windows 11 x64 24H2 and 25H2. Release CI builds the drivers a second time
 as [Distribution](DEVELOPMENT.md#lab-and-distribution-builds) for the separate unsigned CAB,
 uses 7-Zip to extract it, checks its manifest and both drivers' variant, the eight files
-against their validated inputs by SHA-256, and that swapping PDBs fails. See the
-[signing handoff](DEVELOPMENT.md) before sharing a CAB.
+against their validated inputs by SHA-256, that swapping PDBs fails, and that setup's catalog
+check finds each driver and INF in Inf2Cat's catalog (and not the other driver). Lab signing
+checks, on SignTool's real output, that each signed driver is its unsigned binary plus a
+signature (the rule production assembly applies to Microsoft's) and that the regenerated RAM
+disk catalog lists the signed driver and its INF. See the
+[publisher handoff](DEVELOPMENT.md#production-packages-and-the-publisher-handoff) before
+sharing a CAB.
 
 Some runner contracts only run on Windows; the cross-platform subset runs on Linux.
 That subset includes the settings-failure contracts: fake drivers that refuse, change

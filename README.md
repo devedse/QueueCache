@@ -111,6 +111,9 @@ and RAM caches, including where it is slower: [comparison](docs/COMPARISON.md).
 
 ## Getting started
 
+QueueCache needs Windows 11, version 24H2 or later, on an x64 PC. Setup stops on older
+Windows and on Arm PCs before it changes anything. Windows Server is not supported.
+
 The driver is test-signed for now, so Windows must first allow test-signed drivers:
 turn off Secure Boot in the PC's firmware settings, run `bcdedit /set testsigning on`
 in an administrator terminal and restart. Windows then shows "Test Mode" on the desktop.

@@ -36,7 +36,340 @@ function New-SetupNative
     & $declare 'kernel32.dll' 'CreateFileW' ([IntPtr]) @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr])
     & $declare 'kernel32.dll' 'FlushFileBuffers' ([bool]) @([IntPtr])
     & $declare 'kernel32.dll' 'CloseHandle' ([bool]) @([IntPtr])
+    & $declare 'ntdll.dll' 'RtlGetVersion' ([int]) @([IntPtr])
+    & $declare 'kernel32.dll' 'GetCurrentProcess' ([IntPtr]) ([Type[]]@())
+    & $declare 'kernel32.dll' 'IsWow64Process2' ([bool]) @([IntPtr], [IntPtr], [IntPtr])
     return $type.CreateType()
+}
+# Stabilization R13: the Windows this PC runs, from Windows itself. RtlGetVersion is not subject to
+# compatibility shims (OSVERSIONINFOEXW: 284 bytes, version at 4, 8 and 12, product type at 282: 1 is a
+# client edition). IsWow64Process2 names the native machine even to an x64 process that Arm64 Windows
+# emulates, which can run this script but cannot load x64 drivers.
+function Get-WindowsPlatform
+{
+    $info = [Runtime.InteropServices.Marshal]::AllocHGlobal(284)
+    $machines = [Runtime.InteropServices.Marshal]::AllocHGlobal(4)
+    try
+    {
+        [Runtime.InteropServices.Marshal]::Copy([byte[]]::new(284), 0, $info, 284)
+        [Runtime.InteropServices.Marshal]::WriteInt32($info, 0, 284)
+        $status = $setupNative::RtlGetVersion($info)
+        if ($status -lt 0)
+        {
+            throw "Cannot query the Windows version: $status"
+        }
+        if (-not $setupNative::IsWow64Process2($setupNative::GetCurrentProcess(), $machines, [IntPtr]::Add($machines, 2)))
+        {
+            throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error(), 'Cannot query the native machine type')
+        }
+        return [pscustomobject]@{
+            NativeMachine = [int]([Runtime.InteropServices.Marshal]::ReadInt16($machines, 2)) -band 0xFFFF
+            Version = [version]::new([Runtime.InteropServices.Marshal]::ReadInt32($info, 4), [Runtime.InteropServices.Marshal]::ReadInt32($info, 8),
+                [Runtime.InteropServices.Marshal]::ReadInt32($info, 12))
+            ProductType = [int][Runtime.InteropServices.Marshal]::ReadByte($info, 282)
+        }
+    }
+    finally
+    {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($machines)
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($info)
+    }
+}
+# Stabilization R13: why setup refuses this PC, or nothing. Every package needs native x64 Windows 11,
+# version 24H2 (build 26100) or later: the drivers are x64 and their catalogs are made for 24H2 and
+# 25H2 (Inf2Cat 10_GE_X64, 10_25H2_X64), and no older Windows has been tested. A production package
+# also needs a client edition: Microsoft's attestation signing covers Windows client editions only, and
+# Windows Server 2016 and later loads only HLK-tested, dashboard-signed drivers; a filter that cannot
+# load would stop every volume from starting. A test-signed lab package may run on Windows Server, for
+# testing only. packaging/QueueCache.iss checks the same before it copies anything.
+function Get-PlatformRefusal($Platform, [string]$Signing)
+{
+    if ($Platform.NativeMachine -ne 0x8664)
+    {
+        $machine = switch ($Platform.NativeMachine)
+        {
+            0xAA64 { 'Arm64' }
+            0x014C { '32-bit x86' }
+            default { 'machine type 0x{0:X4}' -f $Platform.NativeMachine }
+        }
+        return "QueueCache's drivers need native x64 Windows. This PC runs $machine Windows, which can run x64 programs in emulation but cannot load x64 drivers."
+    }
+    if ($Platform.Version -lt [version]'10.0.26100')
+    {
+        return "QueueCache needs Windows 11 version 24H2 (build 26100) or later. This PC runs Windows $($Platform.Version)."
+    }
+    if ($Platform.ProductType -ne 1 -and $Signing -cne 'lab')
+    {
+        return 'This QueueCache build is signed for Windows 11 client editions (Home, Pro, Enterprise, Education). Windows Server does not load drivers signed that way.'
+    }
+    return $null
+}
+# Stabilization R13: the package names its trust path in build-info.json (signing, written by the build);
+# setup never guesses it. lab: test-signed Lab drivers (build/Sign-Lab.ps1). production: Distribution
+# drivers signed by Microsoft (build/Assemble-ProductionPackage.ps1). Anything else, or the other
+# variant, is refused.
+function Get-PackageSigning($Metadata)
+{
+    $signing = [string]$Metadata.signing
+    $variant = if ($signing -ceq 'lab') { 'Lab' } elseif ($signing -ceq 'production') { 'Distribution' } else { '' }
+    if (-not $variant)
+    {
+        throw "This package records signing '$signing'. Setup installs only lab or production packages."
+    }
+    if ([string]$Metadata.variant -cne $variant -or -not $Metadata.driverSigned)
+    {
+        throw "A $signing package must hold signed $variant drivers. Its build-info.json records variant '$($Metadata.variant)', signed: $($Metadata.driverSigned)."
+    }
+    if ([string]$Metadata.version -notmatch '^\d+\.\d+\.\d+\.\d+$')
+    {
+        throw 'Invalid driver version.'
+    }
+    return $signing
+}
+function Get-DriverVersionInfo([string]$Path)
+{
+    return (Get-Item -LiteralPath $Path).VersionInfo
+}
+# Each driver records its variant and version in its version resource (build/Test-DriverVariant.ps1):
+# both must be the package's, so a mixed or stale set is refused.
+function Assert-PackageDrivers([string]$Package, $Metadata)
+{
+    foreach ($path in @((Join-Path (Join-Path $Package 'driver') 'qcachelab.sys'), (Join-Path (Join-Path $Package 'ramdisk') 'qcramdisk.sys')))
+    {
+        $info = Get-DriverVersionInfo $path
+        if ($info.Comments -cne "QueueCache variant $($Metadata.variant)" -or $info.FileVersion -cne $Metadata.version)
+        {
+            throw "$(Split-Path $path -Leaf) is not this package's $($Metadata.variant) driver $($Metadata.version): it records '$($info.Comments)', version $($info.FileVersion)."
+        }
+    }
+}
+# Stabilization R13: the layout of a PE image as its Authenticode digest uses it (Microsoft's Windows
+# Authenticode Portable Executable Signature Format): every byte except the checksum, the certificate
+# table's directory entry and the table itself, with the sections in file order. Signing changes only
+# those, so a signed driver, its catalog and the submitted binary share this digest. Throws for anything
+# but a well-formed PE whose certificate table, if any, is last.
+function Get-PeLayout([byte[]]$Image)
+{
+    $invalid = 'Not a well-formed PE image.'
+    if ($Image.Length -lt 64 -or $Image[0] -ne 0x4D -or $Image[1] -ne 0x5A)
+    {
+        throw $invalid
+    }
+    $pe = [long][BitConverter]::ToInt32($Image, 0x3C)
+    if ($pe -lt 64 -or $pe + 24 -gt $Image.Length -or [BitConverter]::ToUInt32($Image, [int]$pe) -ne 0x4550)
+    {
+        throw $invalid
+    }
+    $sections = [long][BitConverter]::ToUInt16($Image, [int]$pe + 6)
+    $optionalSize = [long][BitConverter]::ToUInt16($Image, [int]$pe + 20)
+    $optional = $pe + 24
+    if ($optional + 2 -gt $Image.Length)
+    {
+        throw $invalid
+    }
+    $magic = [BitConverter]::ToUInt16($Image, [int]$optional)
+    $directories = if ($magic -eq 0x20B) { 112 } elseif ($magic -eq 0x10B) { 96 } else { 0 }
+    if (-not $directories -or $optionalSize -lt $directories + 5 * 8 -or $optional + $optionalSize -gt $Image.Length -or
+        [BitConverter]::ToUInt32($Image, [int]($optional + $directories - 4)) -lt 5)
+    {
+        throw $invalid
+    }
+    $checksum = $optional + 64
+    $entry = $optional + $directories + 4 * 8
+    $certificateOffset = [long][BitConverter]::ToUInt32($Image, [int]$entry)
+    $certificateSize = [long][BitConverter]::ToUInt32($Image, [int]$entry + 4)
+    $headers = [long][BitConverter]::ToUInt32($Image, [int]$optional + 60)
+    $table = $optional + $optionalSize
+    if ($headers -gt $Image.Length -or $headers -lt $table + 40 * $sections)
+    {
+        throw $invalid
+    }
+    $end = [long]$Image.Length
+    if ($certificateSize)
+    {
+        if ($certificateOffset + $certificateSize -ne $Image.Length -or $certificateOffset -lt $headers)
+        {
+            throw 'The certificate table of the PE image is not at its end.'
+        }
+        $end = $certificateOffset
+    }
+    elseif ($certificateOffset)
+    {
+        throw $invalid
+    }
+    $ranges = [Collections.Generic.List[object]]::new()
+    $ranges.Add(@(0, $checksum))
+    $ranges.Add(@(($checksum + 4), ($entry - $checksum - 4)))
+    $ranges.Add(@(($entry + 8), ($headers - $entry - 8)))
+    $raw = @(for ($index = 0; $index -lt $sections; $index++)
+        {
+            $header = [int]($table + 40 * $index)
+            [pscustomobject]@{ Size = [long][BitConverter]::ToUInt32($Image, $header + 16); Offset = [long][BitConverter]::ToUInt32($Image, $header + 20) }
+        })
+    $hashed = $headers
+    foreach ($section in @($raw | Where-Object { $_.Size } | Sort-Object Offset))
+    {
+        if ($section.Offset + $section.Size -gt $end)
+        {
+            throw $invalid
+        }
+        $ranges.Add(@($section.Offset, $section.Size))
+        $hashed += $section.Size
+    }
+    # Whatever follows the sections, without the certificate table.
+    if ($end -gt $hashed)
+    {
+        $ranges.Add(@($hashed, ($end - $hashed)))
+    }
+    return [pscustomobject]@{ Ranges = $ranges; CertificateOffset = $certificateOffset; CertificateSize = $certificateSize }
+}
+function New-DigestAlgorithm([string]$Algorithm)
+{
+    if ($Algorithm -ceq 'SHA256') { return [Security.Cryptography.SHA256]::Create() }
+    if ($Algorithm -ceq 'SHA1') { return [Security.Cryptography.SHA1]::Create() }
+    throw "Unsupported digest $Algorithm."
+}
+function Get-PeImageDigest([byte[]]$Image, [string]$Algorithm = 'SHA256')
+{
+    $layout = Get-PeLayout $Image
+    $digest = New-DigestAlgorithm $Algorithm
+    try
+    {
+        foreach ($range in $layout.Ranges)
+        {
+            if ($range[1] -gt 0)
+            {
+                $null = $digest.TransformBlock($Image, [int]$range[0], [int]$range[1], $null, 0)
+            }
+        }
+        $null = $digest.TransformFinalBlock([byte[]]::new(0), 0, 0)
+        return , $digest.Hash
+    }
+    finally
+    {
+        $digest.Dispose()
+    }
+}
+# Whether a catalog lists a file as it is. A catalog holds each member's digest (SHA-256, or SHA-1 in an
+# older catalog): of its Authenticode image for a driver, of the whole file otherwise. The bytes are
+# compared as whole bytes; a digest does not occur in a catalog by chance.
+function Test-CatalogLists([byte[]]$Catalog, [string]$Path)
+{
+    $content = [IO.File]::ReadAllBytes($Path)
+    $listed = [BitConverter]::ToString($Catalog)
+    foreach ($algorithm in @('SHA256', 'SHA1'))
+    {
+        if ($Path -like '*.sys')
+        {
+            $digest = Get-PeImageDigest $content $algorithm
+        }
+        else
+        {
+            $hash = New-DigestAlgorithm $algorithm
+            try { $digest = $hash.ComputeHash($content) } finally { $hash.Dispose() }
+        }
+        if ($listed.Contains([BitConverter]::ToString($digest)))
+        {
+            return $true
+        }
+    }
+    return $false
+}
+# What Windows says about a file's signature on this PC: Get-AuthenticodeSignature's status and signer,
+# the signer's enhanced key usages, and its chain to a root this PC trusts (built with the certificates in
+# the signature; no revocation check, and an expired signer still counts, as for a timestamped driver).
+function Get-SignatureFacts([string]$Path)
+{
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    $signer = $signature.SignerCertificate
+    $usages = @()
+    $chain = @()
+    $built = $false
+    if ($signer)
+    {
+        $usages = @($signer.Extensions | Where-Object { $_ -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] } |
+                ForEach-Object { $_.EnhancedKeyUsages } | ForEach-Object { $_.Value })
+        $certificates = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+        # Without the signature's own certificates the chain comes from this PC's stores alone.
+        try { $certificates.Import($Path) } catch { $certificates.Clear() }
+        $builder = [Security.Cryptography.X509Certificates.X509Chain]::new()
+        try
+        {
+            $builder.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+            $builder.ChainPolicy.VerificationFlags = [Security.Cryptography.X509Certificates.X509VerificationFlags]::IgnoreNotTimeValid
+            $builder.ChainPolicy.ExtraStore.AddRange($certificates)
+            $built = $builder.Build($signer)
+            $chain = @($builder.ChainElements | ForEach-Object { $_.Certificate.Thumbprint })
+        }
+        finally
+        {
+            $builder.Dispose()
+        }
+    }
+    return [pscustomobject]@{ Status = [string]$signature.Status; Subject = $(if ($signer) { $signer.Subject } else { '' })
+        Thumbprint = $(if ($signer) { $signer.Thumbprint } else { '' }); Usages = $usages; ChainBuilt = [bool]$built; Chain = $chain }
+}
+# Stabilization R13: why a production file's signature is refused, or nothing. It must be valid on this
+# PC, issued for Windows hardware drivers (Microsoft's dashboard signing: 1.3.6.1.4.1.311.10.3.5 for
+# HLK-tested drivers, .1 for attestation) and chain to Microsoft Root Certificate Authority 2010 (SHA-1
+# thumbprint 3B1EFD3A...), as Windows needs to load it without test signing. A lab certificate fails,
+# even one this PC trusts. If Microsoft moves driver signing to another root, update this list.
+function Get-SignatureRefusal([string]$Name, $Facts)
+{
+    $driverSigning = @('1.3.6.1.4.1.311.10.3.5', '1.3.6.1.4.1.311.10.3.5.1')
+    $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5')
+    if ($Facts.Status -cne 'Valid')
+    {
+        return "$Name is not validly signed on this PC (signature status $($Facts.Status)). A production package needs Microsoft's driver signature."
+    }
+    if (-not @($Facts.Usages | Where-Object { $driverSigning -contains $_ }).Count)
+    {
+        return "$Name is signed by '$($Facts.Subject)', not with Microsoft's Windows hardware driver signature (its key usages: $(@($Facts.Usages) -join ', '))."
+    }
+    $chain = @($Facts.Chain)
+    if (-not $Facts.ChainBuilt -or -not $chain.Count -or $roots -notcontains $chain[$chain.Count - 1])
+    {
+        return "$Name's signature does not chain to Microsoft Root Certificate Authority 2010 on this PC (chain: $($chain -join ' > '))."
+    }
+    return $null
+}
+# Stabilization R13, production packages only: Windows must load these drivers without test signing, so
+# each SYS carries an embedded signature (the volume filter starts at boot, from System32\drivers) and it
+# and its CAT pass Get-SignatureRefusal, and each CAT lists its SYS and INF as they are. Nothing is
+# imported, trusted or changed.
+function Assert-ProductionDrivers([string]$Package)
+{
+    foreach ($driver in @(@('driver', 'qcachelab'), @('ramdisk', 'qcramdisk')))
+    {
+        $base = Join-Path (Join-Path $Package $driver[0]) $driver[1]
+        foreach ($extension in @('sys', 'inf', 'cat'))
+        {
+            if (-not (Test-Path -LiteralPath "$base.$extension" -PathType Leaf))
+            {
+                throw "The production package has no $($driver[0])\$($driver[1]).$extension."
+            }
+        }
+        if (-not (Get-PeLayout ([IO.File]::ReadAllBytes("$base.sys"))).CertificateSize)
+        {
+            throw "$($driver[1]).sys has no embedded signature."
+        }
+        foreach ($path in @("$base.sys", "$base.cat"))
+        {
+            $refusal = Get-SignatureRefusal (Split-Path $path -Leaf) (Get-SignatureFacts $path)
+            if ($refusal)
+            {
+                throw $refusal
+            }
+        }
+        $catalog = [IO.File]::ReadAllBytes("$base.cat")
+        foreach ($member in @("$base.sys", "$base.inf"))
+        {
+            if (-not (Test-CatalogLists $catalog $member))
+            {
+                throw "$($driver[1]).cat does not list $(Split-Path $member -Leaf) as this package has it."
+            }
+        }
+    }
 }
 # Active Code Integrity (SYSTEM_CODEINTEGRITY_INFORMATION: Length, then options; 2 = test signing).
 function TestSigningActive
@@ -212,6 +545,29 @@ try
     {
         throw '64-bit setup is required.'
     }
+    if (-not $Uninstall)
+    {
+        # Stabilization R13: which package this is and whether this PC can run it, before anything else.
+        # Removal is never refused.
+        $metadata = Get-Content "$package\build-info.json" -Raw | ConvertFrom-Json
+        $signing = Get-PackageSigning $metadata
+        $setupNative = New-SetupNative
+        $platform = Get-WindowsPlatform
+        Write-Output "Windows $($platform.Version), native machine 0x$('{0:X4}' -f $platform.NativeMachine), product type $($platform.ProductType); $signing package $($metadata.version)."
+        $refusal = Get-PlatformRefusal $platform $signing
+        if ($refusal)
+        {
+            throw $refusal
+        }
+        if ($platform.ProductType -ne 1)
+        {
+            Write-Output 'Windows Server: this test-signed lab build installs for testing only. Windows Server is not a supported platform.'
+        }
+        if ($signing -ceq 'production' -and $TrustTestCertificate)
+        {
+            throw '-TrustTestCertificate (setup /TRUSTTESTCERTIFICATE) is for test-signed lab builds. This production build never trusts a certificate.'
+        }
+    }
     Native $controller @('--managed-update-preflight')
     if ($Uninstall)
     {
@@ -259,21 +615,18 @@ try
         Write-Output 'Filters removed. Reboot to unload; driver binaries/service retained for recovery.'
         exit 3010
     }
-    $metadata = Get-Content "$package\build-info.json" -Raw | ConvertFrom-Json
-    if (-not $metadata.driverSigned -or -not $metadata.labWriteCache)
+    if ($signing -ceq 'lab')
     {
-        throw 'A signed QueueCache write-cache package is required.'
-    }
-    # Check active Code Integrity, not merely a pending BCD setting. Never
-    # alter Secure Boot/test mode automatically as part of application setup.
-    $setupNative = New-SetupNative
-    if (-not (TestSigningActive))
-    {
-        throw 'This driver is test-signed. Enable Windows test-signing with Secure Boot disabled, reboot, then rerun setup. No security settings were changed.'
-    }
-    if ($metadata.version -notmatch '^\d+\.\d+\.\d+\.\d+$')
-    {
-        throw 'Invalid driver version.'
+        if (-not $metadata.labWriteCache)
+        {
+            throw 'A signed QueueCache write-cache package is required.'
+        }
+        # Check active Code Integrity, not merely a pending BCD setting. Never
+        # alter Secure Boot/test mode automatically as part of application setup.
+        if (-not (TestSigningActive))
+        {
+            throw 'This driver is test-signed. Enable Windows test-signing with Secure Boot disabled, reboot, then rerun setup. No security settings were changed.'
+        }
     }
     foreach ($line in Get-Content "$package\SHA256SUMS.txt")
     {
@@ -292,12 +645,22 @@ try
             throw "Checksum mismatch: $($parts[1])"
         }
     }
+    Assert-PackageDrivers $package $metadata
     $source = "$package\driver\qcachelab.sys"
-    $signature = Get-AuthenticodeSignature -LiteralPath $source
-    if (-not $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $metadata.testCertificateThumbprint -or
-        $signature.Status -notin @('Valid', 'UnknownError', 'NotTrusted'))
+    if ($signing -ceq 'lab')
     {
-        throw 'Driver signature mismatch.'
+        $signature = Get-AuthenticodeSignature -LiteralPath $source
+        if (-not $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $metadata.testCertificateThumbprint -or
+            $signature.Status -notin @('Valid', 'UnknownError', 'NotTrusted'))
+        {
+            throw 'Driver signature mismatch.'
+        }
+    }
+    else
+    {
+        # Stabilization R13: Microsoft's signatures, valid without test signing; no certificate is trusted.
+        Assert-ProductionDrivers $package
+        Write-Output 'Production drivers verified: Microsoft driver signatures, catalogs and chain.'
     }
     # Capture recovery data BEFORE changing the service or any registration.
     # Keep it outside the installation directory so uninstall cannot remove it.
@@ -348,7 +711,8 @@ try
     # In test mode Windows loads the test-signed drivers without trusting their certificate, so
     # setup leaves Windows' trusted certificate lists alone and Windows asks once to confirm
     # installing the RAM provider's driver. An unattended install cannot answer that question:
-    # setup /TRUSTTESTCERTIFICATE trusts this build's certificate first.
+    # setup /TRUSTTESTCERTIFICATE trusts this build's certificate first. Lab packages only: a
+    # production package was refused with it above, and its Microsoft-signed drivers need no trust.
     if ($TrustTestCertificate)
     {
         Import-Certificate -FilePath "$package\QueueCacheLab.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
@@ -397,7 +761,7 @@ try
     $systemHive = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM')
     try { $systemHive.Flush() } finally { $systemHive.Dispose() }
     FlushVolume ($env:SystemDrive.Substring(0, 1))
-    Write-Output "Driver staged at $destination. Reboot to load automatic volume coverage. No cache task was enabled. Test-signing prerequisites still apply."
+    Write-Output "Driver staged at $destination. Reboot to load automatic volume coverage. No cache task was enabled.$(if ($signing -ceq 'lab') { ' Test-signing prerequisites still apply.' })"
     exit 3010
 }
 catch

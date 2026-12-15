@@ -22,7 +22,7 @@ still to do. Open items link to their details.
 | [Write ordering on C:](https://github.com/devedse/QueueCache/issues/32) | ❌ | Qualification tests done; all seven ordered C: cut kinds have passed; the scope decision is open. Bounded live correctness passed on 0.4.897.1 to 0.4.909.1. The cost comparison found that a TRIM waiting behind a large save-point backlog held C: for 262 s (fixed in plan 216, validated), then that an explicit cache flush behind the same backlog held every C: request for 386 s; plan 217 lets that flush wait without holding other requests (validated on 0.4.909.1). The fresh cost comparison then passed: normal use 1.3% slower, memory pressure no slower, longest pause 0.32 s. Power cuts with ordering on (0.4.910.1/0.4.912.1): 6 of 7 passed with NTFS clean and untouched files exact; the page-file growth cut was not made in five attempts, because Windows did not grow the page file while the slowed write-out was behind. Plans 219/220 (0.4.917.1) let page-file growth and its first writes proceed without holding C:; then the growth cut and the page-file cut passed and the cost comparison passed again (normal use and pressure no slower, longest pause 0.56 s). The same early-churn cut with ordering off damaged NTFS on C:. Plans 221–224 let a copy and a shadow copy (restore points, backups, `chkdsk /scan`) go ahead without holding C: behind the backlog (before, a shadow copy failed after about 6 minutes with C: held); `chkdsk /f`, defragmentation and a restart still wait for it ([probes](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash)). The release regression passed on 0.4.912.1, 0.4.917.1 and the final build 0.4.923.1. The [final off-versus-on comparison](PERFORMANCE.md#c-ordering-final-32) found CrystalDiskMark writes 27% to 98% lower and flushed data taking 7× to 57× as long to reach the disk. Earlier coverage failures are retained. The app offers it only with a matching V28 driver. |
 | [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
 | [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | Found by review (stabilization R11), never observed to fail. Kept: below the file system no documented field names the file of an unsplit paging request, and without it buffered and mapped writes could not use RAM. The build after 0.4.932.1 counts which field decided each paging request (Diagnostics V34) and the guarded `system-paging-recognition` check now fails if a split page-file request arrives without the paging flag (such a request is treated as ordinary I/O). Not yet built by CI or run on the VM |
-| [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | Production signing not done |
+| [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | Production signing not done; the publisher's packaging path for Microsoft-signed drivers is ready (stabilization R13) |
 | [Raw disk reads and writes bypass the cache](#raw-disk-reads-and-writes-bypass-the-cache-by-design) | ❌ | By design |
 | [Strict: scattered writes run at the disk's speed](#strict-scattered-writes-run-at-the-disks-speed-by-design) | ❌ | By design since 0.4.825.1 ([#16](https://github.com/devedse/QueueCache/issues/16): a flush no longer stops writing for minutes) |
 | [Low-priority programs read cached data up to 30% slower](#low-priority-programs-read-cached-data-slower-performance) | ❌ | Not planned (Windows scheduling) |
@@ -49,6 +49,7 @@ still to do. Open items link to their details.
 | [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; not yet built by CI, and the test VM has no known way to power down a volume's device (R10) |
 | [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | The build after 0.4.932.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). Host checks only; not yet built by CI or run on the VM (`ram-reset`) |
 | [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). Host and script checks only; not yet built by CI, and no Distribution driver has run on the VM |
+| [Found by review: setup accepted any 64-bit-capable Windows, including Arm64 Windows, which runs x64 programs in emulation but cannot load x64 drivers, and any version and edition; it could install only test-signed lab drivers in test mode, and no build step could turn Microsoft-signed drivers into a package; the packages carried no check of their license notices](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | The build after 0.4.932.1: setup stops before it copies or changes anything unless Windows is native x64 Windows 11 24H2 (build 26100) or later; a production package also needs a client edition and never trusts a certificate. A package records its trust path (lab or production) and setup verifies Microsoft's driver signatures, chain and catalogs for production without test mode; `build/Assemble-ProductionPackage.ps1` builds that package from the drivers Partner Center returns, and every package must carry the license notices unchanged (stabilization R13). Host checks only; not yet built by CI, no installer has run, and no Microsoft-signed payload exists yet |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -675,9 +676,11 @@ and certification are not done. Windows loads the driver only with test signing 
 and Secure Boot off ([getting started](../README.md#getting-started)).
 Release CI prepares a separate unsigned Windows 11 x64 attestation CAB for
 external signing, from [Distribution drivers](#distribution-builds-leave-out-the-lab-controls)
-without the lab controls. Local package checks do not establish Partner Center acceptance,
-HLK certification or Windows Server support. The submission-only cache filter
-INF is excluded from setup.
+without the lab controls. The publisher can turn the drivers Microsoft returns into a
+production package and installer ([trust path](#setup-checks-the-platform-and-has-a-production-trust-path));
+none has been submitted or signed yet. Local package checks do not establish Partner Center
+acceptance, HLK certification or Windows Server support. Setup never installs the
+submission-only cache filter INF.
 
 The first InfVerif /h run (unreleased build 0.4.928.1) rejected the RAM disk
 INF for targeting systems older than its Driver Store layout (1199) and
@@ -1558,7 +1561,7 @@ paging and setup paths stay compiled (the fields keep their initial values and n
 set them), so an inspection of the binary still finds them. The observation IOCTLs keep
 `FILE_ANY_ACCESS`: any local user who can open a volume can read its cache state,
 diagnostics, performance counters and layout map. Changing that changes the IOCTL codes, so
-it is left to R13's packaging decision. The RAM disk reports no capability flag for its
+it is left to the maintainers ([open decisions](DEVELOPMENT.md#maintainer-decisions-before-a-production-release)). The RAM disk reports no capability flag for its
 variant: every management version so far rejects an unknown capabilities flag (one missing
 from the decoder once stopped the disk service at boot), so an older app or CLI could not use
 a Distribution provider at all. Its refusal of the simulation, which no earlier provider
@@ -1582,12 +1585,80 @@ variant; each of seven mutations of those checks made it fail. Not yet done:
    free-order handler and no `DiagnosticMode` registry read.
 3. On the VM with the Lab build: `qcache developer driver loaded` shows `Lab` for both
    modules, and a suite with hooks (for example `ordering-faults`) still passes.
-4. A Distribution build on a test machine. Nothing installs one yet: lab signing and the
-   installer take Lab only, and production packaging is R13. Then: every refused control
+4. A Distribution build on a test machine. Only a production package installs one, from
+   drivers Microsoft signed ([R13](#setup-checks-the-platform-and-has-a-production-trust-path));
+   none exists yet. Then: every refused control
    returns ERROR_NOT_SUPPORTED with the cache state unchanged, `qcache lab-fault` prints the
    Distribution message, supported settings and their readbacks work, clean install, upgrade
    and removal of both services, an ordinary suite without hooks passes, and an older client
    against the new drivers and the new client against older drivers behave as described above.
+
+### Setup checks the platform and has a production trust path
+
+Found by review (stabilization R13). Setup allowed `x64compatible` Windows, which includes
+Arm64 Windows 11: it runs x64 programs, setup included, in emulation but cannot load x64
+drivers, so setup would have registered a boot-start volume filter that cannot load. It
+checked no Windows version or edition, although the driver catalogs are made for Windows 11
+24H2 and 25H2 only and Windows Server 2016 and later loads only HLK-tested, dashboard-signed
+drivers. Its only trust path required active test signing and the lab certificate, so a
+Microsoft-signed build could not have been installed, and nothing turned the drivers
+returned from signing into a package. The packages carried the license notices, but nothing
+checked them (noted in R15).
+
+**Change (the build after 0.4.932.1):**
+
+- Setup requires native x64 Windows 11, version 24H2 (build 26100) or later, before it
+  copies anything (`ArchitecturesAllowed=x64os`, `MinVersion=10.0.26100`; exit code 1 with a
+  message). A production build also refuses Windows Server and `/TRUSTTESTCERTIFICATE`
+  there. `Install-Driver.ps1` repeats the checks from Windows itself (`RtlGetVersion`,
+  `IsWow64Process2`) before the update preflight and before anything it changes; its refusal
+  is exit 1 (Setup 101) with nothing registered. A lab build still installs on Windows
+  Server, for testing only. Removal is never refused.
+- Every package records its trust path in `build-info.json` (`signing`: `unsigned`, `lab` or
+  `production`, with the matching variant); setup and the installer build take it from
+  there and refuse anything else. The lab path is unchanged (test signing, the build's test
+  certificate, `/TRUSTTESTCERTIFICATE`), and now also checks that both drivers record the Lab
+  variant and the package version. The production path requires both drivers to record the
+  Distribution variant and the version, each SYS to carry an embedded signature, each SYS and
+  CAT to be valid on this PC, issued for Windows hardware drivers and chained to Microsoft
+  Root Certificate Authority 2010, and each CAT to list its SYS and INF; it does not need test
+  signing, imports no certificate and changes no signed file.
+- `build/Assemble-ProductionPackage.ps1` builds the production package and installer from
+  the submission CAB, the drivers Partner Center returned and CI's Release package, in a
+  clean checkout of the submitted commit. It refuses returned drivers that are not exactly
+  the submitted binaries plus an embedded signature (same Authenticode digest, PDB identity,
+  variant and version), an INF or PDB that changed, missing or extra files, and applications
+  from another commit or version, and runs setup's production checks on the result. It
+  writes a build record with the SHA-256 of every file, the signers and the toolchain. It
+  holds no key and signs nothing; CI does not run it.
+- `build/Test-PackageLayout.ps1` requires `LICENSE`, `THIRD_PARTY_NOTICES.md`, every file in
+  `LICENSES/` and `docs/LICENSING_REVIEW.md`, byte for byte as the source tree has them, in
+  every package. The [publisher procedure](DEVELOPMENT.md#production-packages-and-the-publisher-handoff)
+  and the [supported platforms](DEVELOPMENT.md#supported-platforms) are in development.
+
+Not decided here, and left to the maintainers: which features a first production release
+includes (C: caching, write ordering, the RAM disk), the observation IOCTLs' access, the
+signing route and Windows Server, service names and installer signing
+([open decisions](DEVELOPMENT.md#maintainer-decisions-before-a-production-release)).
+
+**Verification gap:** host checks only. `build/Test-ProductionPackage.ps1` ran on Linux in
+PowerShell 7.6 (each of 28 mutations of the checks made it fail); its Windows PowerShell 5.1
+run, `Test-SetupNative.ps1`'s reading of real Windows versions and signatures, and the
+checks on real SignTool and Inf2Cat output in lab signing and the CAB check run first in
+Windows CI. Not yet done:
+
+1. Windows CI: the lab installer compiles with the new directives and `SigningMode`, and
+   every check above passes on the runner.
+2. On the VM with the lab installer (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+   /TRUSTTESTCERTIFICATE`): install and upgrade still work, and the setup log names the
+   platform and the lab package.
+3. Refusal before any change on Arm64 Windows 11, Windows 11 23H2 or older, and (production)
+   Windows Server: Setup exit code 1, no files, no registration change.
+4. Publisher-dependent: a Partner Center submission of the CAB, the returned files'
+   layout and signer (the checks assume the attestation key usage and Microsoft Root
+   Certificate Authority 2010), `Assemble-ProductionPackage.ps1` on them, and the resulting
+   installer with test signing off, Secure Boot and Memory Integrity on: clean install,
+   upgrade, failed upgrade, recovery, removal, and the loaded drivers' variant and hashes.
 
 ## Verification record
 

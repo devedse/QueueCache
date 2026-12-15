@@ -63,7 +63,7 @@ if ((Read-Text 'build/Build-DriverPackages.ps1') -notmatch [regex]::Escape("if (
     (Read-Text 'build/Sign-Lab.ps1') -notmatch [regex]::Escape('-PackageDirectory $source -Variant Lab') -or
     (Read-Text 'build/Build-Installer.ps1') -notmatch [regex]::Escape('-PackageDirectory $package -Variant Lab'))
 {
-    throw 'Only Distribution drivers may make the submission CAB, and lab signing and the installer take Lab only.'
+    throw 'Only Distribution drivers may make the submission CAB, and lab signing and the lab installer take Lab only.'
 }
 $workflow = Read-Text '.github/workflows/githubactionsbuilds.yml'
 $distribution = $workflow.IndexOf("./build/Build.ps1 -Configuration Release -Variant Distribution")
@@ -99,13 +99,23 @@ try
     Assert-Rejected { & $layout -PackageDirectory $package } '*variant is unspecified or unknown*' 'A package without a variant'
     Set-Metadata @{ version = '0.1.0.0'; variant = 'lab'; driverIncluded = $false }
     Assert-Rejected { & $layout -PackageDirectory $package -Variant Lab } '*variant is unspecified or unknown*' 'A package with an unknown variant'
-    Set-Metadata @{ version = '0.1.0.0'; variant = 'Lab'; driverIncluded = $false }
+    # A complete package also carries the license notices and records how it is signed (stabilization R13).
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $package
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSES') -Destination (Join-Path $package 'LICENSES') -Recurse
+    New-Item -ItemType Directory -Path (Join-Path $package 'docs') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'docs/LICENSING_REVIEW.md') -Destination (Join-Path $package 'docs')
+    Set-Metadata @{ version = '0.1.0.0'; variant = 'Lab'; signing = 'unsigned'; driverIncluded = $false }
     & $layout -PackageDirectory $package -Variant Lab | Out-Null
     Assert-Rejected { & $layout -PackageDirectory $package -Variant Distribution } 'Expected a Distribution package*' 'A Lab package taken as Distribution'
     Set-Metadata @{ version = '0.1.0.0'; variant = 'Distribution'; driverIncluded = $true }
     Assert-Rejected { & $layout -PackageDirectory $package -Variant Lab } 'Expected a Lab package*' 'A Distribution package signed or installed as Lab'
     Assert-Rejected { & $layout -PackageDirectory $package } '*does not contain both*' 'A package missing its drivers'
     New-Item -ItemType File -Path (Join-Path $package 'driver/qcachelab.sys'), (Join-Path $package 'ramdisk/qcramdisk.sys') -Force | Out-Null
+    Set-Metadata @{ version = '0.1.0.0'; variant = 'Distribution'; signing = 'production'; driverIncluded = $true }
+    foreach ($file in 'driver/qcachelab.pdb', 'driver/qcachelab.inf', 'driver/qcachelab.cat', 'ramdisk/qcramdisk.pdb', 'ramdisk/qcramdisk.inf', 'ramdisk/qcramdisk.cat')
+    {
+        New-Item -ItemType File -Path (Join-Path $package $file) -Force | Out-Null
+    }
     Assert-Rejected { & $layout -PackageDirectory $package } 'Driver variant mismatch:*' 'Drivers that do not record the package variant'
 
     # The submission CAB: its manifest must name it, its hash and Distribution before anything is extracted.

@@ -103,4 +103,12 @@ if ($LASTEXITCODE)
 & "$PSScriptRoot/Test-SetupOutcome.ps1"
 # Lab and Distribution variants (stabilization R12); build scripts need PowerShell 7, so no 5.1 run.
 & "$PSScriptRoot/Test-BuildVariant.ps1"
+# Platform scope, setup's production trust path and production packaging (stabilization R13). Setup's checks run
+# in Windows PowerShell 5.1 as setup runs them; the assembly's checks need PowerShell 7.
+& "$env:windir/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/Test-ProductionPackage.ps1"
+if ($LASTEXITCODE)
+{
+    throw 'Windows PowerShell 5.1 production packaging checks failed.'
+}
+& "$PSScriptRoot/Test-ProductionPackage.ps1"
 Write-Host 'Packaging syntax/contract checks passed. No installer or updater executed.'

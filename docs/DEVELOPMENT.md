@@ -244,7 +244,7 @@ Every native build is one of two variants, independent of Debug and Release
 | Variant | Test controls | Used for |
 |---|---|---|
 | **Lab** (default) | All, including those marked refused in the table below | Local builds, the VM, the lab package, its signing and the installer |
-| **Distribution** | Compiled out. Their control numbers stay reserved and are refused with `STATUS_NOT_SUPPORTED` before anything is read or changed | The unsigned attestation CAB |
+| **Distribution** | Compiled out. Their control numbers stay reserved and are refused with `STATUS_NOT_SUPPORTED` before anything is read or changed | The unsigned attestation CAB, and the [production package](#production-packages-and-the-publisher-handoff) made from Microsoft's signed copies of it |
 
 `./build/Build.ps1 -Variant Distribution` (default `Lab`) passes MSBuild's
 `QueueCacheVariant` to both driver projects. They define `QCACHE_LAB_CONTROLS` (1 or 0;
@@ -256,7 +256,8 @@ Distribution`). A Distribution build makes only the two drivers, staged under
 `artifacts/distribution`, and from Release the attestation CAB with a manifest beside
 it; the lab package records `variant` in `build-info.json`. `build/Test-DriverVariant.ps1`
 reads the variant from the binaries, so `Build-DriverPackages.ps1`, `Test-PackageLayout.ps1`
-(lab signing and the installer require Lab) and `Test-DriverCab.ps1` (Distribution only)
+(lab signing and a lab installer require Lab, a production package Distribution) and
+`Test-DriverCab.ps1` (Distribution only)
 reject an unspecified, wrong or mixed set. `build/Test-BuildVariant.ps1` checks this,
 also on Linux.
 
@@ -303,36 +304,33 @@ out. The fields they set (`DelayMs`, `InjectFault`, the drain gate's state,
 `ForceDirectPaging`, `DiagnosticMode`, the RAM disk's failure counters) stay and keep their
 initial values, so the checks in the drain, paging and setup paths stay compiled but never
 fire. The observation IOCTLs keep `FILE_ANY_ACCESS`: a different access field is a
-different IOCTL code, an ABI decision left to R13.
+different IOCTL code, an ABI decision left to the maintainers
+([open decisions](#maintainer-decisions-before-a-production-release)).
 
-`build/Sign-Lab.ps1` test-signs an unsigned Release package and
-`build/Build-Installer.ps1` creates the installer; both take Lab packages only. The
-`labWriteCache` manifest key is a compatibility surface; `variant` names the driver
-variant. The private signing key stays outside packages.
-
-**Windows 11 x64 signing handoff.** A Release Distribution build
-(`./build/Build.ps1 -Configuration Release -Variant Distribution`, a second native build
-in CI) writes `artifacts/driver-packages/Distribution-<id>/QueueCache-<version>-x64-attestation-unsigned.cab`
-and its manifest (`.json`: variant, commit, CAB and file SHA-256). Lab builds make no CAB.
-Download the separate `QueueCache-attestation-<version>-unsigned` artifact
-from the successful Actions run for the reviewed commit. Extract the CAB from
-the artifact ZIP and compare its SHA-256 with the CAB verification step and the manifest.
-It contains two folders (`qcachelab`, `qcramdisk`), each with an unsigned Distribution SYS
-(no lab controls), matching PDB, stamped INF and unsigned CAT. There are no lab certificates.
-The [attestation workflow](https://learn.microsoft.com/windows-hardware/drivers/dashboard/code-signing-attestation)
-requires the signing partner to sign the CAB and submit it in Partner Center.
-CI neither holds that key nor submits or repackages the returned drivers.
+Every package records how its drivers are signed in `build-info.json` (`signing`, since
+stabilization R13), always with the matching `variant`: `unsigned` (`build/Build.ps1`, Lab
+drivers), `lab` (`build/Sign-Lab.ps1`, Lab drivers test-signed) or `production`
+(`build/Assemble-ProductionPackage.ps1`, Distribution drivers signed by Microsoft).
+`build/Test-PackageLayout.ps1` refuses any other value or pairing. `build/Sign-Lab.ps1`
+test-signs an unsigned Release Lab package; `build/Build-Installer.ps1` builds the installer
+for the trust path a signed package records (lab or production) and nothing else. The
+`labWriteCache` manifest key is a compatibility surface of lab packages. The private signing
+key stays outside packages. Every package with a `build-info.json` must carry `LICENSE`,
+`THIRD_PARTY_NOTICES.md`, every file in `LICENSES/` (and no other) and
+`docs/LICENSING_REVIEW.md`, byte for byte as the source tree has them.
 
 The cache filter's primitive INF describes the service for signing only.
 Do not install it manually. Setup still owns volume filter registration,
-upgrade paths and rollback. Only the RAM disk INF is copied to the lab package.
-Lab signing regenerates its catalog after signing the SYS.
+upgrade paths and rollback. The lab package carries only the RAM disk INF; lab signing
+regenerates its catalog after signing the SYS. A production package keeps both drivers' INF
+and catalog exactly as Microsoft returned them, so that setup can check each catalog.
 
-Every build signs with a new self-signed test certificate. Setup does not add it to
+Every lab build signs with a new self-signed test certificate. Setup does not add it to
 Windows' trusted certificate lists: in test mode Windows loads the drivers without it, and
 Windows asks once to confirm installing the RAM disk driver. An unattended install (the
 test VM) cannot answer that question, so it runs setup with `/TRUSTTESTCERTIFICATE`, which
-trusts this build's certificate in `LocalMachine\Root` and `TrustedPublisher` first.
+trusts this build's certificate in `LocalMachine\Root` and `TrustedPublisher` first. A
+production build refuses `/TRUSTTESTCERTIFICATE` and never adds a certificate.
 
 The installer stages an immutable version/hash-named driver and retains the
 `qcachelab` service identity across upgrades. A reboot loads a changed driver.
@@ -355,7 +353,7 @@ page, neither offers nor performs a restart (also under `/VERYSILENT` without
 | Code | Meaning |
 |---|---|
 | 0 | Installed. Restart to load the driver; `/NORESTART` only skips the restart |
-| 1–8 | Inno Setup's own codes: Setup stopped (2 and 5: cancelled; 7: the update preflight refused) |
+| 1–8 | Inno Setup's own codes: Setup stopped (1: also an [unsupported platform](#supported-platforms), refused before anything is copied; 2 and 5: cancelled; 7: the update preflight refused) |
 | 101 | Driver setup failed; the previous driver registration is unchanged or was restored (script exit 1) |
 | 105 | Driver setup failed and could not restore the previous registration (script exit 5). Do not restart: rerun setup, or restore it with `setup\Recover-Registration.ps1` and the backup the setup log names |
 | 109 | Driver setup could not start, or ended with a code it does not define. Unless it could not start, the registration state is unknown: do not restart before reading the log |
@@ -365,6 +363,142 @@ setup logs (`%ProgramData%\QueueCache\Logs\Setup-*.log`) and
 `setup\Recover-Registration.ps1` in place. **Update QueueCache** explains these codes
 and exits 1. `build/Test-SetupOutcome.ps1`, run by `build/Test-Packaging.ps1` and
 also on Linux, checks this contract.
+
+### Supported platforms
+
+QueueCache supports native x64 Windows 11, version 24H2 (build 26100) or later, in its
+client editions (Home, Pro, Enterprise, Education); stabilization R13 made setup enforce it.
+The drivers are x64 and their catalogs are made for Windows 11 24H2 and 25H2 (Inf2Cat
+`10_GE_X64,10_25H2_X64`); the test VM runs 26H1 (build 28000), and one PC ran build 26300.
+
+| | Lab package (test-signed) | Production package (signed by Microsoft) |
+|---|---|---|
+| Native x64 Windows 11, build 26100 or later, client edition | Installs (test signing must be on) | Installs (test signing not needed) |
+| Arm64 Windows (runs x64 programs in emulation, cannot load x64 drivers), x86, older Windows | Refused | Refused |
+| Windows Server (any edition that is not a workstation, also Server 2025, build 26100) | Installs for testing only; logged. Not supported | Refused: Windows Server 2016 and later loads only HLK-tested, dashboard-signed drivers, and an upper volume filter that cannot load stops every volume |
+| `/TRUSTTESTCERTIFICATE` | Trusts this build's test certificate | Refused |
+
+Setup checks before it copies anything. `ArchitecturesAllowed=x64os` (`x64compatible`
+would admit Arm64 Windows) and `MinVersion=10.0.26100` stop Setup with exit code 1 and a
+message; a production build's `InitializeSetup` also refuses Windows Server and
+`/TRUSTTESTCERTIFICATE`, also with exit code 1 and a message. `setup\Install-Driver.ps1`
+repeats every check first (before the update preflight and before anything it changes),
+from Windows itself: `RtlGetVersion` for the build and product type, `IsWow64Process2` for the
+native machine. A refusal there is its exit 1 (Setup 101) with nothing registered. Removal is
+never refused. The platform does not restrict features: which features a first production
+release includes is an [open decision](#maintainer-decisions-before-a-production-release).
+
+### Production packages and the publisher handoff
+
+Signing, submission and publication stay with the publisher (the maintainers). CI holds no
+production key, and signs, submits and assembles nothing for production: it builds the
+unsigned submission CAB, and the publisher assembles the production package from what
+Microsoft returns, on a Windows PC, with `build/Assemble-ProductionPackage.ps1`. Setup
+selects its trust path from the package's `signing`, never from the machine:
+
+| Setup step | `lab` | `production` |
+|---|---|---|
+| Platform | Native x64, build 26100 or later | Same, and a client edition |
+| Test signing | Must be active | Not checked; nothing changes it |
+| Drivers | Both `QueueCache variant Lab`, the package version | Both `QueueCache variant Distribution`, the package version |
+| Signatures | Filter SYS signed with the package's test certificate | Each SYS has an embedded signature, and each SYS and CAT is `Valid` on this PC, issued for Windows hardware drivers (EKU `1.3.6.1.4.1.311.10.3.5`, or `.1` for attestation) and chained to Microsoft Root Certificate Authority 2010; each CAT lists its SYS and INF |
+| Certificates | `/TRUSTTESTCERTIFICATE` trusts the test certificate | None imported; `/TRUSTTESTCERTIFICATE` refused |
+
+All of these run before setup backs up or changes the registration, so a refusal exits 1
+with nothing changed. The production checks are functions of `packaging/Install-Driver.ps1`
+that the build scripts load through `build/SetupChecks.ps1`, so the assembly, lab signing,
+the CAB check and setup apply the same rules. If Microsoft moves driver signing to another
+root, the root list in `Get-SignatureRefusal` must change with it.
+
+**Publisher procedure.** For one reviewed commit and version:
+
+1. **Choose the candidate.** The maintainers agree on the commit, the
+   [open decisions](#maintainer-decisions-before-a-production-release) and the evidence
+   for it. A successful CI run is not qualification.
+2. **Download from that commit's successful Actions run** (a push build: a pull request's
+   run builds a temporary merge commit) `QueueCache-attestation-<version>-unsigned` (the unsigned CAB of the two Distribution
+   drivers and its manifest: variant, commit, SHA-256 of the CAB and of its eight files) and
+   `QueueCache-x64-Release-<version>-unsigned` (the Release package; only its applications
+   are used). Compare the CAB's SHA-256 with its manifest and with the run's step "Verify the
+   unsigned driver submission CAB". The CAB holds `qcachelab` and `qcramdisk`, each with an
+   unsigned Distribution SYS (no lab controls), its PDB, the stamped INF and an unsigned CAT;
+   no lab certificate.
+3. **Sign and submit the CAB** with the publisher's EV certificate in Partner Center
+   ([attestation signing](https://learn.microsoft.com/windows-hardware/drivers/dashboard/code-signing-attestation)),
+   test-signing options unchecked. Recheck Microsoft's
+   [signing options](https://learn.microsoft.com/windows-hardware/drivers/dashboard/driver-signing-offerings)
+   at submission: attestation signing covers Windows 10 and later desktop editions, is meant
+   for testing scenarios and cannot be published to Windows Update for retail audiences;
+   Windows Server needs HLK testing and dashboard signing, which this package does not have.
+   Microsoft embeds its signature in each SYS and replaces each CAT with its own.
+4. **Download the signed files** and extract them so that one folder holds `qcachelab` and
+   `qcramdisk`. Keep the download as received.
+5. **Assemble**, on Windows with PowerShell 7 and Inno Setup 6, in a clean checkout of the
+   commit (the installer scripts come from it):
+
+   ```powershell
+   git checkout <commit>
+   ./build/Assemble-ProductionPackage.ps1 -SubmissionCab <QueueCache-<version>-x64-attestation-unsigned.cab> `
+       -SignedDrivers <folder with qcachelab and qcramdisk> -ApplicationPackage <Release package ZIP or folder>
+   ```
+
+   It refuses, before it writes a package, unless the CAB is the one its manifest names
+   (Release, Distribution, eight files) and extracts to exactly those files; the returned
+   folders hold only each driver's SYS, INF, CAT and at most its PDB; the INF (and a returned
+   PDB) are byte-identical to the submitted ones; each returned SYS is the submitted binary
+   with an embedded signature added (the same Authenticode digest: nothing but the checksum
+   and the certificate table may differ), matches the submitted PDB (CodeView GUID and age)
+   and records the Distribution variant and the version; the application package is the
+   unsigned Release package CI built from the same commit and version, from a clean tree, as
+   its `SHA256SUMS.txt` lists it; the package passes `build/Test-PackageLayout.ps1` and setup's
+   production checks on this PC. It copies the returned files unchanged and signs nothing.
+6. **Check and archive the result** in `artifacts/production/QueueCache-<version>-production-<id>/`:
+   the package folder and ZIP, `QueueCache-<version>-setup.exe` and the build record
+   `QueueCache-<version>-x64-production.json` (commit, variant, signing, the submission CAB
+   and its files, the returned files as received, each signer with its key usages and chain,
+   the application package, toolchain versions, and the SHA-256 of the package, the installer
+   and every packaged file). The driver build's compiler, WDK and tool output are in that
+   Actions run's log. Archive the submission (CAB and manifest), the returned
+   download and the build record separately.
+7. **Test the exact installer** on native x64 Windows 11 24H2 or later with Secure Boot and
+   Memory Integrity on and test signing off: clean install, upgrade from the previous
+   installed build, a failed upgrade (stabilization R8), registration recovery and removal;
+   `qcache developer driver loaded` must show `Distribution` and the returned files' hashes.
+   Check that setup stops, with nothing changed, on Arm64 Windows, on Windows older than
+   24H2 and on Windows Server, and refuses a package whose drivers or catalogs were altered.
+   Repeat the agreed qualification on this payload.
+8. **Publish**, if the maintainers approve: sign the installer with the publisher's own
+   certificate and choose the channel (stabilization R14 covers the updater's choice; stable
+   publication policy and publisher verification are open).
+
+**Production package.** The applications (`controller`, `desktop`) from the Release
+package; `driver\qcachelab.{sys,inf,cat}` and `ramdisk\qcramdisk.{sys,inf,cat}` as Microsoft
+returned them, with the submitted PDBs; `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.md`,
+`LICENSES\`, `docs\KNOWN_ISSUES.md`, `docs\LICENSING_REVIEW.md` and `docs\CACHE_POLICIES.md` from
+the source tree; `build-info.json` (`signing: production`, `variant: Distribution`, the
+version, commit and submission CAB); `SHA256SUMS.txt`. No test certificate.
+
+#### Maintainer decisions before a production release
+
+Nothing in the code decides these:
+
+- **Feature scope.** Every feature ships in both variants: caching C: (the Windows volume,
+  paging, write ordering on C: in [#32](https://github.com/devedse/QueueCache/issues/32)),
+  write ordering, Fast mode's defaults (stabilization R1 keeps them) and the RAM disk, which
+  depends on the filter. A narrower first release needs the same rule in the driver controls
+  where appropriate, the service, the CLI, the app and saved-profile restore, with the
+  Windows, boot, paging, dump and hibernation volumes recognised by identity.
+- **Observation access.** The volume filter's observation IOCTLs use `FILE_ANY_ACCESS`: any
+  local user who can open a volume can read its cache state, diagnostics, performance
+  counters and layout map. Requiring read access changes the IOCTL codes, so old and new
+  clients and drivers no longer match.
+- **Signing route and editions.** Attestation signing (client editions, testing scenarios)
+  or HLK testing and dashboard signing (needed for Windows Server and Windows Update). Windows
+  Server stays unsupported until then.
+- **Service names** `qcachelab` and `qcramdisk` (kept for upgrades; the RAM disk INF depends
+  on `qcachelab`).
+- **Installer signing and updates:** signing the installer, verifying its publisher before
+  an update runs it, and which channel offers a production build.
 
 ## Desktop app
 

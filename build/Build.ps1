@@ -106,8 +106,9 @@ try
         throw 'Cannot determine source commit.'
     }
     $dirty = [bool](& git status --porcelain --untracked-files=normal)
-    # variant (R12): checked against each driver's version resource by Test-PackageLayout.ps1.
-    [ordered]@{ version = $Version; configuration = $Configuration; variant = $Variant; architecture = 'x64';
+    # variant (R12): checked against each driver's version resource by Test-PackageLayout.ps1. signing (R13):
+    # unsigned here; build/Sign-Lab.ps1 makes it lab, build/Assemble-ProductionPackage.ps1 writes production.
+    [ordered]@{ version = $Version; configuration = $Configuration; variant = $Variant; signing = 'unsigned'; architecture = 'x64';
         commit = $commit; workingTreeDirty = $dirty; driverIncluded = (-not $ManagedOnly);
         driverSigned = $false; storageCorrectnessValidated = $false;
         # Compatibility schema retained while installer/signing migration is deferred.

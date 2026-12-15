@@ -7,7 +7,8 @@ $source = (Resolve-Path -LiteralPath $UnsignedPackageDirectory).Path
 # Lab signing takes Lab drivers only (stabilization R12): build-info.json and both drivers' version resources.
 & "$PSScriptRoot/Test-PackageLayout.ps1" -PackageDirectory $source -Variant Lab
 $metadata = Get-Content "$source/build-info.json" -Raw | ConvertFrom-Json
-if ((-not $metadata.labPassThrough -and -not ($metadata.labWriteCache -and $AllowWriteCache)) -or $metadata.driverSigned -or $metadata.configuration -ne 'Release')
+if ((-not $metadata.labPassThrough -and -not ($metadata.labWriteCache -and $AllowWriteCache)) -or $metadata.driverSigned -or
+    $metadata.signing -cne 'unsigned' -or $metadata.configuration -ne 'Release')
 {
     throw 'Only unsigned Release lab packages may be signed; write-cache builds require explicit -AllowWriteCache.'
 }
@@ -42,7 +43,21 @@ $inf2cat = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/bin/10.0
 if ($LASTEXITCODE) { throw "RAM provider catalog generation failed: $LASTEXITCODE" }
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/ramdisk/qcramdisk.cat"
 if ($LASTEXITCODE) { throw "RAM provider catalog signing failed: $LASTEXITCODE" }
+# Stabilization R13: what build/Assemble-ProductionPackage.ps1 and setup require of Microsoft's signing, checked
+# here on real SignTool and Inf2Cat output: each signed driver is its unsigned binary plus an embedded
+# signature, and the regenerated catalog lists the signed RAM disk driver and its INF.
+. "$PSScriptRoot/SetupChecks.ps1"
+foreach ($driver in 'driver/qcachelab.sys', 'ramdisk/qcramdisk.sys')
+{
+    Assert-SignedImage -Submitted "$source/$driver" -Signed "$stage/$driver"
+}
+$catalog = [IO.File]::ReadAllBytes("$stage/ramdisk/qcramdisk.cat")
+if (-not (Test-CatalogLists $catalog "$stage/ramdisk/qcramdisk.sys") -or -not (Test-CatalogLists $catalog "$stage/ramdisk/qcramdisk.inf"))
+{
+    throw 'The RAM provider catalog does not list its signed driver and INF.'
+}
 $metadata.driverSigned = $true
+$metadata.signing = 'lab'
 $metadata | Add-Member -NotePropertyName testCertificateThumbprint -NotePropertyValue $cert.Thumbprint
 $metadata | Add-Member -NotePropertyName signingPurpose -NotePropertyValue 'Disposable lab only; not production-trusted'
 $metadata | ConvertTo-Json | Set-Content "$stage/build-info.json" -Encoding utf8

@@ -1,5 +1,15 @@
 #ifndef PackageDir
-  #error PackageDir must identify a signed lab package
+  #error PackageDir must identify a signed package
+#endif
+; Stabilization R13: the trust path the package records (build-info.json signing), passed by
+; build/Build-Installer.ps1: lab (test-signed Lab drivers) or production (Microsoft-signed Distribution drivers).
+#ifndef SigningMode
+  #error SigningMode must be lab or production, as the package records it
+#endif
+#if SigningMode == "lab"
+#elif SigningMode == "production"
+#else
+  #error SigningMode must be lab or production, as the package records it
 #endif
 #ifndef BuildVersion
   #define BuildVersion "0.3.0.0"
@@ -12,8 +22,13 @@ DefaultDirName={autopf}\QueueCache
 DefaultGroupName=QueueCache
 OutputBaseFilename=QueueCache-{#BuildVersion}-setup
 OutputDir=..\artifacts\installers
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; Stabilization R13: native x64 Windows 11 24H2 or later only, before anything is copied (Setup exits 1).
+; x64compatible would also admit Arm64 Windows, which runs x64 programs in emulation but cannot load x64
+; drivers. 10.0.26100 is the oldest Windows the driver catalogs name (Inf2Cat 10_GE_X64); it is also
+; Windows Server 2025's build, which InitializeSetup refuses for a production build.
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+MinVersion=10.0.26100
 PrivilegesRequired=admin
 ChangesEnvironment=yes
 Compression=lzma2
@@ -89,11 +104,51 @@ var
   // Why driver setup failed, for its message box and the last wizard page.
   DriverSetupFailure: String;
 
+// /TRUSTTESTCERTIFICATE: an unattended install cannot answer Windows' question about the RAM
+// provider's driver, so Install-Driver.ps1 trusts this build's test certificate first.
+function TrustTestCertificateRequested(): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/TRUSTTESTCERTIFICATE') = 0 then
+      Result := True;
+end;
+
+// Stabilization R13: why this Windows is refused, or ''. ArchitecturesAllowed and MinVersion have already
+// required native x64 Windows 11 24H2 or later. A production build's drivers carry Microsoft's attestation
+// signature, which Windows Server (2016 and later) does not load, so it needs a client edition, and it never
+// trusts a certificate. A test-signed lab build may run on Windows Server, for testing only.
+// Install-Driver.ps1 repeats these checks.
+function PlatformRefusal(): String;
+var Version: TWindowsVersion;
+begin
+  Result := '';
+  GetWindowsVersionEx(Version);
+#if SigningMode == "production"
+  if Version.ProductType <> VER_NT_WORKSTATION then
+    Result := 'This QueueCache build is signed for Windows 11 client editions (Home, Pro, Enterprise, Education). Windows Server does not load drivers signed that way. Nothing was changed.'
+  else if TrustTestCertificateRequested() then
+    Result := '/TRUSTTESTCERTIFICATE is for test-signed lab builds. This production build never trusts a certificate. Nothing was changed.';
+#else
+  if Version.ProductType <> VER_NT_WORKSTATION then
+    Log('Windows Server: this test-signed lab build installs for testing only. Windows Server is not a supported platform.');
+#endif
+end;
+
 function InitializeSetup(): Boolean;
+var Refusal: String;
 begin
   DriverSetupExitCode := DriverSetupUnknownExitCode;
   DriverSetupFailure := 'Driver setup did not run. Run setup again, and do not enable caching until driver setup succeeds.';
-  Result := True;
+  // Before anything is copied; returning False exits Setup with code 1.
+  Refusal := PlatformRefusal();
+  if Refusal <> '' then
+  begin
+    Log(Refusal);
+    SuppressibleMsgBox(Refusal, mbCriticalError, MB_OK, IDOK);
+  end;
+  Result := Refusal = '';
 end;
 
 // The desktop app runs in the notification area from sign-in. It holds no cache or disk
@@ -132,17 +187,6 @@ end;
 function DesktopShortcutMissing(): Boolean;
 begin
   Result := not FileExists(ExpandConstant('{commondesktop}\QueueCache.lnk'));
-end;
-
-// /TRUSTTESTCERTIFICATE: an unattended install cannot answer Windows' question about the RAM
-// provider's driver, so Install-Driver.ps1 trusts this build's test certificate first.
-function TrustTestCertificateRequested(): Boolean;
-var I: Integer;
-begin
-  Result := False;
-  for I := 1 to ParamCount do
-    if CompareText(ParamStr(I), '/TRUSTTESTCERTIFICATE') = 0 then
-      Result := True;
 end;
 
 // Runs Install-Driver.ps1 and waits for it. Returns False when Windows could not start it; Code is
