@@ -64,8 +64,8 @@ public sealed partial class VerificationRunner
         }
     }
 
-    private async Task ExerciseMap(string id, CancellationToken token) =>
-        await Worker(Job("layout-map") with { Reply = storage.PathFor(id + "-map.json") }, token);
+    private async Task ExerciseMap(string id, CancellationToken token, int fillRunBlocks = 0) =>
+        await Worker(Job("layout-map") with { Reply = storage.PathFor(id + "-map.json"), Value = (ulong)fillRunBlocks }, token);
 
     private async Task<DiskSpdScore?> MeasureExercise(CacheExerciseCase scenario, CancellationToken token)
     {
@@ -102,7 +102,15 @@ public sealed partial class VerificationRunner
             await Disk(scenario.Id + "-fill", Path.Combine(workDirectory, "writer.dat"),
                 ["-b1M", "-o8", "-t1", "-w0", $"-d{Math.Max(10, options.BudgetMiB / 128)}", "-W0"], token);
         }
-        if (!sustained)
+        if (options.Suite == CacheLocality.Suite)
+        {
+            await Worker(Job("locality-fill") with
+            {
+                WorkDirectory = workDirectory, Value = (ulong)scenario.FillRunBlocks,
+                Reply = storage.PathFor(scenario.Id + "-fill.json")
+            }, token);
+        }
+        else if (!sustained)
             await WarmExercise(scenario.Id, targets, perFileMiB, token);
         var primeWrite = CacheExercisePlan.WritePrimeArguments(scenario, options.BudgetMiB);
         if (primeWrite.Length != 0)
@@ -115,7 +123,7 @@ public sealed partial class VerificationRunner
         if (sustained && scenario.Repeat == 1)
             await ResidentReread(scenario.Id + "-fresh", token);
         await WaitForQuiet(scenario.Id + "-start", token);
-        await ExerciseMap(scenario.Id + "-before", token);
+        await ExerciseMap(scenario.Id + "-before", token, scenario.FillRunBlocks);
         var before = await LayoutSnapshot(scenario.Id + "-before.json", token);
         var stop = storage.PathFor(scenario.Id + ".stop");
         var ready = storage.PathFor(scenario.Id + ".ready.json");
@@ -192,7 +200,7 @@ public sealed partial class VerificationRunner
             if (scenario.CallerBackoff >= 0)
                 storage.Write(scenario.Id + "-routing.json",
                     CacheExerciseEvidence.CallerRouting(before, after, score.Bytes, scenario.CallerBackoff));
-            await ExerciseMap(scenario.Id + "-after", token);
+            await ExerciseMap(scenario.Id + "-after", token, scenario.FillRunBlocks);
             if (sustained)
             {
                 // A real period of low usage precedes any explicit flush. Preserve both boundaries.

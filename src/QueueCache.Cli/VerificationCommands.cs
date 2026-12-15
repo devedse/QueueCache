@@ -116,6 +116,8 @@ internal static class VerificationCommands
                                  three alternated repetitions; byte/mode checks and worst-read latency.
               cache-read-bookkeeping Same-build copy flags 11/15 (one lookup per block, run-based recency moves):
                                  1M Q8T1 target, Q1T1 and Q2T4 controls; 18 cases at --repeats 3.
+              cache-locality     Same file with sequential or interleaved fills, then resident 1 MiB Q8 reads and rewrites.
+                                 --budget-mib 512, --repeats 1..3, DiskSpd. Four windows per repetition.
               cache-concurrency  Separate fitting files; 1/2/4 streams at total Q8, Q1 control, RAM-only and background-drain writes.
               cache-sustained    Six mixed read/write episodes with concurrent byte oracles and idle rereads, never clearing.
                                  --repeats 1, --soak-seconds 1800 (default); minimum 120 is a smoke test.

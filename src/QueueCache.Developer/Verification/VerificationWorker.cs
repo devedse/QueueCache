@@ -952,6 +952,12 @@ public static class VerificationWorker
                 device.Control(job.Action, value: job.Value);
                 result = device.GetWriteCacheState();
                 break;
+            case "locality-fill":
+                if (job.Suite != CacheLocality.Suite || job.BudgetMiB != CacheLocality.BudgetMiB)
+                    throw new ArgumentException("Unexpected locality fill request.");
+                result = CacheLocality.Fill(device, WorkloadFile(target, job.WorkDirectory,
+                    CacheExercisePlan.Targets(job.BudgetMiB, 1).Single().Name), checked((int)job.Value));
+                break;
             case "cache-layout-reset":
                 result = CacheLayoutResetProbe.Run(device, (name, evidence) => RunStorage.AtomicJson(job.Reply + "." + name + ".json", evidence));
                 break;
@@ -966,6 +972,8 @@ public static class VerificationWorker
                 var mapTimer = Stopwatch.StartNew();
                 var mapState = device.GetWriteCacheState();
                 var map = device.GetLayoutMap(checked((int)(mapState.PayloadCapacity / (256 * 1024))));
+                if (job.Suite == CacheLocality.Suite)
+                    CacheLocality.ValidateMap(map, mapState.Generation, checked((int)job.Value));
                 result = new { Map = map, mapState.Instance, Milliseconds = mapTimer.Elapsed.TotalMilliseconds };
                 break;
             case "map-poll":
@@ -1187,7 +1195,7 @@ public static class VerificationWorker
                 var directory = Path.GetFullPath(job.WorkDirectory!);
                 if (!directory.StartsWith(target.Root, StringComparison.OrdinalIgnoreCase) || Directory.Exists(directory))
                     throw new IOException("Workload directory must be a new directory on the selected volume.");
-                // Value 1 adds stream files; 2 prepares recall files; 3 only the caller experiment's fitting file.
+                // Value 1 adds stream files; 2 prepares recall files; 3 only the single fitting file.
                 var requiredMiB = job.Value == 3 ? job.BudgetMiB / 2L + 1024 :
                     (long)job.BudgetMiB * (job.Value is 1 ? 5 : job.Value is 2 ? 4 : 3) + 1024;
                 if (new DriveInfo(target.Root).AvailableFreeSpace < requiredMiB * 1024 * 1024)
@@ -1313,7 +1321,7 @@ public static class VerificationWorker
         var path = Path.GetFullPath(Path.Combine(root, fileName));
         if (!root.StartsWith(targetRoot, StringComparison.OrdinalIgnoreCase) ||
             !path.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
-            throw new IOException("Read-tail worker files must be existing files in this run's target-volume workload directory.");
+            throw new IOException("Worker files must be existing files in this run's target-volume workload directory.");
         return path;
     }
 

@@ -291,7 +291,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
             RamReadReferenceWindows = VerificationPlan.IsRamReadSuite(options.Suite) ? RamReadReferencePlan.CasesFor(options) : [],
             ComparisonCases = ComparisonPlan.IsComparison(options.Suite) ? ComparisonPlan.CasesFor(options.Suite, options.Repeats, options.GrowthMarkers) : [],
             CacheExerciseTargets = exercises.Count == 0 ? [] : options.Suite == "cache-recall"
-                ? CacheExercisePlan.RecallTargets(options.BudgetMiB) : options.Suite is "caller-backoff" or "priority-cost" or "priority-affinity"
+                ? CacheExercisePlan.RecallTargets(options.BudgetMiB) : options.Suite is CacheLocality.Suite or "caller-backoff" or "priority-cost" or "priority-affinity"
                 ? CacheExercisePlan.Targets(options.BudgetMiB, 1) : CacheExercisePlan.AllTargets(options.BudgetMiB),
             Provenance = VerificationWorker.Provenance(executable),
             DiskSpdSha256 = options.DiskSpd is null ? null : Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(options.DiskSpd)))
@@ -646,7 +646,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                     {
                         WorkDirectory = workDirectory,
                         BudgetMiB = options.BudgetMiB,
-                        Value = exercises.Count == 0 ? 0UL : options.Suite == "cache-recall" ? 2UL : options.Suite is "caller-backoff" or "priority-cost" or "priority-affinity" ? 3UL : 1UL
+                        Value = exercises.Count == 0 ? 0UL : options.Suite == "cache-recall" ? 2UL : options.Suite is CacheLocality.Suite or "caller-backoff" or "priority-cost" or "priority-affinity" ? 3UL : 1UL
                     }, deadline.Token, 900);
                 }
                 finally { preparationSeconds = preparing.Elapsed.TotalSeconds; }

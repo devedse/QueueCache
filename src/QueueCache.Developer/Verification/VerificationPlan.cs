@@ -46,7 +46,7 @@ public sealed record TreeDecisionCase(
 /// <summary>Versioned scenarios are data; they never choose filenames themselves.</summary>
 public static class VerificationPlan
 {
-    public const int Version = 225;
+    public const int Version = 226;
     public const string ParallelCopiesSuite = "parallel-copies";
     public const int StressDefaultSeconds = 240;
     /// <summary>Suites that raise the cache's lifetime error count on purpose through lab faults and recover each with
@@ -108,6 +108,7 @@ public static class VerificationPlan
         "trim-diagnostic",
         "trim-file",
         "cache-concurrency",
+        CacheLocality.Suite,
         "cache-sustained",
         "cache-map-cost",
         "cache-recall",
@@ -584,6 +585,8 @@ public static class VerificationPlan
             DrainFlushDecision.ValidateOptions(options);
         if (CacheExercisePlan.Contains(options.Suite) && options.BudgetMiB % 8 != 0)
             throw new ArgumentException("Cache exercises require --budget-mib divisible by eight for complete fitting stream files.");
+        if (options.Suite == CacheLocality.Suite && (options.BudgetMiB != CacheLocality.BudgetMiB || options.Repeats > 3))
+            throw new ArgumentException("cache-locality requires --budget-mib 512 and --repeats 1..3.");
         if (options.Suite == "cache-recall" && options.BudgetMiB < 1024)
             throw new ArgumentException("cache-recall requires --budget-mib of at least 1024 so its whole-file passes are not dominated by request overhead.");
         if (options.Suite is "disk-removal" or "disk-removal-windows")

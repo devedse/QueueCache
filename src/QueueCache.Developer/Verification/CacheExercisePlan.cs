@@ -2,7 +2,7 @@ namespace QueueCache.Developer.Verification;
 
 /// <summary>Recall: cache-recall's QcLabReadRecall mode for the case (0 bimodal insertion, 1 read recall); -1 elsewhere.</summary>
 public sealed record CacheExerciseCase(string Id, string Workload, int Streams, int QueueDepth,
-    bool BackgroundDrain, int MapIntervalMs, int Seconds, int Repeat, int Recall = -1, int CallerBackoff = -1, ReadPriority? Priority = null, bool DisableAffinity = false);
+    bool BackgroundDrain, int MapIntervalMs, int Seconds, int Repeat, int Recall = -1, int CallerBackoff = -1, ReadPriority? Priority = null, bool DisableAffinity = false, int FillRunBlocks = 0);
 public sealed record CacheExerciseTarget(string Name, int MiB);
 public enum ReadPriority { Normal, CpuBelowNormal, IoLow, MemoryLow }
 
@@ -10,7 +10,7 @@ public enum ReadPriority { Normal, CpuBelowNormal, IoLow, MemoryLow }
 public static class CacheExercisePlan
 {
     public const int FreshReadQuietSeconds = 10;
-    public static bool Contains(string suite) => suite is "cache-concurrency" or "cache-sustained" or "cache-map-cost" or "cache-recall" or "caller-backoff" or "priority-cost" or "priority-affinity";
+    public static bool Contains(string suite) => suite is CacheLocality.Suite or "cache-concurrency" or "cache-sustained" or "cache-map-cost" or "cache-recall" or "caller-backoff" or "priority-cost" or "priority-affinity";
 
     /// <summary>cache-recall files: stale data larger than the cache, a fitting file that is read again,
     /// a hot set and a scan larger than the cache (read once, then repeated as a loop).</summary>
@@ -42,6 +42,7 @@ public static class CacheExercisePlan
 
     public static IReadOnlyList<CacheExerciseCase> Cases(VerificationOptions options)
     {
+        if (options.Suite == CacheLocality.Suite) return CacheLocality.Cases(options);
         var cases = new List<CacheExerciseCase>();
         var contract = options.Suite == "cache-sustained" ? "sustained-v206-" : "exercise-v206-";
         void Add(string work, int streams, int depth, bool drain, int polling, int seconds, int repeat) =>

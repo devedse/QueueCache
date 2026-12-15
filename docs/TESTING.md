@@ -481,6 +481,7 @@ ones in use:
 | `system-paging-ordering-drain` | Plan 214 (`system-paging-ordering-drain-v214`): the final-write-out diagnostic preceded by five minutes of locked available RAM minus 1 GiB and a 4 GiB active pager. Both independent monitors run through allocation, pressure, writing, cache flush and deletion, with recorded/restored 64 MiB working set minimums | Same guarded C: identity and performance conditions. Records readiness, requested/allocated memory, active pager walks, phase clocks and actual page-file writes before the flushed-file phase. Both observers retain the unchanged two-second full-interval limit. Diagnostic only; separate case identity and no change to the bounded `system-paging-ordering-v212` fixture. The generic owned heartbeat accepts a validated stop-controlled duration up to four hours; the diagnostic uses one hour and stops/joins it on completion. |
 | `system-*` | Guarded checks on the OS disk | Explicit acknowledgement and off-disk output |
 | `write-performance` | 72 fitting-file write cases: random 4K Q1/Q32, sequential 1M Q1/Q8, Off/Eager/Idle, timing off/on | `--budget-mib 2048`; ~35-55 min |
+| `cache-locality` | [Resident placement comparison](#resident-placement-comparison), four windows per repetition measuring 1 MiB Q8 reads and rewrites after controlled 4 KiB fills | Standalone, `--budget-mib 512 --repeats 3 --duration-seconds 5`, DiskSpd |
 | `cache-recall`, `cache-sustained`, `cache-map-cost`, `cache-concurrency` | Read recall, long mixed use with byte oracles, map polling cost, concurrent streams. Plan 129 primes the write profile before RAM-only write counters start; the scored window still requires zero lower I/O | `cache-sustained` defaults to a 30-minute soak |
 | `ram-read-reference` | RAM-disk Direct and Standard reads, 1M and 4K, one and four threads. Since plan 168 each owned 2 GiB disk waits up to 60 s for RAM headroom first, because the previous disk's memory can still be returning to Windows after its stop | Product default |
 | `ram-read-async` | Same-build off/adaptive comparison of asynchronous split reads, 18 windows | Prints a screen verdict |
@@ -511,6 +512,27 @@ cross-product comparison. Their workloads, provider options and rules are in
 DiskSpd: Microsoft DiskSpd (`amd64\diskspd.exe`) or CrystalDiskMark's bundled
 `CdmResource\DiskSpd\DiskSpd64.exe`, both in XML mode. Keep the same binary
 (the manifest records its hash) when comparing.
+
+### Resident placement comparison
+
+Plan 226 adds the standalone `cache-locality` screen. Use an idle non-OS
+NTFS disk with the section 2 baseline, for example
+`qcache developer verify Q: --suite cache-locality --budget-mib 512 --repeats 3 --duration-seconds 5 --diskspd <path> --output C:\QueueCache-Results`.
+Each pair uses one 256 MiB file and a 512 MiB Fast cache with deferred
+write-out. One worker writes identical data in 4 KiB requests across four
+256 KiB ranges per MiB, taking 64 or six blocks per turn. The final short
+turn completes each range. The worker records the write loop time (excluding
+data generation), checks lower-I/O attempts and reads back every byte.
+This diagnostic timing includes issuing synchronous requests. It does
+not measure thread tracking.
+
+Each repetition has four `locality-v226-r…` cases. The two placements alternate
+order between repetitions for both sequential 1 MiB Q8 reads and resident
+rewrites. Each case seeds its own layout. Both maps must be complete, cover
+at least the file size and show at least 97% or 81–87% in disk order respectively.
+Normal readiness, telemetry, RAM-only counters and restoration checks apply.
+Compare paired rates and latency, including writes. A layout effect alone
+cannot establish the cost or benefit of a new allocator.
 
 ## 5. Reading results
 

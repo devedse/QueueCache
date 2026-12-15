@@ -30,6 +30,34 @@ internal static class CacheExerciseTests
         }
         var options = new VerificationOptions("Q:", "cache-concurrency", DiskSpd: Environment.ProcessPath, BudgetMiB: 2048);
         VerificationPlan.Validate(options);
+        var locality = options with { Suite = CacheLocality.Suite, BudgetMiB = 512, DurationSeconds = 5 };
+        VerificationPlan.Validate(locality);
+        var placements = CacheExercisePlan.Cases(locality);
+        Check(placements.Count == 12 && placements.Select(c => c.Id).Distinct().Count() == 12 &&
+              placements.All(c => c.Id.StartsWith("locality-v226-") && c.QueueDepth == 8 && c.Streams == 1 &&
+                  c.Seconds == 5 && !c.BackgroundDrain), "Locality scores use identical single-file Q8 windows.");
+        foreach (var work in new[] { "read", "write" })
+            Check(placements.Where(c => c.Workload == work).Select(c => c.FillRunBlocks).SequenceEqual([64, 6, 6, 64, 64, 6]),
+                "Locality pairs reverse within each workload.");
+        Reject(() => VerificationPlan.Validate(locality with { BudgetMiB = 1024 }));
+        Reject(() => VerificationPlan.Validate(locality with { Repeats = 4 }));
+        Reject(() => VerificationPlan.Validate(locality with { CaseFilter = "run6" }));
+        Reject(() => CacheLocality.BlockOrder(0));
+        foreach (var run in new[] { 64, 6 })
+        {
+            var order = CacheLocality.BlockOrder(run);
+            Check(order.Order().SequenceEqual(Enumerable.Range(0, 256)), "Locality seed writes every block once.");
+            var links = order.Chunk(64).Select(chunk => (byte)chunk.Zip(chunk.Skip(1)).Count(pair => pair.Second == pair.First + 1)).ToArray();
+            Check(links.SequenceEqual(run == 64 ? new byte[] { 63, 63, 63, 63 } : [53, 52, 53, 52]),
+                "Aligned locality fills yield the expected adjacent disk links per chunk.");
+            var map = new CacheLayoutMap(262144, 7, 1024, Enumerable.Repeat((byte)64, 1024).ToArray(),
+                new byte[1024], new byte[1024], Enumerable.Repeat(links, 256).SelectMany(a => a).ToArray());
+            CacheLocality.ValidateMap(map, 7, run);
+            Reject(() => CacheLocality.ValidateMap(map, 8, run));
+            Reject(() => CacheLocality.ValidateMap(map with { TotalChunks = 1025 }, 7, run));
+            Reject(() => CacheLocality.ValidateMap(map with { Used = new byte[1024] }, 7, run));
+            Reject(() => CacheLocality.ValidateMap(map, 7, run == 6 ? 64 : 6));
+        }
         var concurrency = CacheExercisePlan.Cases(options);
         foreach (var streams in new[] { 1, 2, 4 })
         {

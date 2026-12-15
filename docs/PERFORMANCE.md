@@ -26,6 +26,7 @@ Contents: [Decisions](#current-decisions-and-when-to-repeat-tests) ·
 | Changed-region image checkpoints (#28) | Keep eligible older-candidate reuse with full read-back and safe full-save fallback. A small change to half-filled 1 GiB images saved **21–22% elapsed time** in the short plan-182 observation. **Mostly empty images have no consistent time gain** in plans 180/181. Protect current/original images and explicit exports. [Evidence](#checkpoint-reuse-28). | Changes to payload mapping, source hashing, verification, candidate ownership or host storage, or a materially different image size/occupancy. These are single observations; logical-byte reduction alone does not establish physical I/O or general speed gains. |
 | Asynchronous split RAM-disk reads | **Accepted, default adaptive** (1M Q8T1 +79.84%; Q1 and four readers unchanged). | Changes to provider workers, the Direct read path or chunking; a `ram-read-async` or `ram-read-async-lifecycle` regression. |
 | Cached read-hit bookkeeping (copy flag 4) | **Accepted, default on** (1M Q8T1 +7.92%, Q1T1 +4.52%, four readers +3.46%). | Changes to the read-hit path, pinning, recency lists or the slot index; a `cache-read-bookkeeping` regression. |
+| [Interleaved 4 KiB fills](#resident-locality-226) | Keep the allocator unchanged. At about 83% in order, resident reads and rewrites lost throughput in all pairs. The size of the loss varied widely. | Test a bounded placement hint only with identical input order on both sides. Include the cost of initial fills and an already ordered control. |
 | Large RAM-disk writes | **No speedup available on this VM**: four writers ≤ +5% over one; queued writes already exceed user-mode copy rates into cold memory. Split writes (September) and streaming stores (plan 120) both rejected. | Different hardware with a measured gap between `ram-write-reference` disk writes and its memory-copy rows. |
 | Inline split RAM-disk reads | Retained for queue depth 1, several submitters, paging and synchronous callers. | As above. |
 | Shared whole-read queue (and the two earlier whole-read offloads) | Removed: each gave a whole 1 MiB read to one worker. | Not as such. |
@@ -120,6 +121,46 @@ state. PrimoCache also has a post-run Ceph near-full warning; its onset and
 effect are unknown; the warnings cleared after restoration. Controls and exact runs are in the decisions table and the sections below.
 
 ## Results, newest first
+
+<a id="resident-locality-226"></a>
+### Resident reads and rewrites after interleaved fills (December 14, plan 226)
+
+The [earlier allocator tests](#cache-allocation-and-copy-optimizations) found that
+shuffling whole 256 KiB chunks while preserving order inside them cost under 4%.
+Here one writer alternated between four ranges in the same file every six 4 KiB
+blocks. The control finished each 64-block range before moving on. The maps
+before scoring showed an average consecutive run inside a chunk of 5.4–5.7
+blocks versus 63.1–63.5 in the control. The mean is
+`used slots / (used slots − ordered links)`. A single writer can therefore
+create many short runs.
+
+| 1 MiB Q8T1, three pairs | Sequential fill, 99.98–99.99% in order | Interleaved fill, 82.92–83.63% | Interleaved change by pair |
+|---|---:|---:|---|
+| Read MiB/s | 29,289 / 14,067 / 25,508 | 8,499 / 12,995 / 21,396 | −71.0%, −7.6%, −16.1% |
+| Rewrite MiB/s | 16,528 / 16,215 / 16,990 | 15,947 / 14,212 / 6,865 | −3.5%, −12.4%, −59.6% |
+| Median read p99 (ms) | 1.129 | 2.851 | Higher in all three |
+| Median rewrite p99 (ms) | 1.260 | 2.543 | Higher in all three |
+
+Initial 256 MiB fills took a median 265 versus 293 ms across six pairs.
+Interleaving took longer in five, with changes from −13.7% to +19.2%.
+This times the synchronous write loop, including issuing requests. The two
+layouts used different fill orders and the same allocator. Neither that time
+nor the scored rates measure the overhead of a proposed change.
+
+The read ranges overlap. The rewrite ranges separate, but the worst two
+interleaved windows (one per workload) also reported 99.92–100% guest CPU.
+Keep all pairs. The result warrants testing placement during allocation,
+without estimating an application slowdown from a map percentage. A candidate
+needs a separate same-input comparison with the feature off and on, measuring
+both layouts rather than requiring the interleaved input to stay fragmented.
+
+Run `QueueCache-Verify-20261214-235321-02cc92486735447baa3d28bf8a23b619`,
+[cache-locality](TESTING.md#resident-placement-comparison), 12/12 in 4m54s.
+Windows VM, Q: NTFS, loaded 0.4.923.1 drivers checked by SHA-256, Verifier
+and timing off. Same DiskSpd 2.2 hash as above, normal priority, five seconds
+per window, pair order reversed in repetition two. Fast 512 MiB, deferred
+write-out, same 256 MiB file. All fills passed byte readback. Fill and score
+counters showed zero lower read, write or flush attempts. Restoration passed.
 
 <a id="c-ordering-final-32"></a>
 ### Write ordering off versus on, final build (#32, November 1)

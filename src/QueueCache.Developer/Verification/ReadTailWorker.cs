@@ -130,23 +130,23 @@ internal static class ReadTailWorker
             word[..Math.Min(sizeof(ulong), buffer.Length - offset)].CopyTo(buffer[offset..]);
         }
     }
+}
 
-    /// <summary>Page-aligned memory required by Windows unbuffered overlapped I/O.</summary>
-    private sealed unsafe class AlignedMemory : MemoryManager<byte>
+/// <summary>Page-aligned memory required by Windows unbuffered overlapped I/O.</summary>
+internal sealed unsafe class AlignedMemory : MemoryManager<byte>
+{
+    private readonly byte* pointer;
+    private readonly int length;
+
+    public AlignedMemory(int length)
     {
-        private readonly byte* pointer;
-        private readonly int length;
-
-        public AlignedMemory(int length)
-        {
-            this.length = length;
-            pointer = (byte*)NativeMemory.AlignedAlloc((nuint)length, 4096);
-            if (pointer is null) throw new OutOfMemoryException($"Could not allocate {length} bytes of aligned I/O memory.");
-        }
-
-        public override Span<byte> GetSpan() => new(pointer, length);
-        public override MemoryHandle Pin(int elementIndex = 0) => new(pointer + elementIndex);
-        public override void Unpin() { }
-        protected override void Dispose(bool disposing) => NativeMemory.AlignedFree(pointer);
+        this.length = length;
+        pointer = (byte*)NativeMemory.AlignedAlloc((nuint)length, 4096);
+        if (pointer is null) throw new OutOfMemoryException($"Could not allocate {length} bytes of aligned I/O memory.");
     }
+
+    public override Span<byte> GetSpan() => new(pointer, length);
+    public override MemoryHandle Pin(int elementIndex = 0) => new(pointer + elementIndex);
+    public override void Unpin() { }
+    protected override void Dispose(bool disposing) => NativeMemory.AlignedFree(pointer);
 }
