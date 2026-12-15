@@ -1625,9 +1625,9 @@ NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
         return STATUS_SUCCESS;
     }
 #if QCACHE_CACHE_DRIVER
-    status = QcCacheInitialize(&ext->Cache, device, ext->Lower);
-    if (NT_SUCCESS(status))
-        status = IoRegisterLastChanceShutdownNotification(device);
+    // Cache state only (stabilization R5): its offloaded-request threads and drainers start when it is configured.
+    QcCacheInitialize(&ext->Cache, device, ext->Lower);
+    status = IoRegisterLastChanceShutdownNotification(device);
     if (!NT_SUCCESS(status))
     {
         QcCacheDestroy(&ext->Cache);

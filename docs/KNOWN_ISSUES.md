@@ -43,6 +43,7 @@ still to do. Open items link to their details.
 | [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) released the cached clean copy of each 4 KiB block it touched, even while an offloaded read of other sectors of that block still used the copy; and a clean copy that such a read used when a newer write replaced it stayed findable, so older sectors could come back once the newer copy was released](#a-direct-write-no-longer-releases-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ✅ | The build after 0.4.932.1: a clean copy dropped or replaced while a read uses it leaves the block index at once and is released when the last such read finishes (stabilization R2b). Host model checks only; not yet run on the VM, and no test forces the timing |
 | [Found by review: when driver setup failed, even when it could not restore the previous driver registration, Setup still offered a restart (an unattended `/VERYSILENT` install without `/NORESTART` restarted at once) and exited 0, so the updater and unattended installs reported success; its message boxes ignored `/SUPPRESSMSGBOXES`, so an unattended install could wait for a click](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | The build after 0.4.932.1: driver setup runs before Setup decides on a restart; after a failure Setup neither offers nor performs one and exits 101, 105 or 109 (stabilization R8). Text and updater checks only; the compiled installer has not run on the VM |
 | [Found by review: when a settings change (Apply, Pause, Resume, the app's Cache settings, a saved profile at startup) could not empty the cache first, the error said its settings were unchanged without asking the driver, although the driver disables the cache before it drains: a failed drain write left it disabled and faulted with writes still in RAM, and a failed disk flush left it disabled and faulted](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | The build after 0.4.932.1: after any failure the same cache is read back under the same configuration lock and the error says whether it is confirmed unchanged, confirmed restored, changed (with its state, the bytes still in RAM and how to recover) or unknown; the app shows the same and never a paused cache with writes in RAM as idle (stabilization R6). Host tests only; not yet run against the driver |
+| [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Host model checks only; not yet built by CI or run on the VM |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -1057,6 +1058,61 @@ error) and pause it; each time compare the CLI error with `qcache policy status 
 and the app's volume card, then Retry and check that the kept bytes drain and the file
 reads back. `policies/settings-rollback` (lab faults 6 and 7) and `stress-races` now
 require the restored outcome and need one run on this build.
+
+### Inactive volumes no longer start cache threads
+
+Found by review (stabilization R5); counted from the code, not measured. The filter
+attaches to every volume. Up to 0.4.932.1 attaching (`QcAddDevice`, `QcCacheInitialize`)
+started, besides the volume's request worker, its cache's sixteen offloaded-request
+threads and eight drainers, whether or not the volume ever got a cache: 25 kernel
+threads per volume, each with its own kernel stack, so 40 attached volumes held 1,000.
+With nothing to write, each drainer still woke every 100 ms (a timed wait), about 80
+wake-ups a second per volume. If one of the 24 could not be created, the attach
+failed, a risk for the boot volume (stabilization R9).
+
+**Fix (the build after 0.4.932.1):** attaching sets up the cache's state only and starts
+no thread, so nothing in it can fail; a volume without a cache has only its request
+worker. The other 24 threads start when the cache is configured, before it gets RAM, or
+when write ordering is selected (drainer zero flushes each ordered group, and a TRIM
+seals one even on a cache without RAM). They stop when the cache is released with
+ordering off (`qcache policy remove` turns ordering off after the release), when a
+configuration fails and leaves no RAM, and when the volume is removed. A paused,
+faulted or suspended cache keeps them for its drain, flush and Retry. The request
+worker makes these changes on a system work item and serves page-ins meanwhile:
+creating, waiting for and closing threads runs pageable kernel code, and a page fault on
+the request worker would queue its own page-in behind itself. The set counts as running,
+and requests are offloaded to it, only once all 24 exist. If one cannot be created,
+those already created are joined, the stop flags and events are reset, and Configure (or
+the ordering selection) fails with that error, leaving the cache as it was; a later
+activation starts a fresh set. On a volume without them, a TRIM that reaches the request
+worker goes down on that worker without a range fence, as with asynchronous TRIM off.
+An active cache has the same threads, drain parallelism and offload decisions as
+before. Lab faults 12, 13 and 14 (`qcache lab-fault <volume> 12`) fail the next start at
+its first thread, after half the offloaded-request threads, or at its last thread.
+
+Not changed: an active cache's idle drainers still wake every 100 ms (the Deferred, age
+and idle triggers rely on those checks), as do drainers above the configured
+parallelism. Each volume's cache state, including the offloaded-request threads' pin
+scratch (16 KiB), stays in its device extension.
+
+**Verification gap:** host checks only. `writecache.h`, the policy checks and the new
+lifecycle functions compiled with g++ against stub Windows headers with strict warnings.
+A host model (kept outside the repository) ran those functions with simulated threads,
+events, spin locks and work items: 20 activation and release cycles on the work item
+and the inline path (24 threads each time, every handle waited for and closed once,
+stop flags and events reset, unused drainers idle after a restart); threads kept with
+RAM, with ordering and on a removed volume; lab faults 12 to 14 and simulated creation
+failures at the 1st, 6th, 17th and 24th thread (nothing left running, the next
+activation works); and teardown. Three deliberate bugs (an event, a handle or the stop
+flag not reset) each failed it. The Windows build (warnings as errors) and the VM have
+not run it. On the VM: count the System process's threads that start in
+`qcachelab.sys` (Process Explorer, System, Threads) with no cache, after attaching
+several lab VHDX volumes (one more each, not 25), after `qcache configure` (24 more),
+after `qcache policy remove` (24 fewer), and after 20 such cycles (no growth); arm lab
+faults 12, 13 and 14 in turn before a configure (it fails with insufficient resources,
+no thread is left, the next configure works); check that removing a volume with and
+without a cache returns its threads; and compare a short active-cache workload with the
+parent build.
 
 ## Verification record
 

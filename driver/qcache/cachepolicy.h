@@ -103,6 +103,15 @@ constexpr bool QcShouldCacheDataIo(bool pagingIo, bool applicationPaging)
 // group, and so does a write-through write after itself. Later groups stay in RAM
 // until the earlier group and a lower flush completed. Off until qualified.
 static constexpr LONG QcDefaultFlushOrder = 0;
+// Stabilization R5: a cache's offloaded-request threads and drainers run only while it has memory (it may then
+// hold data) or write ordering is selected (drainer zero flushes each sealed group, and a TRIM seals one even
+// on a cache without memory). Otherwise its volume has only the request worker.
+constexpr bool QcCacheNeedsWorkers(bool allocated, LONG flushOrderMode)
+{
+    return allocated || flushOrderMode != 0;
+}
+// Ordering is off by default, so a newly attached volume starts no optional thread.
+static_assert(!QcCacheNeedsWorkers(false, QcDefaultFlushOrder));
 // Registered special paths are supported by the safe paging-range protocol.
 // Reservations and selection still serialize under RoutingLock. Negative counts
 // are invalid; lab FUA mode remains limited to a disk without special paths.

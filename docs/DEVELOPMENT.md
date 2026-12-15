@@ -48,6 +48,22 @@ saved profile whose volume (GUID), disk and size still match is restored at
 startup. Commands that disk tools send to the physical disk (health/SMART queries,
 SCSI/ATA pass-through) never reach the cache. See [volume filtering](CACHE_POLICIES.md).
 
+Every attached volume has one request worker thread, which orders its requests and
+handles QueueCache's controls. Since stabilization R5 its cache's other threads, sixteen
+offloaded-request threads and eight drainers, exist only while the cache needs them
+(`QcCacheNeedsWorkers`): from the configuration that gives it RAM, or the selection of
+write ordering, until it is released (and ordering is off again) or the volume is
+removed. A volume that was never configured, or was released, has only the request
+worker, and attaching to a volume starts no other thread, so nothing in the cache's
+attach can fail. The request worker owns the change: it starts them before the cache
+gets RAM (Configure fails, leaving the cache as it was, if one cannot be created; those
+already created are joined) and stops them after a release or a failed configuration,
+each time on a system work item while it keeps serving page-ins, because creating and
+joining threads runs pageable kernel code. They are published as running only once
+all exist, and an active, paused or faulted cache keeps them for its drain, flush and
+Retry. Lab faults 12, 13 and 14 (`qcache lab-fault`) fail the next start at its first
+thread, after half the offloaded-request threads, or at its last thread.
+
 New tasks default to:
 
 - Fast write behavior, requiring explicit volatility acknowledgement in the CLI;

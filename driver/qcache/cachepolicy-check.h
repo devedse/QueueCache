@@ -43,6 +43,10 @@ constexpr bool PolicyChecks()
         !QcMaySelectFlushOrder(2, 0) || QcMaySelectFlushOrder(2, 1) || QcMaySelectFlushOrder(3, 0) ||
         !QcMayRegisterUsage(0) || !QcMayRegisterUsage(1) || QcMayRegisterUsage(2) || QcMayRegisterUsage(-1))
         return false;
+    // R5: optional threads only with memory or with ordering selected (modes 1 and 2).
+    if (QcCacheNeedsWorkers(false, 0) || !QcCacheNeedsWorkers(true, 0) || !QcCacheNeedsWorkers(false, 1) ||
+        !QcCacheNeedsWorkers(false, 2) || !QcCacheNeedsWorkers(true, 1))
+        return false;
     // #13: only frontier work wakes ordered drainers; unordered writes keep their policy wake-up.
     if (!QcSealWakes(4, 5, 0) || QcSealWakes(4, 5, 4096) || QcSealWakes(3, 5, 0) ||
         !QcWriteWakes(false, false, 5, 4) || !QcWriteWakes(true, false, 4, 4) ||

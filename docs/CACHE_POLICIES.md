@@ -132,8 +132,10 @@ bring-up); the installer always sets `ClassCoverage` 1.
 ## How requests are served (since 0.4.153.1-0.4.162.1)
 
 Every cached volume has one ordered request worker, sixteen offloaded-read threads
-and the drainers. The sixteen threads are created when the volume cache is
-initialized, even while caching is disabled. Their bounded table has 64 entries;
+and the drainers. Since stabilization R5 the sixteen threads and the drainers start
+when the cache is configured (or write ordering is selected) and stop when it is
+released, so a volume without a cache has only its request worker; a paused or
+faulted cache keeps them. Their bounded table has 64 entries;
 each request can pin at most 256 4 KiB cache blocks. Request order is decided in
 one place, while independent lower reads and eligible large resident copies can
 run in parallel.

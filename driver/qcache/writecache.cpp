@@ -1710,7 +1710,193 @@ static void Drainer(PVOID context)
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
-NTSTATUS QcCacheInitialize(QC_CACHE* c, PDEVICE_OBJECT self, PDEVICE_OBJECT lower)
+// Stabilization R5: the offloaded-request threads and the drainers exist only while the cache needs them
+// (QcCacheNeedsWorkers); an inactive volume has only its request worker. The request worker has them started
+// (EnsureWorkers, before Configure or an ordering selection) and stopped (SettleWorkers, after a release, a
+// failed Configure or ordering turned off), each time on a work item it waits for (ChangeWorkers); removal
+// stops them in QcCacheDestroy after it exited. Only the request worker offloads, so offload decisions read this
+// without the lock. A change runs inside a QueueCache control, which blocks offloads (OffloadBlocked), so reads
+// the worker serves meanwhile are never offloaded to a half-started or stopping set.
+static bool WorkersRunning(QC_CACHE* c)
+{
+    return ReadNoFence(&c->WorkerState) == QcWorkersRunning;
+}
+// Not on the request worker (see ChangeWorkers), Mutex not held: asks every optional thread to exit and joins it.
+// A drainer leaves at its next loop, after any batch it is writing; an offloaded-request thread first finishes
+// every entry still queued. reuse: then restore the never-started state, so StartWorkers can begin again;
+// QcCacheDestroy leaves the cache stopped.
+static void StopWorkers(QC_CACHE* c, bool reuse)
+{
+    AcquireCache(c);
+    InterlockedExchange(&c->WorkerState, QcWorkersStopping);
+    c->Stop = TRUE;
+    WakeDrainers(c);
+    KeSetEvent(&c->Stopping, IO_NO_INCREMENT, FALSE);
+    ReleaseCache(c);
+    // Remove-lock drain (or the control's wait for every offloaded entry) already completed every offloaded IRP;
+    // a thread still finishes any queued entry before it observes PagingStop.
+    KIRQL irql;
+    KeAcquireSpinLock(&c->PagingLock, &irql);
+    c->PagingStop = TRUE;
+    KeReleaseSpinLock(&c->PagingLock, irql);
+    // PagingWork wakes one thread; each stopping thread passes it on.
+    KeSetEvent(&c->PagingWork, IO_NO_INCREMENT, FALSE);
+    for (auto& reader : c->ReadThreads)
+        if (reader.Thread)
+        {
+            ZwWaitForSingleObject(reader.Thread, FALSE, nullptr);
+            ZwClose(reader.Thread);
+            reader.Thread = nullptr;
+        }
+    for (auto& worker : c->Workers)
+        if (worker.Thread)
+        {
+            ZwWaitForSingleObject(worker.Thread, FALSE, nullptr);
+            ZwClose(worker.Thread);
+            worker.Thread = nullptr;
+        }
+    if (!reuse)
+        return;
+    // Every thread has exited, so nothing waits on these now. Left set, Stopping would spin the next set's unused
+    // drainers, and PagingWork would wake an offloaded-request thread for nothing.
+    KeClearEvent(&c->Stopping);
+    KeClearEvent(&c->PagingWork);
+    KeAcquireSpinLock(&c->PagingLock, &irql);
+    c->PagingStop = FALSE;
+    KeReleaseSpinLock(&c->PagingLock, irql);
+    AcquireCache(c);
+    c->Stop = FALSE;
+    InterlockedExchange(&c->WorkerState, QcWorkersNone);
+    ReleaseCache(c);
+}
+// Not on the request worker (see ChangeWorkers), Mutex not held: creates every offloaded-request thread and
+// drainer of a cache that has none. They are Running only once all exist. A failed creation (or lab faults
+// 12-14, once) joins those already created and restores the never-started state, so the cache stays as it was
+// and the caller fails with this status.
+static NTSTATUS StartWorkers(QC_CACHE* c)
+{
+    const auto drainers = static_cast<ULONG>(RTL_NUMBER_OF(c->Workers));
+    AcquireCache(c);
+    if (c->WorkerState != QcWorkersNone)
+    {
+        NT_ASSERT(c->WorkerState == QcWorkersRunning);
+        ReleaseCache(c);
+        return STATUS_SUCCESS;
+    }
+    // Lab: the creation (counted over both sets) that fails as if PsCreateSystemThread had; MAXULONG: none.
+    const auto fault = c->InjectFault;
+    const auto failAt = fault == QcLabWorkerStartFirst ? 0UL
+                        : fault == QcLabWorkerStartMiddle ? QcReadThreads / 2
+                        : fault == QcLabWorkerStartLast ? QcReadThreads + drainers - 1 : MAXULONG;
+    if (failAt != MAXULONG)
+        c->InjectFault = 0;
+    InterlockedExchange(&c->WorkerState, QcWorkersStarting);
+    ReleaseCache(c);
+    OBJECT_ATTRIBUTES attrs;
+    InitializeObjectAttributes(&attrs, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG created = 0;
+    for (auto& reader : c->ReadThreads)
+    {
+        reader.Cache = c;
+        status = created == failAt ? STATUS_INSUFFICIENT_RESOURCES
+                 : PsCreateSystemThread(&reader.Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, PagingReader, &reader);
+        if (!NT_SUCCESS(status))
+        {
+            reader.Thread = nullptr;
+            break;
+        }
+        ++created;
+    }
+    // InFlightStart/End stay equal: a drainer clears them before it releases Mutex after each batch.
+    for (ULONG i = 0; NT_SUCCESS(status) && i < drainers; ++i)
+    {
+        auto worker = &c->Workers[i];
+        worker->Cache = c;
+        worker->Number = i;
+        status = created == failAt ? STATUS_INSUFFICIENT_RESOURCES
+                 : PsCreateSystemThread(&worker->Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, Drainer, worker);
+        if (!NT_SUCCESS(status))
+            worker->Thread = nullptr;
+        else
+            ++created;
+    }
+    if (!NT_SUCCESS(status))
+    {
+        StopWorkers(c, true);
+        return status;
+    }
+    AcquireCache(c);
+    InterlockedExchange(&c->WorkerState, QcWorkersRunning);
+    ReleaseCache(c);
+    return STATUS_SUCCESS;
+}
+struct QC_WORKER_CHANGE
+{
+    QC_CACHE* Cache;
+    bool Start;
+    NTSTATUS Status;
+    KEVENT Returned;
+};
+static IO_WORKITEM_ROUTINE ChangeWorkersItem;
+static void ChangeWorkersItem(PDEVICE_OBJECT, PVOID context)
+{
+    auto change = static_cast<QC_WORKER_CHANGE*>(context);
+    if (change->Start)
+        change->Status = StartWorkers(change->Cache);
+    else
+        StopWorkers(change->Cache, true);
+    KeSetEvent(&change->Returned, IO_NO_INCREMENT, FALSE); // change lives on the waiting worker's stack: last use.
+}
+// Request worker, Mutex not held. Creating, joining and closing threads runs pageable kernel code. A page fault on
+// this worker would queue its own page-in behind itself (a kernel or driver image is not the page file, so
+// dispatch does not forward it), so a system work item makes the change while this worker serves page-ins and
+// RAM hits, as for lower calls (CallLowerAndWait). Without the work item (its allocation failed at attach) the
+// change runs here, as those lower calls do.
+static NTSTATUS ChangeWorkers(QC_CACHE* c, bool start)
+{
+    if (!c->LowerCallItem)
+    {
+        if (start)
+            return StartWorkers(c);
+        StopWorkers(c, true);
+        return STATUS_SUCCESS;
+    }
+    QC_WORKER_CHANGE change{c, start, STATUS_SUCCESS};
+    KeInitializeEvent(&change.Returned, NotificationEvent, FALSE);
+    IoQueueWorkItem(c->LowerCallItem, ChangeWorkersItem, DelayedWorkQueue, &change);
+    while (!KeReadStateEvent(&change.Returned))
+    {
+        if (c->ServiceReads && c->RequestAvailable)
+        {
+            if (c->ServiceReads(c->ServiceContext, nullptr))
+                continue;
+            PVOID objects[] = {&change.Returned, c->RequestAvailable};
+            KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, nullptr, nullptr);
+        }
+        else
+            KeWaitForSingleObject(&change.Returned, Executive, KernelMode, FALSE, nullptr);
+    }
+    return change.Status;
+}
+// Request worker, Mutex not held: before a change that makes the cache need its optional threads.
+static NTSTATUS EnsureWorkers(QC_CACHE* c)
+{
+    return WorkersRunning(c) ? STATUS_SUCCESS : ChangeWorkers(c, true);
+}
+// Request worker, Mutex not held: after a release, a Configure (a failed one leaves no memory) or an ordering
+// selection, stops the optional threads once the cache no longer needs them. Every offloaded entry has finished
+// (the control waited for them) and nothing is dirty without memory. A removed volume keeps them until
+// QcCacheDestroy.
+static void SettleWorkers(QC_CACHE* c)
+{
+    AcquireCache(c);
+    const bool idle = WorkersRunning(c) && !QcCacheNeedsWorkers(c->Capacity != 0, c->FlushOrderMode) && !c->Gone;
+    ReleaseCache(c);
+    if (idle)
+        ChangeWorkers(c, false);
+}
+void QcCacheInitialize(QC_CACHE* c, PDEVICE_OBJECT self, PDEVICE_OBJECT lower)
 {
     RtlZeroMemory(c, sizeof(*c));
     c->Lower = lower;
@@ -1762,35 +1948,8 @@ NTSTATUS QcCacheInitialize(QC_CACHE* c, PDEVICE_OBJECT self, PDEVICE_OBJECT lowe
     KeInitializeSpinLock(&c->RangeLock);
     KeInitializeEvent(&c->PagingWork, SynchronizationEvent, FALSE);
     KeInitializeEvent(&c->PagingDone, NotificationEvent, FALSE);
+    // WorkerState is QcWorkersNone (zero): no optional thread until the cache needs one (R5).
     Publish(c);
-    OBJECT_ATTRIBUTES attrs;
-    InitializeObjectAttributes(&attrs, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
-    for (auto& reader : c->ReadThreads)
-    {
-        reader.Cache = c;
-        auto readerStatus =
-            PsCreateSystemThread(&reader.Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, PagingReader, &reader);
-        if (!NT_SUCCESS(readerStatus))
-        {
-            reader.Thread = nullptr;
-            QcCacheDestroy(c);
-            return readerStatus;
-        }
-    }
-    for (ULONG i = 0; i < RTL_NUMBER_OF(c->Workers); ++i)
-    {
-        auto worker = &c->Workers[i];
-        worker->Cache = c;
-        worker->Number = i;
-        auto status =
-            PsCreateSystemThread(&worker->Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, Drainer, worker);
-        if (!NT_SUCCESS(status))
-        {
-            QcCacheDestroy(c);
-            return status;
-        }
-    }
-    return STATUS_SUCCESS;
 }
 // Shared across disk instances, not a separate 4 GiB reservation per disk.
 static void FreeSlots(QC_CACHE* c)
@@ -1935,36 +2094,8 @@ bool QcCacheDisconnect(QC_CACHE* c, QC_STATE* snapshot)
 }
 void QcCacheDestroy(QC_CACHE* c)
 {
-    AcquireCache(c);
-    c->Stop = TRUE;
-    WakeDrainers(c);
-    KeSetEvent(&c->Stopping, IO_NO_INCREMENT, FALSE);
-    ReleaseCache(c);
-    if (c->ReadThreads[0].Thread)
-    {
-        // Remove-lock drain already completed every offloaded IRP; the thread
-        // still finishes any queued entry before it observes PagingStop.
-        KIRQL irql;
-        KeAcquireSpinLock(&c->PagingLock, &irql);
-        c->PagingStop = TRUE;
-        KeReleaseSpinLock(&c->PagingLock, irql);
-        // PagingWork wakes one thread; each stopping thread passes it on.
-        KeSetEvent(&c->PagingWork, IO_NO_INCREMENT, FALSE);
-        for (auto& reader : c->ReadThreads)
-            if (reader.Thread)
-            {
-                ZwWaitForSingleObject(reader.Thread, FALSE, nullptr);
-                ZwClose(reader.Thread);
-                reader.Thread = nullptr;
-            }
-    }
-    for (auto& worker : c->Workers)
-        if (worker.Thread)
-        {
-            ZwWaitForSingleObject(worker.Thread, FALSE, nullptr);
-            ZwClose(worker.Thread);
-            worker.Thread = nullptr;
-        }
+    // The request worker has exited (or never started), so this thread may join: none, all, or none again.
+    StopWorkers(c, false);
     if (c->State.DirtyBytes)
         DbgPrintEx(DPFLTR_IHVDRIVER_ID,
                    DPFLTR_ERROR_LEVEL,
@@ -1993,6 +2124,11 @@ static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
     if (c->OwnedRamDevice) return STATUS_NOT_SUPPORTED;
     if (budget < (1ULL << 20) || budget > (128ULL << 30))
         return STATUS_INVALID_PARAMETER;
+    // R5: the drainers and offloaded-request threads exist before the cache has memory; if this fails, nothing
+    // changed. Control stops them again when the configuration fails (SettleWorkers).
+    const auto started = EnsureWorkers(c);
+    if (!NT_SUCCESS(started))
+        return started;
     AcquireCache(c);
     if (c->Enabled || c->State.DirtyBytes || c->State.InFlightBytes || !NT_SUCCESS(c->State.LastError))
     {
@@ -2148,7 +2284,7 @@ static bool LowerSupportsWriteThrough(QC_CACHE* c)
 // forwarded at once.
 static bool OffloadOrderedFlush(QC_CACHE* c, PIRP irp, bool preparation = false)
 {
-    if (!c->ReadThreads[0].Thread || !c->CompleteRequest || (preparation && (!c->ReleaseRequest || !c->Self)))
+    if (!WorkersRunning(c) || !c->CompleteRequest || (preparation && (!c->ReleaseRequest || !c->Self)))
         return false;
     AcquireCache(c);
     if (!FlushOrdering(c) || !c->Enabled || !NT_SUCCESS(c->State.LastError) || c->Gone || c->Stop ||
@@ -2275,7 +2411,11 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
     if (removePending)
         return STATUS_DEVICE_BUSY;
     if (command.Action == QcConfigure)
-        return Configure(c, command.BudgetBytes);
+    {
+        const auto status = Configure(c, command.BudgetBytes);
+        SettleWorkers(c); // A failed Configure leaves no memory; the threads stop unless ordering is selected.
+        return status;
+    }
     if (command.Action == QcRelease)
     {
         auto status = QcCacheBarrier(c, TRUE, QcControlBarrier, irp, command.Action);
@@ -2294,6 +2434,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
         FreeSlots(c);
         Publish(c);
         ReleaseCache(c);
+        SettleWorkers(c); // R5: released, the volume keeps only its request worker (unless ordering is selected).
         return STATUS_SUCCESS;
     }
     if (command.Action == QcFlush || command.Action == QcDisable)
@@ -2310,6 +2451,14 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
     // and only on a volume without paging/hibernation/dump paths (mode 2 refuses those anyway).
     const bool lowerWriteThrough = command.Action == QcLabFlushOrder && command.Value == 2 &&
                                    QcCachePagingPathCount(c) == 0 && LowerSupportsWriteThrough(c);
+    // R5: with ordering selected, drainer zero flushes every sealed group, also on a cache without memory (a TRIM
+    // seals one), so the threads start first; SettleWorkers below stops them when ordering ends without memory.
+    if (command.Action == QcLabFlushOrder && (command.Value == 1 || command.Value == 2) && !command.BudgetBytes)
+    {
+        const auto started = EnsureWorkers(c);
+        if (!NT_SUCCESS(started))
+            return started;
+    }
     AcquireCache(c);
     NTSTATUS status = STATUS_SUCCESS;
     switch (command.Action)
@@ -2480,7 +2629,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
             c->DelayMs = static_cast<ULONG>(command.Value);
         break;
     case QcLabFault:
-        if (command.Value > 11)
+        if (command.Value > QcLabWorkerStartLast)
             status = STATUS_INVALID_PARAMETER;
         else
             c->InjectFault = static_cast<ULONG>(command.Value);
@@ -2523,6 +2672,8 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
     }
     Publish(c);
     ReleaseCache(c);
+    if (command.Action == QcLabFlushOrder)
+        SettleWorkers(c);
     if (NT_SUCCESS(status) && command.Action == QcRetry)
         status = QcCacheBarrier(c, FALSE, QcControlBarrier, irp, command.Action);
     return status;
@@ -2575,7 +2726,7 @@ static constexpr NTSTATUS QcWriteTransferred = STATUS_PENDING;
 // free entry): Mutex still held, and the caller uses the barrier.
 static bool OffloadPagingLearn(QC_CACHE* c, PIRP irp, LONGLONG first, LONGLONG end)
 {
-    if (!c->ReadThreads[0].Thread || !c->CompleteRequest || !FlushOrdering(c) || !c->Enabled ||
+    if (!WorkersRunning(c) || !c->CompleteRequest || !FlushOrdering(c) || !c->Enabled ||
         !NT_SUCCESS(c->State.LastError) || c->Gone || c->Stop || c->PagingLearners >= QcPagingLearnMax ||
         !SealEpoch(c)) // An overflow faults the cache; the barrier then reports it.
         return false;
@@ -3174,7 +3325,7 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
     // write and retire it before this copy publishes its sectors. Such a write
     // copies here, as every write below QcCopyOffloadMinBytes does.
     if (!callerPath && !pagingIo && length >= QcCopyOffloadMinBytes && blocks <= QcPagingPinBlocks &&
-        QcWholeBlocks(offset.QuadPart, length) && c->ReadThreads[0].Thread && c->CompleteRequest)
+        QcWholeBlocks(offset.QuadPart, length) && WorkersRunning(c) && c->CompleteRequest)
     {
         KIRQL irql;
         KeAcquireSpinLock(&c->PagingLock, &irql);
@@ -3777,7 +3928,7 @@ bool QcCacheOffloadPagingRead(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes, bool 
     const bool pagingIo = (irp->Flags & IRP_PAGING_IO) != 0;
     if (miss && (pagingIo || !(InterlockedCompareExchange(&c->CopyFlags, 0, 0) & QcCopyOffloadMisses)))
         return false;
-    if (stack->MajorFunction != IRP_MJ_READ || !c->ReadThreads[0].Thread || !c->CompleteRequest ||
+    if (stack->MajorFunction != IRP_MJ_READ || !WorkersRunning(c) || !c->CompleteRequest ||
         (!pagingIo && !miss && stack->Parameters.Read.Length < QcCopyOffloadMinBytes))
         return false;
     const auto start = stack->Parameters.Read.ByteOffset.QuadPart;
@@ -4081,7 +4232,7 @@ static void TrimCached(QC_CACHE* c, const DEVICE_DATA_SET_RANGE* ranges, ULONG m
 // TRIM's own ordered processing, with offloads blocked) holds no lock.
 static bool OffloadTrim(QC_CACHE* c, PIRP irp, ULONG fence, LONGLONG low, LONGLONG high)
 {
-    if (!c->ReadThreads[0].Thread || !c->CompleteRequest)
+    if (!WorkersRunning(c) || !c->CompleteRequest)
         return false;
     KIRQL irql;
     KeAcquireSpinLock(&c->PagingLock, &irql);
@@ -4353,7 +4504,9 @@ static bool TryTrim(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes, NTSTATUS* resul
         status = STATUS_INTEGER_OVERFLOW;
         Fault(c, status);
     }
-    if (NT_SUCCESS(status) && (mode & QcTrimAsync))
+    // R5: a cache without its optional threads (no memory, no ordering) has nothing cached or ordered to fence, and no
+    // thread to send the TRIM: it goes down below on this worker, without a fence.
+    if (NT_SUCCESS(status) && (mode & QcTrimAsync) && WorkersRunning(c))
     {
         // Asynchronous lower TRIM: drop the cached data now, fence the ranges so no
         // newer version drains before the lower TRIM completes, and let an offload

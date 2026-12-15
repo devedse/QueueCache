@@ -279,6 +279,17 @@ static constexpr ULONG QcLowerAllocationAttempts = 250, QcLowerAllocationBackoff
 // Lab fault 8 simulates this many failed builds on one drain batch; 9 fails every build until cleared.
 static constexpr ULONG QcLabAllocationFailures = 3;
 static_assert(QcLabAllocationFailures < QcLowerAllocationAttempts);
+// Lab faults 12-14 (stabilization R5): the next start of a cache's offloaded-request threads and drainers fails, as
+// if thread creation had failed, at its first creation, after half the offloaded-request threads, or at its last.
+static constexpr ULONG QcLabWorkerStartFirst = 12, QcLabWorkerStartMiddle = 13, QcLabWorkerStartLast = 14;
+// The optional threads of a cache (R5): none on an inactive volume; see QcCacheNeedsWorkers (cachepolicy.h).
+enum : LONG
+{
+    QcWorkersNone,     // No thread exists; Stop, PagingStop and their events are clear.
+    QcWorkersStarting, // Being created; nothing is offloaded yet.
+    QcWorkersRunning,  // Every offloaded-request thread and drainer exists.
+    QcWorkersStopping  // Being joined (or stopped for good by QcCacheDestroy).
+};
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingOffloadedReads) == QcDiagnosticsV7Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, LowerReadAttempts) == QcDiagnosticsV1Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, LastReason) == 176);
@@ -508,7 +519,9 @@ struct QC_READ_THREAD
 struct QC_CACHE
 {
     PDEVICE_OBJECT Lower;
-    PIO_WORKITEM LowerCallItem; // Null: forward inline (allocation failed at attach).
+    // Request worker only, one use at a time: lower calls that may page-fault (CallLowerAndWait) and starting or
+    // stopping the optional threads (ChangeWorkers). Null: both run inline (allocation failed at attach).
+    PIO_WORKITEM LowerCallItem;
     // "Mutex" in comments: exclusive push lock, never taken recursively or held across
     // a wait or I/O. A KMUTEX handed ownership to the next waiter, which convoyed
     // parallel readers behind thread wake-ups (9.7 s of waits for 0.7 s held).
@@ -557,8 +570,14 @@ struct QC_CACHE
     PVOID ServiceContext;
     PKEVENT RequestAvailable;
     KEVENT Wake, Changed;
-    KEVENT Stopping; // Set once by QcCacheDestroy; drainers above Parallelism wait on it, never on Wake.
+    // Set when the optional threads stop (StopWorkers), cleared once they have all exited; drainers above
+    // Parallelism wait on it, never on Wake.
+    KEVENT Stopping;
     QC_DRAIN_WORKER Workers[8]; // Ceiling; eight active drainers by default since plan 164.
+    // R5: QcWorkers* state of Workers and ReadThreads. Written under Mutex by StartWorkers and StopWorkers, which run
+    // for the request worker (Control) or for teardown after it exited; read without the lock by offload decisions,
+    // which only the request worker makes.
+    volatile LONG WorkerState;
     QC_SLOT* Slots;
     // One MDL per 256 KiB payload slab: physical pages from the memory manager
     // (MmAllocatePagesForMdlEx), mapped once, never nonpaged pool. Indexed by
@@ -679,7 +698,11 @@ FORCEINLINE bool QcTrackedUsageNotification(PIO_STACK_LOCATION stack)
             stack->Parameters.UsageNotification.Type == DeviceUsageTypeHibernation ||
             stack->Parameters.UsageNotification.Type == DeviceUsageTypeDumpFile);
 }
-NTSTATUS QcCacheInitialize(QC_CACHE* cache, PDEVICE_OBJECT self, PDEVICE_OBJECT lower);
+// Attach: cache state only. It starts no thread and nothing in it can fail (stabilization R5); the
+// offloaded-request threads and drainers start when the cache is configured (QcCacheNeedsWorkers).
+void QcCacheInitialize(QC_CACHE* cache, PDEVICE_OBJECT self, PDEVICE_OBJECT lower);
+// Removal or failed attach, after the request worker exited or before it started: joins any optional
+// threads and frees the cache's memory. Correct whether they never started, ran, or were stopped.
 void QcCacheDestroy(QC_CACHE* cache);
 // PASSIVE_LEVEL PnP transition, serialized with RAM admission. Never waits for lower I/O.
 bool QcCacheDisconnect(QC_CACHE* cache, QC_STATE* snapshot);
