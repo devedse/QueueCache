@@ -21,17 +21,21 @@ SolidCompression=yes
 LicenseFile=..\LICENSE
 UninstallDisplayIcon={app}\desktop\QueueCache.Desktop.exe
 SetupIconFile=..\assets\branding\queuecache.ico
+; Setup restarts applications it closed only when no Windows restart is due, which here means only
+; after driver setup failed (see NeedRestart). Leave them closed then.
+RestartApplications=no
 
 [Files]
 Source: "{#PackageDir}\controller\*"; DestDir: "{tmp}\QueueCachePreflight"; Flags: dontcopy recursesubdirs createallsubdirs
 Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "Install-Driver.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "Recover-Registration.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "Update-QueueCache.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "Update QueueCache.cmd"; DestDir: "{app}\setup"; Flags: ignoreversion
 ; Desktop copies only when missing or changed: replacing an identical file moves its icon.
 Source: "Update-QueueCache.ps1"; DestDir: "{commondesktop}"; Flags: ignoreversion; Check: DesktopFileStale('Update-QueueCache.ps1')
 Source: "Update QueueCache.cmd"; DestDir: "{commondesktop}"; Flags: ignoreversion; Check: DesktopFileStale('Update QueueCache.cmd')
+; Last, so driver setup runs with every other file, including the recovery tool, in place.
+Source: "Install-Driver.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion; AfterInstall: SetUpDriver
 
 [Icons]
 Name: "{group}\QueueCache"; Filename: "{app}\desktop\QueueCache.Desktop.exe"
@@ -70,6 +74,28 @@ Type: files; Name: "{group}\Driver setup or resume after reboot.lnk"
 Type: files; Name: "{app}\setup\Install-Interactive.ps1"
 
 [Code]
+// Setup's exit code when driver setup failed. Inno Setup itself returns 0 when it finished (also
+// when a restart is due) and 1-8 when it stopped; docs/DEVELOPMENT.md lists them, and
+// Update-QueueCache.ps1 explains each of these.
+const
+  DriverSetupFailedExitCode = 101;    // Install-Driver.ps1 exit 1: registration unchanged or restored
+  DriverRollbackFailedExitCode = 105; // Install-Driver.ps1 exit 5: previous registration not restored
+  DriverSetupUnknownExitCode = 109;   // driver setup did not start, or returned another code
+
+var
+  // The outcome of driver setup as Setup's exit code, 0 once it succeeded. It starts as unknown, so
+  // a run that never reached driver setup offers no restart and reports failure.
+  DriverSetupExitCode: Integer;
+  // Why driver setup failed, for its message box and the last wizard page.
+  DriverSetupFailure: String;
+
+function InitializeSetup(): Boolean;
+begin
+  DriverSetupExitCode := DriverSetupUnknownExitCode;
+  DriverSetupFailure := 'Driver setup did not run. Run setup again, and do not enable caching until driver setup succeeds.';
+  Result := True;
+end;
+
 // The desktop app runs in the notification area from sign-in. It holds no cache or disk
 // state (the driver and the service do), so closing it is safe; it returns at the next sign-in.
 procedure CloseDesktopApp();
@@ -119,42 +145,107 @@ begin
       Result := True;
 end;
 
-// Install-Driver.ps1 exit codes: 0/3010 done; 1 failed with the driver registration unchanged or
-// restored; 5 failed and could not restore it.
-function RunDriverSetup(Uninstall: Boolean): Integer;
-var Code: Integer; Parameters: String;
+// Runs Install-Driver.ps1 and waits for it. Returns False when Windows could not start it; Code is
+// then the Windows error. Otherwise Code is the script's exit code: 0/3010 done; 1 failed with the
+// driver registration unchanged or restored; 5 failed and could not restore it.
+function RunDriverSetup(Uninstall: Boolean; var Code: Integer): Boolean;
+var Parameters: String;
 begin
   Parameters := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\setup\Install-Driver.ps1') + '"';
   if Uninstall then Parameters := Parameters + ' -Uninstall'
   else if TrustTestCertificateRequested() then Parameters := Parameters + ' -TrustTestCertificate';
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code) then
-    Code := -1;
-  Result := Code;
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
-var Code: Integer;
+// AfterInstall of the last [Files] entry. Inno Setup calls NeedRestart during installation, after
+// [Files] and [Icons] and before ssPostInstall, so driver setup has to finish here for a failure to
+// withhold the restart, including under /VERYSILENT without /NORESTART. Message boxes give way to
+// /SUPPRESSMSGBOXES, so an unattended install never waits for a click; the exit code reports it.
+procedure SetUpDriver();
+var Code: Integer; Logs, Recovery: String; Critical: Boolean;
 begin
-  if CurStep = ssPostInstall then
+  // From here a cancel would roll back files that the new registration and its recovery rely on.
+  WizardForm.CancelButton.Enabled := False;
+  WizardForm.StatusLabel.Caption := 'Setting up the QueueCache driver...';
+  WizardForm.FilenameLabel.Caption := '';
+  Logs := ExpandConstant('{commonappdata}\QueueCache\Logs');
+  Recovery := ExpandConstant('{app}\setup\Recover-Registration.ps1');
+  Critical := False;
+  if not RunDriverSetup(False, Code) then
   begin
-    Code := RunDriverSetup(False);
-    if Code = 5 then
-      MsgBox('Driver setup failed and could not restore the previous driver registration. Do not restart yet: see C:\ProgramData\QueueCache\Logs, then rerun setup or run Recover-Registration.ps1 with the backup the log names.', mbCriticalError, MB_OK)
-    else if (Code <> 0) and (Code <> 3010) then
-      MsgBox('Driver setup did not complete, so the next restart loads the same storage filter as before. See C:\ProgramData\QueueCache\Logs for the error, fix it and run setup again. Applications are installed, but do not enable caching until setup succeeds.', mbError, MB_OK);
+    Log('Install-Driver.ps1 could not be started: Windows error ' + IntToStr(Code) + '.');
+    DriverSetupExitCode := DriverSetupUnknownExitCode;
+    DriverSetupFailure := 'Driver setup could not be started: ' + SysErrorMessage(Code) + ' (Windows error ' + IntToStr(Code) + '). The driver registration was not changed, so the next restart loads the same storage filter as before. Run setup again. Applications are installed, but do not enable caching until setup succeeds.';
+  end
+  else
+  begin
+    Log('Install-Driver.ps1 exited with code ' + IntToStr(Code) + '.');
+    if (Code = 0) or (Code = 3010) then
+      DriverSetupExitCode := 0
+    else if Code = 1 then
+    begin
+      DriverSetupExitCode := DriverSetupFailedExitCode;
+      DriverSetupFailure := 'Driver setup did not complete, so the next restart loads the same storage filter as before. See ' + Logs + ' for the error, fix it and run setup again. Applications are installed, but do not enable caching until setup succeeds.';
+    end
+    else if Code = 5 then
+    begin
+      DriverSetupExitCode := DriverRollbackFailedExitCode;
+      DriverSetupFailure := 'Driver setup failed and could not restore the previous driver registration. Do not restart yet: see ' + Logs + ', then rerun setup or run ' + Recovery + ' with the backup the log names.';
+      Critical := True;
+    end
+    else
+    begin
+      // Never assume the registration is intact: the script defines no other code.
+      DriverSetupExitCode := DriverSetupUnknownExitCode;
+      DriverSetupFailure := 'Driver setup ended with unexpected exit code ' + IntToStr(Code) + ', so whether the previous driver registration is intact is unknown. Do not restart yet: see ' + Logs + ', then rerun setup or run ' + Recovery + ' with the backup the log names.';
+      Critical := True;
+    end;
+  end;
+  Log('Driver setup outcome: Setup exit code ' + IntToStr(DriverSetupExitCode) + '.');
+  if DriverSetupExitCode <> 0 then
+  begin
+    Log(DriverSetupFailure);
+    if Critical then
+      SuppressibleMsgBox(DriverSetupFailure, mbCriticalError, MB_OK, IDOK)
+    else
+      SuppressibleMsgBox(DriverSetupFailure, mbError, MB_OK, IDOK);
   end;
 end;
 
+// Also the Check for any [Run] entry that launches QueueCache: none may run after a failure.
+function DriverSetupSucceeded(): Boolean;
+begin
+  Result := DriverSetupExitCode = 0;
+end;
+
+// Called after SetUpDriver (see there): Setup offers a restart (performs it under /VERYSILENT
+// without /NORESTART) only after driver setup succeeded.
 function NeedRestart(): Boolean;
 begin
-  Result := True;
+  Result := DriverSetupSucceeded();
+end;
+
+// Called only when Setup would exit 0; returning 0 keeps that.
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := DriverSetupExitCode;
+end;
+
+// After a failure the last page repeats it instead of "Setup has finished installing QueueCache".
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and not DriverSetupSucceeded() then
+  begin
+    WizardForm.FinishedLabel.Caption := DriverSetupFailure + #13#10#13#10 + 'Setup will not restart Windows. Click Finish to exit Setup.';
+    WizardForm.FinishedLabel.AdjustHeight;
+  end;
 end;
 
 function InitializeUninstall(): Boolean;
 var Code: Integer;
 begin
   CloseDesktopApp();
-  Code := RunDriverSetup(True);
-  Result := (Code = 0) or (Code = 3010);
-  if not Result then MsgBox('Driver detach/drain failed. Application removal has been stopped to preserve recovery tools.', mbError, MB_OK);
+  Result := False;
+  if RunDriverSetup(True, Code) then Result := (Code = 0) or (Code = 3010);
+  if not Result then SuppressibleMsgBox('Driver detach/drain failed. Application removal has been stopped to preserve recovery tools.', mbError, MB_OK, IDOK);
 end;

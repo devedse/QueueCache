@@ -95,4 +95,10 @@ if ($LASTEXITCODE)
     throw 'Windows PowerShell 5.1 setup native-call regression failed.'
 }
 & "$PSScriptRoot/Test-SetupNative.ps1"
+& "$env:windir/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/Test-SetupOutcome.ps1"
+if ($LASTEXITCODE)
+{
+    throw 'Windows PowerShell 5.1 setup failure contract failed.'
+}
+& "$PSScriptRoot/Test-SetupOutcome.ps1"
 Write-Host 'Packaging syntax/contract checks passed. No installer or updater executed.'

@@ -188,12 +188,35 @@ trusts this build's certificate in `LocalMachine\Root` and `TrustedPublisher` fi
 
 The installer stages an immutable version/hash-named driver and retains the
 `qcachelab` service identity across upgrades. A reboot loads a changed driver.
-Setup does not reboot automatically or silently configure a cache. Recovery and
+Setup asks before it restarts (`/VERYSILENT` restarts unless `/NORESTART` is given)
+and never silently configures a cache. Recovery and
 registration backups live under `%ProgramData%\QueueCache`; keep an external VM
 snapshot plus a copy of the selected backup and
 `setup\Recover-Registration.ps1` before boot/lifecycle testing. The recovery script
 does not require the driver or CLI and can target an offline SYSTEM hive; it never
 reboots automatically.
+
+**Setup results.** Setup runs `setup\Install-Driver.ps1` as soon as every file is
+copied (from the last `[Files]` entry), because Inno Setup decides whether to restart
+(`NeedRestart`) during installation, before `ssPostInstall`. When driver setup
+succeeds (script exit 0 or 3010), Setup exits 0 and offers a restart. When it fails,
+Setup shows why in a message box (suppressed by `/SUPPRESSMSGBOXES`) and on its last
+page, neither offers nor performs a restart (also under `/VERYSILENT` without
+`/NORESTART`), launches nothing, and exits with its own code:
+
+| Code | Meaning |
+|---|---|
+| 0 | Installed. Restart to load the driver; `/NORESTART` only skips the restart |
+| 1–8 | Inno Setup's own codes: Setup stopped (2 and 5: cancelled; 7: the update preflight refused) |
+| 101 | Driver setup failed; the previous driver registration is unchanged or was restored (script exit 1) |
+| 105 | Driver setup failed and could not restore the previous registration (script exit 5). Do not restart: rerun setup, or restore it with `setup\Recover-Registration.ps1` and the backup the setup log names |
+| 109 | Driver setup could not start, or ended with a code it does not define. Unless it could not start, the registration state is unknown: do not restart before reading the log |
+
+A failed driver setup leaves the installed files, the registration backup, the
+setup logs (`%ProgramData%\QueueCache\Logs\Setup-*.log`) and
+`setup\Recover-Registration.ps1` in place. **Update QueueCache** explains these codes
+and exits 1. `build/Test-SetupOutcome.ps1`, run by `build/Test-Packaging.ps1` and
+also on Linux, checks this contract.
 
 ## Desktop app
 

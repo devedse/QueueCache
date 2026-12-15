@@ -2,6 +2,33 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
+# Explains why the installer failed, or returns nothing when it succeeded. Inno Setup's own codes 1-8
+# mean Setup stopped; 101, 105 and 109 mean driver setup failed (packaging/QueueCache.iss).
+function Get-InstallerFailure($ExitCode)
+{
+    if ($ExitCode -isnot [int])
+    {
+        return 'The installer did not report an exit code. Do not restart before checking its message and the setup logs.'
+    }
+    if ($ExitCode -in @(0, 3010))
+    {
+        return $null
+    }
+    $logs = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'QueueCache\Logs'
+    if ($ExitCode -eq 101)
+    {
+        return "Driver setup failed (installer code 101). The previous driver registration was kept or restored, so a restart loads the same storage filter as before. See $logs, fix the error and run the update again; do not enable caching until it succeeds."
+    }
+    if ($ExitCode -eq 105)
+    {
+        return "Driver setup failed and could not restore the previous driver registration (installer code 105). Do not restart: see $logs, then run the update again or run Recover-Registration.ps1 from the QueueCache setup folder with the backup the log names."
+    }
+    if ($ExitCode -eq 109)
+    {
+        return "Driver setup could not start or ended unexpectedly (installer code 109), so the driver registration may have changed. Do not restart before checking the installer's message and $logs."
+    }
+    return "Installer exited with code $ExitCode."
+}
 try
 {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -50,9 +77,10 @@ try
     Write-Host 'Checksum verified. Opening installer; approve the Windows elevation prompt. Driver is test-signed.'
     # Deliberately interactive: the installer, not this helper, owns reboot choice.
     $process = Start-Process -FilePath $installer -Verb RunAs -PassThru -Wait
-    if ($process.ExitCode -notin @(0, 3010))
+    $failure = Get-InstallerFailure $process.ExitCode
+    if ($failure)
     {
-        throw "Installer exited with code $($process.ExitCode)."
+        throw $failure
     }
     Write-Host "Installer finished. Download retained at $installer"
 }

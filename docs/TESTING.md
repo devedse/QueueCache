@@ -32,6 +32,10 @@ values. This desktop-only change does not require another driver benchmark matri
 
 Windows CI also builds the drivers (warnings are errors), runs the CLI contract
 checks in `build/Test-Cli.ps1`, test-signs the package and builds the installer.
+`build/Test-Packaging.ps1` includes `build/Test-SetupOutcome.ps1`, which checks that a
+failed driver setup withholds Setup's restart and returns the documented exit codes,
+and runs the updater's explanation of each code; it also runs on Linux
+(`pwsh -File build/Test-SetupOutcome.ps1`).
 For each native driver, `build/Build-DriverPackages.ps1` checks the version,
 native x64 PE headers and CodeView GUID/age against the PDB, stamps the UTC
 date and build version with StampInf, runs InfVerif /h and generates a catalog
@@ -58,7 +62,9 @@ qcache developer lab-disk detach C:\QueueCache-Lab\VolumeLab.vhdx
 
 **Installing a build.** Run the CI installer (unattended on the VM:
 `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TRUSTTESTCERTIFICATE`, because nobody
-can answer Windows' question about the RAM disk driver there), restart, then confirm the loaded
+can answer Windows' question about the RAM disk driver there), check that it exited 0
+(101, 105 or 109: driver setup failed, so do not restart before reading
+`C:\ProgramData\QueueCache\Logs`; see [setup results](DEVELOPMENT.md)), restart, then confirm the loaded
 drivers are the intended ones: `qcache developer driver loaded` lists their file
 hashes. A version string or the registered path is not proof of what is loaded.
 Run correctness checks of new driver code under Driver Verifier

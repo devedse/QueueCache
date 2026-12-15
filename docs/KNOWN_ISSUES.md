@@ -41,6 +41,7 @@ still to do. Open items link to their details.
 | Found by code review, never observed: when a volume's first length query failed, a request that had found the query in progress but had not yet started waiting could wait until a later query succeeded, possibly forever (the driver signalled a failed query's outcome and then withdrew the signal, which could also erase a later success's signal). If that request was the volume's request worker, the volume's queued I/O and its removal waited with it | ✅ | The build after 0.4.932.1: the query's state and its completion signal change together under one lock, so every request that joined a query returns when that query ends, successful or not, without repeating it; a later request retries a failed query, and the length, sector size and RAM-disk identity are stored before the volume is marked ready. Not yet run on the VM; no lab hook forces the interleaving |
 | [Found by code review, never observed: on a volume with 512-byte sectors, an unbuffered write of 256 KiB or more that covered its first or last 4 KiB cache block only partly could lose its sectors in that block, leave a cache flush waiting for good, or write them into a reused block of other data, when a write to another sector of that block completed during its copy](#large-writes-no-longer-share-a-partly-covered-cache-block-with-an-offloaded-copy) | ✅ | The build after 0.4.932.1: only a write covering whole 4 KiB blocks copies on an offloaded thread; one with a partly covered edge block copies on the request worker, like every smaller write (stabilization R2). Not yet run on the VM (`shared-block-writes`) |
 | [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) released the cached clean copy of each 4 KiB block it touched, even while an offloaded read of other sectors of that block still used the copy; and a clean copy that such a read used when a newer write replaced it stayed findable, so older sectors could come back once the newer copy was released](#a-direct-write-no-longer-releases-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ✅ | The build after 0.4.932.1: a clean copy dropped or replaced while a read uses it leaves the block index at once and is released when the last such read finishes (stabilization R2b). Host model checks only; not yet run on the VM, and no test forces the timing |
+| [Found by review: when driver setup failed, even when it could not restore the previous driver registration, Setup still offered a restart (an unattended `/VERYSILENT` install without `/NORESTART` restarted at once) and exited 0, so the updater and unattended installs reported success; its message boxes ignored `/SUPPRESSMSGBOXES`, so an unattended install could wait for a click](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | The build after 0.4.932.1: driver setup runs before Setup decides on a restart; after a failure Setup neither offers nor performs one and exits 101, 105 or 109 (stabilization R8). Text and updater checks only; the compiled installer has not run on the VM |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -960,6 +961,45 @@ last written data after draining. The Windows build and the VM have not run it.
 cannot show that the read still pinned the block when the direct write dropped it, and
 on the old driver the released slot is rarely reused before the read copies, so a pass
 would not tell the builds apart.
+
+### Setup no longer restarts or reports success after driver setup fails
+
+Found by review (stabilization R8). `Install-Driver.ps1` exits 1 when driver setup
+fails with the previous driver registration unchanged or restored, and 5 when it fails
+and cannot restore it, so that the next restart may boot with a broken volume filter
+registration. Up to 0.4.932.1, Setup ran it at `ssPostInstall` and showed a message,
+but `NeedRestart` always returned True: Setup still offered a restart, `/VERYSILENT`
+without `/NORESTART` restarted without asking, and Setup exited 0, so **Update
+QueueCache** and unattended installs reported success. Inno Setup calls `NeedRestart`
+during installation, before `ssPostInstall`, so an outcome-dependent `NeedRestart`
+alone would not have helped. The messages were plain `MsgBox` calls, which
+`/SUPPRESSMSGBOXES` does not suppress: an unattended install whose driver setup failed
+waited for a click, as did an unattended uninstall whose drain failed.
+
+**Fix (the build after 0.4.932.1):** driver setup runs as soon as every file is copied
+(from the last `[Files]` entry), before Setup decides on a restart, with Cancel
+disabled. One outcome drives the message, the last page, `NeedRestart` and the exit
+code. After a failure Setup neither offers nor performs a restart, restarts no
+application it closed, and exits 101 (registration unchanged or restored), 105 (not
+restored: do not restart) or 109 (driver setup could not start or returned another
+code; never reported as kept or restored). Messages give way to `/SUPPRESSMSGBOXES`
+and name the log folder and, where the registration may be broken,
+`setup\Recover-Registration.ps1`; the backup, the logs and the tool stay in place.
+Success is unchanged: exit 0 and a restart prompt, with `/NORESTART` honoured.
+**Update QueueCache** explains each code and exits 1. The codes are listed in
+[development](DEVELOPMENT.md).
+
+**Verification gap:** `build/Test-SetupOutcome.ps1` checks the setup script as text
+(Inno Setup cannot run on Linux) and runs the updater's explanation of each code on
+mocked installer results. It ran on Linux in PowerShell 7.6, not yet in Windows
+PowerShell 5.1 or after CI's Inno Setup compiler. The compiled installer has not run:
+interactively and with `/SILENT` and `/VERYSILENT` (with and without `/NORESTART`),
+with driver setup succeeding, failing (exit 1), failing its rollback (exit 5),
+returning another code and failing to start, checking Setup's exit code, messages,
+last page and log (`Need to restart Windows? No`) and that Windows does not restart.
+A real rollback failure and recovery from the retained backup on an offline SYSTEM
+hive are not yet rehearsed. A driver setup killed with exit code 1 (for example by
+`taskkill /F`) still reads as the script's own exit 1.
 
 ## Verification record
 
