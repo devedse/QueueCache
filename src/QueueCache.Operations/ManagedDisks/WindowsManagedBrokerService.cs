@@ -4,9 +4,12 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 namespace QueueCache.Operations.ManagedDisks;
+
+public enum BrokerStartup { Unknown, WaitingForWindows, Starting, Running, Stopped }
 
 public sealed record ManagedBrokerObservation(uint State, int ProcessId, DateTime StartedUtc)
 {
@@ -17,6 +20,26 @@ public sealed record ManagedBrokerObservation(uint State, int ProcessId, DateTim
 [SupportedOSPlatform("windows")]
 public static class WindowsManagedBrokerService
 {
+    /// <summary>Observe Windows startup without requesting a service start or opening the broker pipe.</summary>
+    public static BrokerStartup ReadStartup()
+    {
+        using var manager = Manager(1);
+        using var service = Open(manager, 4); // SERVICE_QUERY_STATUS
+        var current = Query(service);
+        using var key = current.State == Stopped
+            ? Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + ServiceName) : null;
+        return ClassifyStartup(current.State, current.Win32Error, key?.GetValue("Start") is 2);
+    }
+
+    internal static BrokerStartup ClassifyStartup(uint state, uint error, bool automatic) => state switch
+    {
+        // ERROR_SERVICE_NEVER_STARTED means no start attempt since this boot.
+        Stopped when automatic && error == 1077 => BrokerStartup.WaitingForWindows,
+        StartPending => BrokerStartup.Starting,
+        Running => BrokerStartup.Running,
+        _ => BrokerStartup.Stopped
+    };
+
     public const string ServiceName = "QueueCache.ManagedDisks";
     private const uint OwnProcess = 0x10, Stopped = 1, StartPending = 2, StopPending = 3, Running = 4;
     // SERVICE_CONTROL_* codes. Running accepts STOP | SHUTDOWN | PRESHUTDOWN (0x105).

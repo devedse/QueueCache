@@ -66,8 +66,17 @@ public static class CacheTasks
                 SavedConfigurations.Remove(target);
         }, token);
     }
+    internal static void RequireAdd(ulong currentBudget, ManagedDisks.BrokerStartup savedStartup)
+    {
+        if (currentBudget != 0)
+            throw new IOException("This volume already has a cache. Open Cache settings to change it.");
+        if (savedStartup is ManagedDisks.BrokerStartup.WaitingForWindows or ManagedDisks.BrokerStartup.Starting)
+            throw new IOException("Windows is starting the saved cache. Wait for startup to finish before changing its settings.");
+    }
+
     public static async Task<WriteCacheState> SaveAsync(string volume, CacheConfiguration configuration, bool persistent,
-        bool acceptVolatileFlush, IProgress<string>? progress = null, CancellationToken token = default, bool preserveSaved = false, VolumeDescription? expected = null, Guid? managedOwner = null)
+        bool acceptVolatileFlush, IProgress<string>? progress = null, CancellationToken token = default, bool preserveSaved = false, VolumeDescription? expected = null, Guid? managedOwner = null,
+        bool addOnly = false)
     {
         if (persistent && preserveSaved)
             throw new ArgumentException("Cannot save a configuration while preserving the saved profile unchanged.");
@@ -78,6 +87,15 @@ public static class CacheTasks
             // One management transaction across CLI/UI processes, including persistence.
             using var gate = ConfigurationGate.Enter(target.Instance);
             token.ThrowIfCancellationRequested();
+            if (addOnly)
+            {
+                // A restore or a second editor can win while the Add dialog is open.
+                // Check under the same gate as Apply, including for a paused cache.
+                target.ValidateCurrent(token);
+                using var device = new CacheDevice(target.Device);
+                RequireAdd(device.GetWriteCacheState().BudgetBytes, SavedConfigurations.IsSaved(target.VolumeId)
+                    ? ManagedDisks.WindowsManagedBrokerService.ReadStartup() : ManagedDisks.BrokerStartup.Unknown);
+            }
             var state = ConfigurationManager.Apply(target, configuration, acceptVolatileFlush, progress, managedOwner);
             if (persistent)
                 SavedConfigurations.Save(target, configuration, acceptVolatileFlush);

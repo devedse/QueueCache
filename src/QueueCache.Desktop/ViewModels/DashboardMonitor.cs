@@ -111,6 +111,11 @@ public sealed partial class DashboardMonitor : ObservableObject
         // Discovery never holds up telemetry; each volume has at most one outstanding sample.
         if (now >= NextInventory && !GlobalBusy)
             _ = RefreshAsync();
+        if (!discovering && !checkingStartup && now >= nextStartupCheck && (Starting || waitingForRam))
+        {
+            try { await CheckStartupAsync(); }
+            catch (Exception ex) { VolumesStatus = "Could not check cache startup: " + ex.Message; }
+        }
         await SampleVirtualDisksAsync();
         await SampleAsync();
     }
@@ -124,6 +129,7 @@ public sealed partial class DashboardMonitor : ObservableObject
         NextInventory = clock() + InventoryFallback;
         try
         {
+            await CheckStartupAsync();
             await SampleVirtualDisksAsync();
             var listed = await Caches.ListAsync();
             // A virtual disk's volume belongs to the virtual disk, not to the ordinary cache list.
@@ -132,10 +138,9 @@ public sealed partial class DashboardMonitor : ObservableObject
             var cached = listed.Where(v => Managed(v) && VirtualDisks.Any(d => d.IsCachedImage &&
                 d.Record.VolumePath!.Equals(v.VolumePath, StringComparison.OrdinalIgnoreCase))).ToArray();
             var saved = await Caches.ListSavedAsync();
-            var restored = new Dictionary<string, ProfileRestoreStatus>(StringComparer.OrdinalIgnoreCase);
-            foreach (var result in await Caches.ListRestoreStatusAsync())
-                restored[result.VolumeId] = result;
-            restores = restored;
+            profiles.Clear();
+            foreach (var profile in saved)
+                profiles[profile.VolumeId] = profile;
             if (closed)
                 return;
             if (!Volumes.Any(v => v.IsBusy) && Signature(volumes) != Signature(Volumes.Select(v => v.Volume)))
@@ -167,7 +172,42 @@ public sealed partial class DashboardMonitor : ObservableObject
     /// <summary>Reads every volume's cache state at once; each volume at most once at a time.</summary>
     public Task SampleAsync() => Task.WhenAll(Volumes.Concat(diskVolumes).ToArray().Select(SampleVolumeAsync));
 
+    private readonly Dictionary<string, SavedConfiguration> profiles = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, ProfileRestoreStatus> restores = new(StringComparer.OrdinalIgnoreCase);
+    private DateTimeOffset nextStartupCheck;
+    private bool checkingStartup, waitingForRam;
+    internal BrokerStartup Startup { get; private set; }
+    private bool Starting => Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
+    internal SavedConfiguration? SavedProfile(VolumeDescription volume) =>
+        profiles.TryGetValue(volume.VolumeId, out var saved) && saved.Bytes == volume.Bytes &&
+        string.Equals(saved.Instance, volume.Instance, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(saved.Volume, volume.Volume, StringComparison.OrdinalIgnoreCase) ? saved : null;
+
+    // The broker starts listening only after it has restored the saved profiles.
+    // Poll just the service during that gap, never the whole volume inventory.
+    private async Task CheckStartupAsync()
+    {
+        if (checkingStartup) return;
+        checkingStartup = true;
+        try
+        {
+            var phase = await Caches.ReadStartupAsync();
+            var results = new Dictionary<string, ProfileRestoreStatus>(StringComparer.OrdinalIgnoreCase);
+            // Until the first restore, the registry can still contain last boot's results.
+            if (phase is BrokerStartup.Running or BrokerStartup.Unknown)
+                foreach (var result in await Caches.ListRestoreStatusAsync())
+                    results[result.VolumeId] = result;
+            Startup = phase;
+            restores = results;
+            waitingForRam = results.Values.Any(r => r.State == ProfileRestoreState.WaitingForMemory);
+        }
+        finally
+        {
+            nextStartupCheck = clock().AddSeconds(waitingForRam ? 5 : 2);
+            checkingStartup = false;
+        }
+    }
+
     /// <summary>This startup's restore result for a saved profile, read with the volume inventory.</summary>
     internal ProfileRestoreStatus? RestoreStatus(string volumeId) => restores.GetValueOrDefault(volumeId);
 
@@ -224,6 +264,11 @@ public sealed partial class DashboardMonitor : ObservableObject
     {
         if (samplingDisks || closed)
             return;
+        if (Starting && VirtualDisks.Count == 0)
+        {
+            VirtualDisksStatus = "Virtual disks will appear when the QueueCache service is ready.";
+            return;
+        }
         samplingDisks = true;
         try
         {
@@ -364,6 +409,10 @@ public sealed partial class DashboardMonitor : ObservableObject
             details.Add($"{unsaved} {(unsaved == 1 ? "disk has" : "disks have")} unsaved changes");
         if (inRamOnly > 0)
             details.Add($"{inRamOnly} {(inRamOnly == 1 ? "volume holds" : "volumes hold")} writes only in RAM");
+        var pending = Volumes.Count(v => v.StartupPending);
+        var inactive = Volumes.Count(v => !v.HasCache && v.Health == Health.Attention && profiles.ContainsKey(v.Volume.VolumeId));
+        if (pending > 0)
+            details.Add($"QueueCache will apply {pending} saved cache {(pending == 1 ? "profile" : "profiles")} automatically");
         if (errors.Length > 0)
         {
             OverallHealth = Health.Error;
@@ -373,6 +422,17 @@ public sealed partial class DashboardMonitor : ObservableObject
         {
             OverallHealth = Health.Unknown;
             HealthTitle = Volumes.Count + VirtualDisks.Count == unknown ? "Checking caches and disks…" : "Some state is unavailable";
+        }
+        else if (inactive > 0)
+        {
+            OverallHealth = Health.Attention;
+            HealthTitle = inactive == 1 ? "A saved cache is inactive" : $"{inactive} saved caches are inactive";
+        }
+        else if (pending > 0)
+        {
+            OverallHealth = Health.Waiting;
+            HealthTitle = Startup == BrokerStartup.WaitingForWindows
+                ? "Waiting for Windows to start the cache service" : "Restoring saved caches…";
         }
         else
         {
@@ -388,7 +448,8 @@ public sealed partial class DashboardMonitor : ObservableObject
         var reading = latest.Sum(s => s.Read);
         var writing = latest.Sum(s => s.Incoming);
         ActivitySummary = reading < 0.05 && writing < 0.05 ? null : $"Reading {Format.Rate(reading)} · writing {Format.Rate(writing)}";
-        HealthWord = OverallHealth switch { Health.Ok => "Healthy", Health.Attention => "Attention", Health.Error => "Error", _ => "Unknown" };
+        HealthWord = OverallHealth switch { Health.Ok => "Healthy", Health.Attention => "Attention", Health.Error => "Error",
+            Health.Waiting => Startup == BrokerStartup.WaitingForWindows ? "Waiting" : "Starting", _ => "Unknown" };
         Updated?.Invoke(this, EventArgs.Empty);
     }
 
@@ -441,7 +502,10 @@ public sealed partial class DashboardMonitor : ObservableObject
         if (result is null)
             return null;
         var progress = new Progress<string>(text => volume.OperationText = text);
-        await Caches.SaveAsync(volume.Volume, result.Configuration, result.Persistent, progress);
+        var adding = current.BudgetBytes == 0;
+        if (adding && (volume.StartupPending || volume.HasCache))
+            throw new IOException("The cache changed while this window was open. Review its current settings before making changes.");
+        await Caches.SaveAsync(volume.Volume, result.Configuration, result.Persistent, progress, addOnly: adding);
         return current.BudgetBytes == 0 ? "Cache added." : "Cache settings saved.";
     });
 

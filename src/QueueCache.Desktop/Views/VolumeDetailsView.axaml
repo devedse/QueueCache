@@ -20,7 +20,7 @@
 
       <!-- One main action, the common ones, the rest under More. -->
       <WrapPanel Name="Commands">
-        <Button Name="EditButton" Classes="accent" Margin="0,0,8,8" Command="{Binding EditCacheCommand}" IsEnabled="{Binding CanEdit}">
+        <Button Name="EditButton" Classes="accent" Margin="0,0,8,8" Command="{Binding EditCacheCommand}" IsEnabled="{Binding CanEdit}" IsVisible="{Binding !StartupPending}">
           <StackPanel Orientation="Horizontal" Spacing="8">
             <PathIcon Data="{StaticResource IconSettings}" />
             <TextBlock Text="{Binding EditText}" />
@@ -78,7 +78,9 @@
                     IsVisible="{Binding Warning, Converter={x:Static ObjectConverters.IsNotNull}}" />
       <ui:FAInfoBar Name="NoticeBar" Message="{Binding NoticeText}" IsClosable="True" IsOpen="{Binding HasNotice, Mode=TwoWay}" IsVisible="{Binding HasNotice}"
                     Severity="{Binding NoticeSeverity, Converter={x:Static fmt:Converters.Severity}}" />
-      <TextBlock Name="DescriptionText" Classes="secondary" Text="{Binding Description}"
+      <ProgressBar Name="StartupProgress" IsIndeterminate="{Binding StartingCache}" IsVisible="{Binding StartingCache}"
+                   AutomationProperties.Name="Restoring saved cache settings" />
+      <TextBlock Name="DescriptionText" Classes="secondary" Text="{Binding Description}" TextWrapping="Wrap"
                  IsVisible="{Binding Description, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
 
       <views:CacheContentsView IsVisible="{Binding HasCache}" />

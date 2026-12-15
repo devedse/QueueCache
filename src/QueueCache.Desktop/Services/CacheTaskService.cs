@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.Versioning;
 using QueueCache.Management;
 using QueueCache.Operations;
+using QueueCache.Operations.ManagedDisks;
 
 namespace QueueCache.Desktop.Services;
 
@@ -13,6 +14,7 @@ public interface ICacheTaskService
 {
     // One cache per volume; several volumes can share a disk.
     Task<IReadOnlyList<VolumeDescription>> ListAsync();
+    Task<BrokerStartup> ReadStartupAsync() => Task.FromResult(BrokerStartup.Unknown);
     Task<IReadOnlyList<SavedConfiguration>> ListSavedAsync() => Task.FromResult<IReadOnlyList<SavedConfiguration>>([]);
     /// <summary>What this startup's restore did with each saved profile (waiting for RAM, not restored).</summary>
     Task<IReadOnlyList<ProfileRestoreStatus>> ListRestoreStatusAsync() => Task.FromResult<IReadOnlyList<ProfileRestoreStatus>>([]);
@@ -24,7 +26,7 @@ public interface ICacheTaskService
     Task<CacheOrderingStatus> ReadOrderingStatusAsync(VolumeDescription volume) => ReadLegacyOrderingStatusAsync(volume);
     private async Task<CacheOrderingStatus> ReadLegacyOrderingStatusAsync(VolumeDescription volume) => new(await ReadWriteOrderingAsync(volume), false);
     bool IsPersistent(VolumeDescription volume);
-    Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress);
+    Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress, bool addOnly);
     Task SetEnabledAsync(VolumeDescription volume, bool enabled, bool persistent);
     Task FlushAsync(VolumeDescription volume);
     Task DropCleanAsync(VolumeDescription volume);
@@ -43,6 +45,15 @@ public interface ICacheTaskService
 [SupportedOSPlatform("windows")]
 public sealed class WindowsCacheTaskService : ICacheTaskService
 {
+    public Task<BrokerStartup> ReadStartupAsync() => Task.Run(() =>
+    {
+        try { return WindowsManagedBrokerService.ReadStartup(); }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1060) { return BrokerStartup.Stopped; }
+        catch (Exception ex) when (ex is Win32Exception or UnauthorizedAccessException or IOException)
+        {
+            return BrokerStartup.Unknown; // A service query must not hide live volumes.
+        }
+    });
     public async Task<IReadOnlyList<VolumeDescription>> ListAsync() => await VolumeCatalog.ListAsync();
     public Task<IReadOnlyList<SavedConfiguration>> ListSavedAsync() => Task.Run<IReadOnlyList<SavedConfiguration>>(SavedConfigurations.List);
     public Task<IReadOnlyList<ProfileRestoreStatus>> ListRestoreStatusAsync() => Task.Run<IReadOnlyList<ProfileRestoreStatus>>(SavedConfigurations.ReadRestoreStatus);
@@ -90,9 +101,9 @@ public sealed class WindowsCacheTaskService : ICacheTaskService
             throw new IOException("This drive letter now identifies a different volume. Refresh the volume list.");
     }
     public bool IsPersistent(VolumeDescription volume) => SavedConfigurations.IsSaved(volume.VolumeId);
-    public async Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress) =>
+    public async Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress, bool addOnly) =>
         // Choosing Fast in the editor is the desktop's explicit volatility acknowledgement.
-        await CacheTasks.SaveAsync(volume.Volume, configuration, persistent, configuration.Preset == CachePreset.Fast, progress, expected: volume);
+        await CacheTasks.SaveAsync(volume.Volume, configuration, persistent, configuration.Preset == CachePreset.Fast, progress, expected: volume, addOnly: addOnly);
     public Task SetEnabledAsync(VolumeDescription volume, bool enabled, bool persistent) => CacheTasks.SetEnabledAsync(volume.Volume, enabled, persistent, expected: volume);
     public async Task FlushAsync(VolumeDescription volume) =>
         await CacheTasks.ControlAsync(volume.Volume, WriteCacheAction.Flush, expected: volume);

@@ -6,7 +6,7 @@ using QueueCache.Desktop.ViewModels;
 namespace QueueCache.Desktop.Controls;
 
 /// <summary>A health state as an icon plus a word, never color alone. Its look per state lives in
-/// Themes/Controls.axaml (pseudo-classes :ok :attention :error :unknown :idle).</summary>
+/// Themes/Controls.axaml (pseudo-classes :ok :attention :error :unknown :idle :waiting).</summary>
 public sealed class StatusPill : TemplatedControl
 {
     public static readonly StyledProperty<Health> HealthProperty = AvaloniaProperty.Register<StatusPill, Health>(nameof(Health), Health.Unknown);
@@ -39,5 +39,6 @@ public sealed class StatusPill : TemplatedControl
         PseudoClasses.Set(":error", health == Health.Error);
         PseudoClasses.Set(":unknown", health == Health.Unknown);
         PseudoClasses.Set(":idle", health == Health.Idle);
+        PseudoClasses.Set(":waiting", health == Health.Waiting);
     }
 }

@@ -21,11 +21,43 @@ internal static class ViewTests
         foreach (var (variant, name) in new[] { (ThemeVariant.Light, "light"), (ThemeVariant.Dark, "dark") })
         {
             Application.Current!.RequestedThemeVariant = variant;
+            RenderStartup(output, name);
             RenderShell(output, name);
             RenderDialogs(output, name);
         }
         Application.Current!.RequestedThemeVariant = ThemeVariant.Default;
         Console.WriteLine("View contracts passed; screenshots in " + Path.GetFullPath(output));
+    }
+
+    private static void RenderStartup(string output, string theme)
+    {
+        var volumes = new VolumeFixture { Startup = BrokerStartup.WaitingForWindows };
+        volumes.Remember("C:");
+        var shell = new ShellViewModel(volumes, new DiskFixture(), new FakeDialogs(), new MemorySettingsStore(),
+            () => 8UL << 30, () => new HashSet<char>());
+        var window = new MainWindow { DataContext = shell, Width = 1040, Height = 720 };
+        window.Show();
+        Settle(shell.Monitor.RefreshAsync());
+        Show(window, shell, AppPage.Overview);
+        var c = shell.Monitor.Volumes.Single(v => v.Volume.Volume == "C:");
+        Check(Texts(window).Contains("Waiting") && !window.GetVisualDescendants().OfType<Button>().Any(b =>
+            b.DataContext == c && b.IsEffectivelyVisible && b.Content as string == "Add cache"),
+            $"{theme}: a saved volume waiting for Windows has no duplicate Add action");
+        Save(window, output, $"startup-overview-{theme}");
+        Show(window, shell, AppPage.Caches);
+        shell.Caches.Select(c);
+        Dispatcher.UIThread.RunJobs();
+        Check(!Named<Button>(window, "EditButton").IsEffectivelyVisible &&
+            !Named<ProgressBar>(window, "StartupProgress").IsEffectivelyVisible,
+            $"{theme}: a delay has no progress animation or Add button");
+        volumes.Startup = BrokerStartup.Starting;
+        Settle(shell.Monitor.RefreshAsync());
+        Dispatcher.UIThread.RunJobs();
+        Check(Named<ProgressBar>(window, "StartupProgress").IsEffectivelyVisible,
+            $"{theme}: real service startup shows progress");
+        Save(window, output, $"startup-details-{theme}");
+        shell.Stop();
+        window.Close();
     }
 
     private static void RenderShell(string output, string theme)

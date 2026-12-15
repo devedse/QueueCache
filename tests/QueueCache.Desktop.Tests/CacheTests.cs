@@ -1,6 +1,7 @@
 using QueueCache.Desktop.Services;
 using QueueCache.Desktop.ViewModels;
 using QueueCache.Operations;
+using QueueCache.Operations.ManagedDisks;
 using static Test;
 
 /// <summary>Volume caches as the monitor and the Caches page see them. No real volume is opened.</summary>
@@ -77,8 +78,74 @@ internal static class CacheTests
         Check(c.StatusText != "Not restored" && c.StatusText != "Waiting for RAM", "without a restore result the volume is an ordinary uncached volume");
     }
 
+    private static void DelayedStartup()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var volumes = new VolumeFixture { Startup = BrokerStartup.WaitingForWindows };
+        volumes.Remember("C:");
+        volumes.Remember("Q:");
+        volumes.Remember("S:");
+        volumes.Profiles[^1] = volumes.Profiles[^1] with { Instance = "another disk" };
+        var system = volumes.Volumes[0];
+        volumes.Restores.Add(new("C:", system.VolumeId, ProfileRestoreState.NotRestored, "Previous boot", now.UtcDateTime));
+        var dialogs = new FakeDialogs();
+        var monitor = new DashboardMonitor(volumes, new DiskFixture(), dialogs, () => now, () => 8UL << 30,
+            usedLetters: () => new HashSet<char>());
+        Settle(monitor.RefreshAsync());
+        var c = monitor.Volumes.Single(v => v.Volume.Volume == "C:");
+        var q = monitor.Volumes.Single(v => v.Volume.Volume == "Q:");
+        var s = monitor.Volumes.Single(v => v.Volume.Volume == "S:");
+        Check(c.StartupPending && !c.StartingCache && !c.CanEdit && !c.ShowAddCache && c.ShowStatus &&
+            c.KindText.Contains("Strict") && c.Description.Contains("Windows") && monitor.HealthWord == "Waiting",
+            "delayed automatic startup shows the saved cache before the service clears old results");
+        Settle(c.EditCacheCommand.ExecuteAsync(null));
+        Check(dialogs.LastCacheEditor is null && q.HasCache && !q.StartupPending && s.CanEdit && !s.StartupPending,
+            "pending Add is guarded, live state wins, and a different disk at a saved letter remains usable");
+        Settle(monitor.TickAsync());
+        Check(volumes.StartupChecks == 1, "fast dashboard updates do not repeatedly query Windows startup");
+        volumes.Startup = BrokerStartup.Starting;
+        now += TimeSpan.FromSeconds(2);
+        Settle(monitor.TickAsync());
+        Check(c.StartingCache && !c.IsBusy && monitor.HealthWord == "Starting", "service startup does not prevent closing the app");
+        volumes.Startup = BrokerStartup.Running;
+        volumes.Restores[0] = new("C:", system.VolumeId, ProfileRestoreState.WaitingForMemory, "Low RAM", now.UtcDateTime, now.UtcDateTime.AddMinutes(10));
+        now += TimeSpan.FromSeconds(2);
+        Settle(monitor.TickAsync());
+        Check(!c.StartupPending && c.StatusText == "Waiting for RAM" && volumes.InventoryReads == 1,
+            "the broker's actual outcome replaces the boot wait without a volume rescan");
+        volumes.Restores[0] = volumes.Restores[0] with { State = ProfileRestoreState.NotRestored, Detail = "Retry expired" };
+        now += TimeSpan.FromSeconds(5);
+        Settle(monitor.TickAsync());
+        Check(c.Description.EndsWith("Retry expired") && c.CanEdit, "a failed retry releases startup controls");
+        volumes.Startup = BrokerStartup.Stopped;
+        Settle(monitor.RefreshAsync());
+        Check(c.StatusText == "Service stopped" && !c.StartupPending, "a stopped service does not leave a spinner running");
+        volumes.Startup = BrokerStartup.Running;
+        volumes.Restores.Clear();
+        Settle(monitor.RefreshAsync());
+        dialogs.EditCache = editor =>
+        {
+            c.Apply(volumes.State, null, now);
+            return editor.Result();
+        };
+        Settle(c.EditCacheCommand.ExecuteAsync(null));
+        Check(volumes.Saves == 0 && c.NoticeText?.Contains("changed") == true,
+            "an Add dialog cannot overwrite a cache that appeared while it was open");
+        dialogs.EditCache = editor => editor.Result();
+        Settle(c.EditCacheCommand.ExecuteAsync(null));
+        Check(volumes.Saves == 1 && volumes.LastAddOnly == true, "ordinary Add requests a final under-lock check");
+        volumes.Startup = BrokerStartup.WaitingForWindows;
+        Settle(monitor.RefreshAsync());
+        volumes.PendingSystem = new();
+        volumes.PendingSystem.SetResult(volumes.State);
+        Settle(monitor.TickAsync());
+        Check(c.HasCache && !c.StartupPending && c.CanEdit && c.StatusText == "Active" && !c.ShowAddCache,
+            "a live cache immediately replaces the pending state before the next service poll");
+    }
+
     public static void Run()
     {
+        DelayedStartup();
         StartupRestoreStatus();
         MapLifecycle();
         MapVisibility();
@@ -189,7 +256,7 @@ internal static class CacheTests
         // Editing: the editor gets the RAM that is really available, and the result is saved.
         dialogs.EditCache = editor => { editor.IsStrict = true; return editor.Result(); };
         Settle(q.EditCacheCommand.ExecuteAsync(null));
-        Check(dialogs.LastCacheEditor?.AvailableMiB == 10240 && volumes.Saves == 1 && volumes.Saved?.Preset == QueueCache.Operations.CachePreset.Strict &&
+        Check(dialogs.LastCacheEditor?.AvailableMiB == 10240 && volumes.Saves == 1 && volumes.LastAddOnly == false && volumes.Saved?.Preset == QueueCache.Operations.CachePreset.Strict &&
               q.NoticeText == "Cache settings saved.", "the editor offers free RAM plus this cache's own, and saves the choice");
 
         // Eject asks first, then ejects the whole disk.

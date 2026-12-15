@@ -6,6 +6,26 @@ internal static class ManagedBrokerTests
 {
     public static async Task RunAsync()
     {
+        CacheTasks.RequireAdd(0, BrokerStartup.Unknown);
+        RejectIo(() => CacheTasks.RequireAdd(0, BrokerStartup.WaitingForWindows));
+        RejectIo(() => CacheTasks.RequireAdd(0, BrokerStartup.Starting));
+        RejectIo(() => CacheTasks.RequireAdd(512UL << 20, BrokerStartup.Running));
+        var fixture = "startup-test-" + Guid.NewGuid().ToString("N");
+        var applications = 0;
+        Check(!SavedConfigurations.TryRestore(fixture, () => false, () => applications++) && applications == 0,
+            "A manual cache change prevents the pending retry from applying.");
+        Check(SavedConfigurations.TryRestore(fixture, () => true, () =>
+        {
+            using var nested = ConfigurationGate.Enter(fixture);
+            applications++;
+        }) && applications == 1, "An unchanged retry can enter Apply under the same configuration lock.");
+        Check(WindowsManagedBrokerService.ClassifyStartup(1, 1077, true) == BrokerStartup.WaitingForWindows &&
+            WindowsManagedBrokerService.ClassifyStartup(1, 1077, false) == BrokerStartup.Stopped &&
+            WindowsManagedBrokerService.ClassifyStartup(1, 0, true) == BrokerStartup.Stopped &&
+            WindowsManagedBrokerService.ClassifyStartup(1, 1066, true) == BrokerStartup.Stopped &&
+            WindowsManagedBrokerService.ClassifyStartup(2, 0, true) == BrokerStartup.Starting &&
+            WindowsManagedBrokerService.ClassifyStartup(4, 0, true) == BrokerStartup.Running,
+            "Only an automatic service with no start attempt this boot is waiting for Windows.");
         // SERVICE_CONTROL_PRESHUTDOWN is 15; 16 is TIMECHANGE. Preshutdown must stop the broker and run the
         // shutdown saves, or every Windows shutdown waits for it (event 7043).
         Check(WindowsManagedBrokerService.Stops(WindowsManagedBrokerService.ControlPreshutdown) && WindowsManagedBrokerService.ControlPreshutdown == 15 &&

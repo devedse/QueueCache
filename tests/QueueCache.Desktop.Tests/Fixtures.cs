@@ -112,14 +112,28 @@ internal sealed class VolumeFixture : ICacheTaskService
     public int MapReads;
     public CacheLayoutMap? Map;
     public CacheConfiguration? Saved;
+    public bool? LastAddOnly;
 
     public Task<IReadOnlyList<VolumeDescription>> ListAsync()
     {
         InventoryReads++;
         return PendingInventory?.Task ?? Task.FromResult<IReadOnlyList<VolumeDescription>>(Volumes.ToArray());
     }
-    public Task<IReadOnlyList<SavedConfiguration>> ListSavedAsync() => Task.FromResult<IReadOnlyList<SavedConfiguration>>(
-        [new SavedConfiguration(2, "T:", "fixture-removed", 8L << 30, new CacheConfiguration(256, CachePreset.Strict), false, "{00000000-0000-0000-0000-000000000005}")]);
+    public BrokerStartup Startup = BrokerStartup.Running;
+    public int StartupChecks;
+    public Task<BrokerStartup> ReadStartupAsync()
+    {
+        StartupChecks++;
+        return Task.FromResult(Startup);
+    }
+    public List<SavedConfiguration> Profiles =
+        [new SavedConfiguration(2, "T:", "fixture-removed", 8L << 30, new CacheConfiguration(256, CachePreset.Strict), false, "{00000000-0000-0000-0000-000000000005}")];
+    public void Remember(string letter)
+    {
+        var v = Volumes.Single(v => v.Volume == letter);
+        Profiles.Add(new(2, letter, v.Instance, v.Bytes, new(1024, CachePreset.Strict), false, v.VolumeId));
+    }
+    public Task<IReadOnlyList<SavedConfiguration>> ListSavedAsync() => Task.FromResult<IReadOnlyList<SavedConfiguration>>(Profiles.ToArray());
     public List<ProfileRestoreStatus> Restores = [];
     public Task<IReadOnlyList<ProfileRestoreStatus>> ListRestoreStatusAsync() => Task.FromResult<IReadOnlyList<ProfileRestoreStatus>>(Restores.ToArray());
     public Task<CacheLayoutMap?> ReadLayoutMapAsync(VolumeDescription volume)
@@ -172,8 +186,9 @@ internal sealed class VolumeFixture : ICacheTaskService
         Retries++;
         return Task.CompletedTask;
     }
-    public Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress)
+    public Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress, bool addOnly)
     {
+        LastAddOnly = addOnly;
         Saves++;
         Saved = configuration;
         return Task.CompletedTask;

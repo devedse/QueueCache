@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using QueueCache.Desktop.Formatting;
 using QueueCache.Management;
 using QueueCache.Operations;
+using QueueCache.Operations.ManagedDisks;
 
 namespace QueueCache.Desktop.ViewModels;
 
@@ -111,6 +112,9 @@ public sealed partial class VolumeViewModel : ObservableObject
     /// <summary>The one line the Overview shows for this volume, and what kind of item it is.</summary>
     [ObservableProperty] private string headline = "";
     [ObservableProperty] private string kindText = "";
+    [ObservableProperty] private bool startupPending;
+    [ObservableProperty] private bool startingCache;
+    [ObservableProperty] private bool showAddCache;
 
     // Actions
     [ObservableProperty] private string editText = "Add cache";
@@ -134,7 +138,7 @@ public sealed partial class VolumeViewModel : ObservableObject
 
     internal bool Persistent => State?.BudgetBytes is null or 0 || monitor.Caches.IsPersistent(Volume);
 
-    [RelayCommand] private Task EditCache() => monitor.EditCacheAsync(this);
+    [RelayCommand] private Task EditCache() => CanEdit ? monitor.EditCacheAsync(this) : Task.CompletedTask;
     [RelayCommand] private Task TogglePause() => monitor.RunAsync(this, PauseText, () =>
         monitor.Caches.SetEnabledAsync(Volume, !(State?.Enabled ?? false), Persistent));
     [RelayCommand] private Task Flush() => monitor.RunAsync(this, "Flushing", () => monitor.Caches.FlushAsync(Volume), "All pending writes are on the disk.");
@@ -179,8 +183,25 @@ public sealed partial class VolumeViewModel : ObservableObject
         Description = exists ? "" : Volume.HasFileSystem ? "Ready for a cache. Choose how much RAM it may use." : "This volume is not formatted. Format it to add a cache.";
         if (exists && !Volume.HasFileSystem)
             Description = "This volume has no file system: only Flush, Clear read cache and Remove cache are available.";
-        // A saved cache that startup has not restored (yet): RAM was short at that moment (#12).
-        if (!exists && monitor.RestoreStatus(Volume.VolumeId) is { State: not ProfileRestoreState.Restored } restore)
+        var saved = !exists && Health == Health.Idle && !state.Removed && Volume.HasFileSystem
+            ? monitor.SavedProfile(Volume)?.Configuration : null;
+        StartupPending = saved is not null && monitor.Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
+        StartingCache = StartupPending && monitor.Startup == BrokerStartup.Starting;
+        if (StartupPending)
+        {
+            Health = Health.Waiting;
+            StatusText = StartingCache ? "Starting" : "Waiting";
+            Description = StartingCache
+                ? "QueueCache is restoring your saved settings. This page will update automatically."
+                : "Windows starts the QueueCache service after other startup tasks. Your saved settings will be applied automatically. You can close this window.";
+        }
+        else if (saved is not null && monitor.Startup == BrokerStartup.Stopped)
+        {
+            (Health, StatusText) = (Health.Attention, "Service stopped");
+            Description = "Your cache settings are saved. The QueueCache service is stopped, so this cache is inactive.";
+        }
+        else if (!exists && Health == Health.Idle && !state.Removed &&
+            monitor.RestoreStatus(Volume.VolumeId) is { State: not ProfileRestoreState.Restored } restore)
         {
             var waiting = restore.State == ProfileRestoreState.WaitingForMemory;
             (Health, StatusText) = (Health.Attention, waiting ? "Waiting for RAM" : "Not restored");
@@ -215,7 +236,9 @@ public sealed partial class VolumeViewModel : ObservableObject
         OldestUnwrittenText = state.DirtyBytes == 0 ? "None" : Format.Duration(TimeSpan.FromMilliseconds(state.OldestDirtyMs));
         OverwritesText = state.ExtendedCountersAvailable ? Format.Bytes(state.CoalescedBytes) : "Unknown";
         ErrorsText = state.Errors.ToString("N0");
-        KindText = exists ? $"Cache · {Format.Bytes(state.BudgetBytes)} · {PresetText}" : Volume.HasFileSystem ? "No cache" : "Not formatted";
+        KindText = exists ? $"Cache · {Format.Bytes(state.BudgetBytes)} · {PresetText}"
+            : saved is not null && (StartupPending || Health == Health.Attention) ? $"Saved cache · {Format.Bytes((ulong)saved.BudgetMiB << 20)} · {saved.Preset}"
+            : Volume.HasFileSystem ? "No cache" : "Not formatted";
         Headline = !exists ? "" :
             state.DirtyBytes == 0 ? "All writes on disk" : $"{Format.Bytes(state.DirtyBytes)} not yet on disk";
 
@@ -243,6 +266,7 @@ public sealed partial class VolumeViewModel : ObservableObject
     /// <summary>No fresh answer within the stale window: say so instead of showing old numbers as live.</summary>
     internal void MarkStale()
     {
+        StartupPending = StartingCache = false;
         IsStale = true;
         LayoutMap = null;
         MapSampled = default;
@@ -255,6 +279,7 @@ public sealed partial class VolumeViewModel : ObservableObject
 
     internal void MarkUnavailable(Exception error)
     {
+        StartupPending = StartingCache = false;
         State = null;
         LayoutMap = null;
         MapSampled = default;
@@ -278,7 +303,8 @@ public sealed partial class VolumeViewModel : ObservableObject
         var exists = live && state!.BudgetBytes > 0;
         EditText = exists ? "Cache settings" : "Add cache";
         PauseText = state?.Enabled == true ? "Pause" : "Resume";
-        CanEdit = live && !IsBusy && state!.SupportsReadWrite && Volume.HasFileSystem;
+        ShowAddCache = !HasCache && !StartupPending;
+        CanEdit = live && !IsBusy && !StartupPending && state!.SupportsReadWrite && Volume.HasFileSystem;
         CanPause = exists && !IsBusy && Volume.HasFileSystem;
         CanFlush = exists && !IsBusy;
         CanRemove = exists && !IsBusy && state!.SupportsRelease;

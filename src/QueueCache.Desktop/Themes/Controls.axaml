@@ -33,6 +33,11 @@
       <Setter Property="Background" Value="{DynamicResource SystemFillColorCriticalBackgroundBrush}" />
       <Style Selector="^ /template/ PathIcon#PART_Icon"><Setter Property="Data" Value="{StaticResource IconHealthError}" /></Style>
     </Style>
+    <Style Selector="^:waiting">
+      <Style Selector="^ /template/ PathIcon#PART_Icon">
+        <Setter Property="Data" Value="F0 M10 1 A9 9 0 1 1 10 19 A9 9 0 1 1 10 1 Z M10 2.5 A7.5 7.5 0 1 1 10 17.5 A7.5 7.5 0 1 1 10 2.5 Z M9.25 5 H10.75 V9.6 L14.5 12 L13.7 13.3 L9.25 10.4 Z" />
+      </Style>
+    </Style>
     <Style Selector="^:idle">
       <Style Selector="^ /template/ PathIcon#PART_Icon"><Setter Property="Data" Value="{StaticResource IconPause}" /></Style>
     </Style>

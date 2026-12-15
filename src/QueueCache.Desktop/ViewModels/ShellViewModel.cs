@@ -87,7 +87,7 @@ public sealed partial class ShellViewModel : ObservableObject
     {
         Caches.Select(volume);
         Page = AppPage.Caches;
-        if (addCache && volume.CanEdit)
+        if (addCache && volume.ShowAddCache && volume.CanEdit)
             volume.EditCacheCommand.Execute(null);
     }
 

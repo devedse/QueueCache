@@ -138,12 +138,14 @@ public static class SavedConfigurations
                     throw new IOException("Startup ownership belongs to the managed-disk broker; generic restore will not apply a duplicate profile.");
                 var target = await DiskTarget.InspectAsync(profile.Volume, token);
                 profile.CheckIdentity(target.Instance, target.VolumeId, target.Bytes);
-                if (onlyIfNoCache && HasCache(target))
+                var applied = await Task.Run(() => TryRestore(target.Instance,
+                    () => !onlyIfNoCache || (!HasCache(target) && List().Contains(profile)),
+                    () => ConfigurationManager.Apply(target, profile.Configuration, profile.VolatileFlushAccepted, progress)), token);
+                if (!applied)
                 {
-                    results.Add(new(profile.Volume, false, "Its cache was set while the restore waited for RAM, so the saved profile was not applied.", profile.VolumeId));
+                    results.Add(new(profile.Volume, false, "Its cache or saved settings changed while waiting for RAM. The retry was skipped.", profile.VolumeId));
                     continue;
                 }
-                await Task.Run(() => ConfigurationManager.Apply(target, profile.Configuration, profile.VolatileFlushAccepted, progress), token);
                 results.Add(new(profile.Volume, true, "Applied matching saved configuration.", profile.VolumeId));
             }
             catch (OperationCanceledException) { throw; }
@@ -152,6 +154,16 @@ public static class SavedConfigurations
         }
         return results;
     }
+    // Keep the retry decision and Apply on the same thread under the editor's
+    // configuration mutex. Apply takes the same mutex recursively.
+    internal static bool TryRestore(string instance, Func<bool> stillCurrent, Action apply)
+    {
+        using var gate = ConfigurationGate.Enter(instance);
+        if (!stillCurrent()) return false;
+        apply();
+        return true;
+    }
+
     private static bool HasCache(DiskTarget target)
     {
         using var device = new CacheDevice(target.Device);

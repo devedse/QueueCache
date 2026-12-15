@@ -89,7 +89,7 @@
                 <StackPanel Orientation="Horizontal" Spacing="10">
                   <TextBlock Classes="secondary number" VerticalAlignment="Center" Text="{Binding Headline}" MaxWidth="320" TextTrimming="CharacterEllipsis" />
                   <ctl:VolatileBadge IsVisible="{Binding IsVolatile}" />
-                  <Button Content="Add cache" IsVisible="{Binding !HasCache}" IsEnabled="{Binding CanEdit}"
+                  <Button Content="Add cache" IsVisible="{Binding ShowAddCache}" IsEnabled="{Binding CanEdit}"
                           Command="{Binding $parent[UserControl].((vm:OverviewViewModel)DataContext).AddCacheCommand}" CommandParameter="{Binding}" />
                   <ctl:StatusPill Health="{Binding Health}" Text="{Binding StatusText}" IsVisible="{Binding ShowStatus}" />
                 </StackPanel>

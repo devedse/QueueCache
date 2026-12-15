@@ -179,7 +179,7 @@ internal static class ReadmeImages
         public Task<CacheLayoutMap?> ReadLayoutMapAsync(VolumeDescription volume) =>
             Task.FromResult(State(volume).PayloadCapacity is > 0 and var bytes ? DemoMap((int)(bytes / (256 * 1024))) : (CacheLayoutMap?)null);
         public bool IsPersistent(VolumeDescription volume) => true;
-        public Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress) => Task.CompletedTask;
+        public Task SaveAsync(VolumeDescription volume, CacheConfiguration configuration, bool persistent, IProgress<string> progress, bool addOnly) => Task.CompletedTask;
         public Task SetEnabledAsync(VolumeDescription volume, bool enabled, bool persistent) => Task.CompletedTask;
         public Task FlushAsync(VolumeDescription volume) => Task.CompletedTask;
         public Task DropCleanAsync(VolumeDescription volume) => Task.CompletedTask;

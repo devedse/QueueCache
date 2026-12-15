@@ -34,7 +34,7 @@ public sealed partial class OverviewViewModel : ObservableObject
     private void Reorder()
     {
         var ordered = Monitor.VirtualDisks.Select(d => ((object)d, Rank(d.Health, d.HasUnsavedChanges), 0, d.Title))
-            .Concat(Monitor.Volumes.Select(v => ((object)v, Rank(v.Health, false) + (v.HasCache ? 0 : 10), 1, v.Volume.Volume)))
+            .Concat(Monitor.Volumes.Select(v => ((object)v, Rank(v.Health, false) + (v.HasCache || v.StartupPending ? 0 : 10), 1, v.Volume.Volume)))
             .OrderBy(i => i.Item2).ThenBy(i => i.Item3).ThenBy(i => i.Item4, StringComparer.OrdinalIgnoreCase)
             .Select(i => i.Item1).ToArray();
         if (ordered.SequenceEqual(Items))
