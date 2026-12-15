@@ -51,8 +51,8 @@ struct QC_EXTENSION
     bool ReadSelectionAllowsFlush;             // Reset cursors when the eligibility changes.
     ULONGLONG QueueDepth, QueueWaitTicks, MaxQueueWaitTicks, ActiveMajor, ActiveSince;
     BOOLEAN CallerActive; // QueueLock: a caller-thread request owns the cache (counted in DirectCount).
-    volatile LONG GeometryState; // EnsureDeviceGeometry: 0 not queried, 1 querying, 2 done.
-    KEVENT GeometryReady;
+    volatile LONG GeometryState; // EnsureDeviceGeometry: 0 not known, 1 querying, 2 done; set under QueueLock.
+    KEVENT GeometryReady;        // QueueLock with GeometryState: cleared when a query starts, set when it ends.
     ULONG CallerStreak;   // QueueLock: caller-path requests since the last probe via the worker.
     ULONG WorkerWindow;   // QueueLock: candidates still routed to the worker (QcCallerPathWorkerWindow).
 #endif
@@ -869,13 +869,30 @@ static void QueryDeviceLength(QC_EXTENSION* ext)
         InterlockedExchange64(&ext->Size.QuadPart, length.Length.QuadPart);
 }
 
+// A caller that finds a query in progress waits for it to end, successful or not,
+// and does not repeat it; a later caller retries a failed query. GeometryState and
+// GeometryReady change together under QueueLock (cleared when a query starts, set
+// when it ends), so the event is never signalled while a query is in progress and
+// every set ends one. A waiter that saw a query in progress returns when it ends,
+// or, if delayed until a later query had started, when that one ends. A pulse
+// (set, then clear on failure) could leave a delayed waiter blocked indefinitely.
 static void EnsureDeviceGeometry(QC_EXTENSION* ext)
 {
     if (ext->GeometryState == 2 || (DiagnosticMode & 8) || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
-    if (InterlockedCompareExchange(&ext->GeometryState, 1, 0) != 0)
+    KIRQL irql;
+    KeAcquireSpinLock(&ext->QueueLock, &irql);
+    const LONG state = ext->GeometryState;
+    if (state == 0)
     {
-        // Another thread is querying; its result is needed here too.
+        ext->GeometryState = 1;
+        KeClearEvent(&ext->GeometryReady);
+    }
+    KeReleaseSpinLock(&ext->QueueLock, irql);
+    if (state == 2)
+        return;
+    if (state == 1)
+    {
         KeWaitForSingleObject(&ext->GeometryReady, Executive, KernelMode, FALSE, nullptr);
         return;
     }
@@ -904,11 +921,13 @@ static void EnsureDeviceGeometry(QC_EXTENSION* ext)
         }
     }
 #endif
+    // Ready only after the length, sector size and identity above are stored.
     // Retry on a later request if the length could not be read.
-    InterlockedExchange(&ext->GeometryState, InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0) > 0 ? 2 : 0);
+    const bool ready = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0) > 0;
+    KeAcquireSpinLock(&ext->QueueLock, &irql);
+    InterlockedExchange(&ext->GeometryState, ready ? 2 : 0);
     KeSetEvent(&ext->GeometryReady, IO_NO_INCREMENT, FALSE);
-    if (ext->GeometryState == 0)
-        KeClearEvent(&ext->GeometryReady);
+    KeReleaseSpinLock(&ext->QueueLock, irql);
 }
 
 // After the first query, re-reads the length: a management request reports the
