@@ -80,9 +80,10 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     public const int OrderedTrimWireSize = 1464;
     public const int OrderedFlushWireSize = 1488;
     public const int PageFileGrowthWireSize = 1536;
-    /// <summary>The newest version: the buffer callers offer, so the driver returns every known field.</summary>
     public const int SnapshotPreparationWireSize = 1560;
-    public const int CurrentWireSize = SnapshotPreparationWireSize;
+    /// <summary>The newest version: the buffer callers offer, so the driver returns every known field.</summary>
+    public const int PowerRequestWireSize = 1600;
+    public const int CurrentWireSize = PowerRequestWireSize;
     public CacheAttribution? Attribution { get; init; }
     public CacheUsagePaths? UsagePaths { get; init; }
     public CacheUsageActivities? UsageActivity { get; init; }
@@ -144,6 +145,9 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     public CachePageFileGrowth? PageFileGrowth { get; init; }
     /// <summary>V32 (plan 223): ordered Fast shadow-copy preparations that waited off the request worker.</summary>
     public CacheSnapshotPreparations? SnapshotPreparations { get; init; }
+    /// <summary>V33 (stabilization R3): device set-power requests the request worker sent down, including power-downs
+    /// whose drain failed; null on older drivers.</summary>
+    public CachePowerRequests? PowerRequests { get; init; }
     public static CacheDiagnostics Decode(ReadOnlySpan<byte> bytes)
     {
         var expectedVersion = bytes.Length switch
@@ -180,6 +184,7 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             OrderedFlushWireSize => 30u,
             PageFileGrowthWireSize => 31u,
             SnapshotPreparationWireSize => 32u,
+            PowerRequestWireSize => 33u,
             _ => 0u
         };
         if (expectedVersion == 0 || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != expectedVersion ||
@@ -440,6 +445,21 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             if (snapshotPreparations.Pending > snapshotPreparations.Offloaded || snapshotPreparations.Pending > 4)
                 throw new InvalidDataException("Inconsistent snapshot preparation counters.");
         }
+        CachePowerRequests? powerRequests = null;
+        if (bytes.Length >= PowerRequestWireSize)
+        {
+            var fields = new ulong[5];
+            for (var i = 0; i < fields.Length; ++i)
+                fields[i] = BinaryPrimitives.ReadUInt64LittleEndian(bytes[(SnapshotPreparationWireSize + 8 * i)..]);
+            powerRequests = new(fields[0], fields[1], fields[2], fields[3], fields[4]);
+            // One snapshot under the cache lock: each failure was first counted as a power barrier (V1 PowerBarriers),
+            // and the last request's fields are set with the count that includes it. Its state and status are 32 bits.
+            if (powerRequests.BarrierFailures > values[7] || powerRequests.LastState > uint.MaxValue ||
+                powerRequests.LastStatus > uint.MaxValue ||
+                (powerRequests.Forwarded == 0 && (powerRequests.LastState != 0 || powerRequests.LastStatus != 0 ||
+                                                  powerRequests.LastPowerDownTime != 0)))
+                throw new InvalidDataException("Inconsistent device power counters.");
+        }
         if (writeThroughGroups is { Available: > 1 })
             throw new InvalidDataException("Invalid write-through availability.");
         if (flushOrder is { Mode: > 2 } || flushOrder is { CurrentEpoch: 0 } or { DrainingEpoch: 0 } ||
@@ -480,7 +500,8 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             OrderedTrims = orderedTrims,
             OrderedFlushes = orderedFlushes,
             PageFileGrowth = pageFileGrowth,
-            SnapshotPreparations = snapshotPreparations
+            SnapshotPreparations = snapshotPreparations,
+            PowerRequests = powerRequests
         };
     }
 }
@@ -580,6 +601,15 @@ public sealed record CachePageFileGrowth(ulong PreparationsForwarded, ulong Noti
 /// those forwarded at once because no offload entry was free or the cache was paused or faulted; and those waiting now.
 /// Lifetime counts except Pending.</summary>
 public sealed record CacheSnapshotPreparations(ulong Offloaded, ulong Fallbacks, ulong Pending);
+/// <summary>V33 (stabilization R3): device set-power requests the request worker handled, on a routed volume not yet
+/// removed (an inactive volume passes them straight down uncounted). BarrierFailures: power-downs whose drain failed (a
+/// failed lower write or flush, a cache already faulted, or the volume gone) and that were still sent down; the cache then
+/// stays faulted with its unwritten data in RAM and does not resume at D0. Forwarded: requests sent down whose lower
+/// completion returned. LastState (1 = D0, 4 = D3) and LastStatus (the lower stack's NTSTATUS) describe the last of those;
+/// LastPowerDownTime is the last power-down from the start of its drain to its lower completion, in 100 ns units.
+/// Lifetime counts except the Last fields.</summary>
+public sealed record CachePowerRequests(ulong BarrierFailures, ulong Forwarded, ulong LastState, ulong LastStatus,
+    ulong LastPowerDownTime);
 /// <summary>V28. Presence is the loaded driver's system-volume ordering capability. Clears counts invalidations; since
 /// plan 220 an overlapping write or TRIM removes only its part of the set (a full clear only on lifecycle events or when a
 /// split does not fit). Last clear reason:

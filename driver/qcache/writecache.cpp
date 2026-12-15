@@ -4721,41 +4721,67 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
         auto status = QcCacheBarrier(c, TRUE, QcShutdownBarrier, irp);
         AcquireCache(c);
         c->Suspended = TRUE;
+        c->ResumeEnabled = FALSE; // No D0 re-enables the cache after shutdown, even after an earlier power-down (R3).
         Publish(c);
         ReleaseCache(c);
         return NT_SUCCESS(status) ? OriginalIo(c, irp) : status;
     }
     if (stack->MajorFunction == IRP_MJ_POWER)
     {
-        if (stack->Parameters.Power.State.DeviceState != PowerDeviceD0)
+        // Only device set-power requests reach the request worker; QcDispatch forwards every other power request.
+        const auto state = stack->Parameters.Power.State.DeviceState;
+        const auto start = KeQueryInterruptTime();
+        if (state != PowerDeviceD0)
         {
             AcquireCache(c);
             const bool resumeEnabled = c->Enabled != FALSE;
             ++c->Diagnostics.PowerBarriers;
             Publish(c);
             ReleaseCache(c);
-            auto status = QcCacheBarrier(c, TRUE, QcPowerBarrier, irp);
-            if (!NT_SUCCESS(status))
-                return status;
+            // Stabilization R3: the drain still comes first, since it is what makes the power-down safe, but its
+            // result never becomes the request's: function and filter drivers above the bus driver must not fail a
+            // device set-power request, so it is sent down below in every case. A failed drain (a failed lower write
+            // or flush, a cache already faulted, or the volume gone) has left the cache disabled and faulted with its
+            // unwritten data in RAM. A faulted cache starts no drain write or flush (drain writes already in flight
+            // finish on their own, and their data stays in RAM unless they succeed), and Suspended refuses Retry and
+            // Enable until D0, so the cache sends nothing more to the powered-down device; the fault stays until an
+            // explicit Retry after D0.
+            const auto drained = QcCacheBarrier(c, TRUE, QcPowerBarrier, irp);
             AcquireCache(c);
-            c->ResumeEnabled = resumeEnabled;
+            const auto retained = c->State.DirtyBytes;
+            if (!NT_SUCCESS(drained))
+                ++c->Diagnostics.PowerBarrierFailures;
+            // Whether D0 may enable the cache again: only after a complete drain. A further power-down before D0
+            // keeps what the first one recorded (that one already disabled the cache) unless its own drain failed.
+            c->ResumeEnabled = (c->Suspended ? c->ResumeEnabled != FALSE : resumeEnabled) && NT_SUCCESS(drained);
             c->Suspended = TRUE;
             Publish(c);
             ReleaseCache(c);
+            if (!NT_SUCCESS(drained))
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "QueueCache: the drain before a device power-down (state %d; 4 = D3) failed (0x%08X); %llu "
+                           "unwritten bytes stay in RAM, and the request is still sent down\n",
+                           static_cast<int>(state), drained, retained);
         }
+        // The lower stack completes it; its status, not the drain's, is the request's.
         auto status = OriginalIo(c, irp);
-        if (NT_SUCCESS(status) && stack->Parameters.Power.State.DeviceState == PowerDeviceD0)
+        AcquireCache(c);
+        ++c->Diagnostics.PowerRequestsForwarded;
+        c->Diagnostics.LastPowerState = static_cast<ULONG>(state);
+        c->Diagnostics.LastPowerStatus = static_cast<ULONG>(status);
+        if (state != PowerDeviceD0)
+            c->Diagnostics.LastPowerDownTime = KeQueryInterruptTime() - start;
+        if (NT_SUCCESS(status) && state == PowerDeviceD0)
         {
-            AcquireCache(c);
             c->Suspended = FALSE;
             if (QcResumeAfterPower(c->ResumeEnabled != FALSE, c->Capacity != 0,
                                    NT_SUCCESS(c->State.LastError), c->Gone != FALSE))
                 c->Enabled = TRUE;
             c->ResumeEnabled = FALSE;
             ++c->Generation;
-            Publish(c);
-            ReleaseCache(c);
         }
+        Publish(c);
+        ReleaseCache(c);
         return status;
     }
     if (QcTrackedUsageNotification(stack))

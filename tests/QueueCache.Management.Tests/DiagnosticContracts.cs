@@ -248,7 +248,7 @@ internal static class DiagnosticContracts
         Preparations(5, 1, 1);
         Check(CacheDiagnostics.Decode(preparationWire).SnapshotPreparations == new CacheSnapshotPreparations(5, 1, 1) &&
             CacheDiagnostics.Decode(preparationWire).PageFileGrowth == new CachePageFileGrowth(3, 4, 0x80000005, 6, 1, 2) &&
-            CacheDiagnostics.CurrentWireSize == CacheDiagnostics.SnapshotPreparationWireSize, "V32 snapshot preparation field offsets");
+            CacheDiagnostics.Decode(preparationWire).PowerRequests is null, "V32 snapshot preparation field offsets; no device power counters");
         var preparationVersion = (byte[])preparationWire.Clone();
         BinaryPrimitives.WriteUInt32LittleEndian(preparationVersion, 31);
         Reject(() => CacheDiagnostics.Decode(preparationVersion));
@@ -256,6 +256,41 @@ internal static class DiagnosticContracts
         {
             Preparations(offloaded, 0, pending);
             Reject(() => CacheDiagnostics.Decode(preparationWire));
+        }
+        // V33 (stabilization R3) appends the device set-power requests the request worker sent down, including
+        // power-downs whose drain failed (forwarded anyway), and the last one's state, lower status and time.
+        Preparations(5, 1, 1);
+        var powerWire = new byte[CacheDiagnostics.PowerRequestWireSize];
+        preparationWire.CopyTo(powerWire, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(powerWire, 33);
+        BinaryPrimitives.WriteUInt32LittleEndian(powerWire.AsSpan(4), (uint)powerWire.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(powerWire.AsSpan(8 + 7 * 8), 3); // V1 PowerBarriers
+        void Power(params ulong[] values)
+        {
+            for (var i = 0; i < values.Length; ++i)
+                BinaryPrimitives.WriteUInt64LittleEndian(powerWire.AsSpan(CacheDiagnostics.SnapshotPreparationWireSize + 8 * i), values[i]);
+        }
+        Power(2, 5, 4, 0, 1_234_567);
+        var power = CacheDiagnostics.Decode(powerWire);
+        Check(power.PowerRequests == new CachePowerRequests(2, 5, 4, 0, 1_234_567) && power.PowerBarriers == 3 &&
+            power.SnapshotPreparations == new CacheSnapshotPreparations(5, 1, 1) &&
+            CacheDiagnostics.CurrentWireSize == CacheDiagnostics.PowerRequestWireSize, "V33 device power field offsets");
+        Power(0, 1, 1, 0xC000000E, 0);
+        Check(CacheDiagnostics.Decode(powerWire).PowerRequests == new CachePowerRequests(0, 1, 1, 0xC000000E, 0),
+            "V33 reports a failed lower power-up status as 32 bits");
+        Power(0, 0, 0, 0, 0);
+        Check(CacheDiagnostics.Decode(powerWire).PowerRequests == new CachePowerRequests(0, 0, 0, 0, 0),
+            "V33 before any device power request");
+        var powerVersion = (byte[])powerWire.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(powerVersion, 32);
+        Reject(() => CacheDiagnostics.Decode(powerVersion));
+        // More failures than power barriers, a state or status wider than 32 bits, or last-request fields without a
+        // forwarded request.
+        foreach (var values in new ulong[][] { [4, 5, 4, 0, 1], [0, 1, 1UL << 32, 0, 1], [0, 1, 4, 1UL << 32, 1],
+                     [0, 0, 4, 0, 0], [0, 0, 0, 0xC0000185, 0], [0, 0, 0, 0, 9] })
+        {
+            Power(values);
+            Reject(() => CacheDiagnostics.Decode(powerWire));
         }
         var seedWire = SpecialRangeMap.Encode([new DiskRange(4096, 8192)], SpecialRangeKind.SafePaging);
         Check(BinaryPrimitives.ReadUInt32LittleEndian(seedWire.AsSpan(12)) == 3 && seedWire.Length == 40,

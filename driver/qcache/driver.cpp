@@ -297,6 +297,13 @@ static bool HasUsageReservation(PIRP irp)
     return QcTrackedUsageNotification(stack) && stack->Parameters.UsageNotification.InPath &&
            irp->Tail.Overlay.DriverContext[2] == reinterpret_cast<PVOID>(UsageReservationMarker);
 }
+// Stabilization R3: function and filter drivers above the bus driver must not fail a device set-power request; each
+// sends it down. A routed volume's goes to the request worker, which drains the cache first (Process).
+static bool DeviceSetPower(PIO_STACK_LOCATION stack)
+{
+    return stack->MajorFunction == IRP_MJ_POWER && stack->MinorFunction == IRP_MN_SET_POWER &&
+           stack->Parameters.Power.Type == DevicePowerState;
+}
 #endif
 
 static QC_EXTENSION* QueueOwner(PIO_CSQ csq)
@@ -824,6 +831,10 @@ static NTSTATUS QueueRequest(QC_EXTENSION* ext, PIRP irp)
             KeSetEvent(&ext->WorkAvailable, IO_NO_INCREMENT, FALSE);
             KeReleaseSpinLock(&ext->QueueLock, irql);
         }
+        // R3: removal has begun, but a device set-power request is still sent down rather than failed. Its own
+        // remove lock (QcDispatch) keeps the lower device attached until QcCompletion releases it.
+        if (DeviceSetPower(stack))
+            return Forward(ext, irp);
 #endif
         IoReleaseRemoveLock(&ext->RemoveLock, irp);
         return Complete(irp, admission);
@@ -848,9 +859,16 @@ static NTSTATUS QueueRequest(QC_EXTENSION* ext, PIRP irp)
             QcCacheRecordUsageCompletion(&ext->Cache, usageType, usageInPath, status);
         if (usageReservation)
             QcCacheRecordUsage(&ext->Cache, usageType, FALSE);
+        // R3: QueueInsert refused it because removal has begun (Closing); the queue never owned it. A device set-power
+        // request is sent down instead of failed, already marked pending; QcCompletion releases its remove lock.
+        if (DeviceSetPower(stack))
+            Forward(ext, irp);
+        else
 #endif
-        IoReleaseRemoveLock(&ext->RemoveLock, irp);
-        Complete(irp, status);
+        {
+            IoReleaseRemoveLock(&ext->RemoveLock, irp);
+            Complete(irp, status);
+        }
     }
     IoReleaseRemoveLock(&ext->RemoveLock, &submissionTag);
     // Pending was marked even if insertion rejected or cancellation completed inline.
@@ -1223,6 +1241,7 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
             QC_DIAGNOSTICS diagnostics;
             QcCacheDiagnostics(&ext->Cache, &diagnostics);
             auto returned = outputLength >= sizeof(diagnostics) ? sizeof(diagnostics) :
+                outputLength >= QcDiagnosticsV32Size ? QcDiagnosticsV32Size :
                 outputLength >= QcDiagnosticsV31Size ? QcDiagnosticsV31Size :
                 outputLength >= QcDiagnosticsV30Size ? QcDiagnosticsV30Size :
                 outputLength >= QcDiagnosticsV29Size ? QcDiagnosticsV29Size :
@@ -1267,7 +1286,8 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
                 returned == QcDiagnosticsV24Size ? 24 : returned == QcDiagnosticsV25Size ? 25 :
                 returned == QcDiagnosticsV26Size ? 26 : returned == QcDiagnosticsV27Size ? 27 :
                 returned == QcDiagnosticsV28Size ? 28 : returned == QcDiagnosticsV29Size ? 29 :
-                returned == QcDiagnosticsV30Size ? 30 : returned == QcDiagnosticsV31Size ? 31 : 32;
+                returned == QcDiagnosticsV30Size ? 30 : returned == QcDiagnosticsV31Size ? 31 :
+                returned == QcDiagnosticsV32Size ? 32 : 33;
             diagnostics.Size = static_cast<ULONG>(returned);
             RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &diagnostics, returned);
             IoReleaseRemoveLock(&ext->RemoveLock, irp);
@@ -1560,9 +1580,8 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
         }
     }
 #if QCACHE_CACHE_DRIVER
-    if (stack->MajorFunction == IRP_MJ_SHUTDOWN ||
-        (stack->MajorFunction == IRP_MJ_POWER && stack->MinorFunction == IRP_MN_SET_POWER &&
-         stack->Parameters.Power.Type == DevicePowerState))
+    // Routed: the worker drains before a device power-down, then always sends it down (R3).
+    if (stack->MajorFunction == IRP_MJ_SHUTDOWN || DeviceSetPower(stack))
         return QueueRequest(ext, irp);
 #endif
     if (stack->MajorFunction == IRP_MJ_READ || stack->MajorFunction == IRP_MJ_WRITE ||

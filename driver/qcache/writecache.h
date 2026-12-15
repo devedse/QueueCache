@@ -208,6 +208,12 @@ struct QC_DIAGNOSTICS
     // groups before them on an offload thread and then continued to volsnap, those forwarded at once instead (no
     // free offload entry or thread, a paused or faulted cache), and those waiting now.
     ULONGLONG SnapshotPreparationsOffloaded, SnapshotPreparationFallbacks, SnapshotPreparationsPending;
+    // V33 (stabilization R3): device set-power requests the request worker handled (a routed volume not yet removed).
+    // Power-downs whose drain failed (a failed lower write or flush, a cache already faulted, or the volume went away)
+    // and that were still sent down; requests sent down whose lower completion returned; the device state (1 = D0,
+    // 4 = D3) and lower completion status (32 bits) of the last of those; and the time of the last power-down from the
+    // start of its drain to its lower completion, in 100 ns units.
+    ULONGLONG PowerBarrierFailures, PowerRequestsForwarded, LastPowerState, LastPowerStatus, LastPowerDownTime;
 };
 static constexpr ULONG QcDiagnosticsV1Size = 80;
 static constexpr ULONG QcDiagnosticsV2Size = 216;
@@ -240,7 +246,9 @@ static constexpr ULONG QcDiagnosticsV28Size = 1416;
 static constexpr ULONG QcDiagnosticsV29Size = 1464;
 static constexpr ULONG QcDiagnosticsV30Size = 1488;
 static constexpr ULONG QcDiagnosticsV31Size = 1536;
-static_assert(sizeof(QC_DIAGNOSTICS) == 1560);
+static constexpr ULONG QcDiagnosticsV32Size = 1560;
+static_assert(sizeof(QC_DIAGNOSTICS) == 1600);
+static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PowerBarrierFailures) == QcDiagnosticsV32Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, SnapshotPreparationsOffloaded) == QcDiagnosticsV31Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, CriticalIoPreparations) == QcDiagnosticsV30Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, OrderedFlushesOffloaded) == QcDiagnosticsV29Size);

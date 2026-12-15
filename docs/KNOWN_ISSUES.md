@@ -45,6 +45,7 @@ still to do. Open items link to their details.
 | [Found by review: when a settings change (Apply, Pause, Resume, the app's Cache settings, a saved profile at startup) could not empty the cache first, the error said its settings were unchanged without asking the driver, although the driver disables the cache before it drains: a failed drain write left it disabled and faulted with writes still in RAM, and a failed disk flush left it disabled and faulted](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | The build after 0.4.932.1: after any failure the same cache is read back under the same configuration lock and the error says whether it is confirmed unchanged, confirmed restored, changed (with its state, the bytes still in RAM and how to recover) or unknown; the app shows the same and never a paused cache with writes in RAM as idle (stabilization R6). Host tests only; not yet run against the driver |
 | [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Host model checks only; not yet built by CI or run on the VM |
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). Host model checks only; not yet built by CI or run on the VM |
+| [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; not yet built by CI, and the test VM has no known way to power down a volume's device (R10) |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -701,8 +702,11 @@ cache or a disk.
   booted from iSCSI, 0.4.784.1, 2026-10-22). Five `managed-lifecycle` fixtures kept
   their creations, states and bytes. A Fast cache holding 512 MiB of unwritten data
   kept it through 3 minutes of sleep, wrote it out on flush and read back correctly
-  from the disk. Hibernate and Fast Startup could not run on that PC: its iSCSI boot
-  has no crash-dump driver (`volmgr` 45/46), and hibernation writes through that driver.
+  from the disk; so its volume probably got no device power-down, and which volumes get
+  one is open (stabilization R10;
+  [device power requests](#a-failed-drain-no-longer-fails-a-device-power-request)).
+  Hibernate and Fast Startup could not run on that PC: its iSCSI boot has no crash-dump
+  driver (`volmgr` 45/46), and hibernation writes through that driver.
 - **System disk:** a saved C: profile with a fixed pagefile passed restart soaks
   (paging I/O bypasses the RAM cache). A bug check with a saved Fast 1 GiB C: profile
   (0.4.810.1, raised from user mode) wrote its kernel dump (3.9 GiB, through a
@@ -1221,6 +1225,117 @@ work on C: and on Q:. Then:
    after boot, so it reaches runtime attaches, not the boot volume): the system stays
    up, the VHDX volume mounts every time with or without the filter, and the driver's
    current pool allocations in `verifier /query` do not grow over the cycles.
+
+### A failed drain no longer fails a device power request
+
+Found by review (stabilization R3); inferred from the code, never observed. A volume's
+power policy owner asks its device to change power state with `IRP_MN_SET_POWER`.
+[Microsoft's contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mn-set-power):
+function and filter drivers above the bus driver must not fail a request to set a device
+power state, and each driver passes every power request down. On a volume whose
+requests go through the request worker (an active cache, or one that is faulted,
+suspended or holds unwritten data), the worker first drains the cache before a
+power-down (any state below D0): it disables the cache, writes out its data and flushes
+the disk (`QcCacheBarrier`). Up to 0.4.932.1, if that failed (a drain write or the flush
+failed, the cache was already faulted, which fails the drain at once, or the volume was
+being removed), the worker completed the power request with the drain's error and never
+sent it to the volume's lower drivers. Two smaller cases: while the volume was being
+removed, a device power request the request queue refused was failed with
+`STATUS_DELETE_PENDING`; and a second power-down before D0 (D2, then D3) recorded the
+already disabled cache, so D0 did not re-enable a healthy one, while a D0 after a
+power-down and then a shutdown request re-enabled the cache after shutdown.
+
+**Fix (the build after 0.4.932.1):**
+
+- The drain is still attempted before every power-down, and a successful one behaves
+  as before: the cache is disabled, empty and suspended, the request goes down, and a
+  successful D0 enables it again if it was enabled.
+- The power request now always goes down, once, and completes with the lower drivers'
+  status, whatever the drain's result. After a failed drain the cache stays disabled and
+  faulted (its error in the state, counted once in Errors) with its unwritten data in
+  RAM, and is suspended. A faulted cache starts no drain write or flush, and a suspended
+  one refuses Retry and Enable until D0, so it sends nothing more to the powered-down
+  device; drain writes already in flight when the drain failed finish, and their data
+  stays in RAM unless they succeed.
+- D0 does not enable it again: only a power-down whose drain completed lets D0 restore
+  the cache. The fault stays until an explicit Retry (`qcache policy retry`, or Retry in
+  the app); `qcache policy flush` then writes the data out and flushes the disk, and
+  Enable resumes the cache. A failed write and a failed disk flush are both faults: after
+  a failed flush nothing may be left to write, but the data is not known to be on the
+  disk until a later flush succeeds.
+- A further power-down before D0 keeps what the first one recorded, unless its own drain
+  fails, and no D0 enables the cache again after a shutdown request.
+- During removal, a device power request the request queue refuses is sent down; its
+  own remove lock keeps the lower device attached until it completes.
+- Diagnostics V33 (`PowerRequests` in `qcache policy diagnostics`): power-downs whose
+  drain failed and that were still sent down, device power requests sent down by the
+  request worker, the last one's state (1 = D0, 4 = D3) and lower status, and the last
+  power-down's time from the start of its drain to its lower completion. Each failed
+  drain also logs a kernel debug message (`DbgPrintEx`) with its status and the bytes
+  kept in RAM.
+
+Not changed: other power requests (system power, queries, wait-wake) were and are passed
+straight down. A volume whose requests do not go through the request worker (no cache,
+or a paused cache with nothing to write) passes device power requests straight down
+without a drain, as before, and they are not counted. A request that arrives after
+removal has closed the remove lock is still completed with `STATUS_DELETE_PENDING`: the
+filter is being deleted and its lower device may already be detached. `IRP_MJ_SHUTDOWN`
+is not a power request; it reaches this device only because the filter registered for it
+([Microsoft's contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/irp-mj-shutdown)
+neither requires passing it on nor forbids failing it), so after a failed shutdown drain
+it is still completed with the drain's error and the cache is suspended.
+
+**Verification gap:** host checks only. A host model (kept outside the repository)
+compiled the exact text of `Process`'s shutdown and device power branches and of
+`QueueRequest` with g++ against stub WDK calls. The power branch ran healthy D3 and D0;
+a failed drain write, a failed flush, removal during the drain and a cache already
+faulted before D3; D2 then D3, healthy and with a failed second drain; D3, shutdown and
+D0, with and without another D3 before D0; a failed power-up; and a cache never enabled:
+every request was sent down once and completed with the lower status, the fault and
+unwritten bytes stayed, D0 resumed only after a complete drain, Retry's condition
+refused it until D0, and the cache lock stayed balanced. The same model run on the
+0.4.932.1 text sent none of the five failed-drain requests down and re-enabled the cache
+at the D0 right after shutdown. `QueueRequest` ran a device power request queued,
+refused by a closed remove lock and refused by the closing queue, and a read and a
+shutdown request refused: one owner each, power requests sent down, remove locks
+balanced; the 0.4.932.1 text failed both refused power requests. Four mutations of the
+new code (resume after a failed drain, the second power-down's state, forwarding only a
+healthy cache, keeping the resume at shutdown) each failed it. The management tests
+check the V33 decoder. The Windows build (warnings as errors) has not compiled it, and
+no device power request has reached the filter on the VM or a PC.
+
+No known trigger on the test VM: its firmware hides S4 (Proxmox's default), only the
+host's root account can change that, and S3 is probably hidden too (`powercfg /a`
+tells). Even sleep may not send a device power request to a volume: in the one S3 test
+on a real PC (0.4.784.1) a Fast cache kept 512 MiB unwritten through sleep, which a
+device power-down would have written out. No lab command powers down one volume's device; adding one (for
+example a lab control asking the volume's own stack for D3 and then D0 with
+`PoRequestPowerIrp`) is new runner work under R10, after checking that the volume's power
+policy owner tolerates it. Where `powercfg /a` offers Standby (S3), on a disposable lab
+volume with a Fast cache whose drain is Deferred with a long age limit, so written data
+stays in RAM, and `qcache lab-fault <volume> 0` after each case:
+
+1. Write a known pattern, read `qcache policy diagnostics` and the state, sleep
+   (`pwrtest /sleep /c:1 /s:3`, or `rundll32 powrprof.dll,SetSuspendState 0,1,0` with
+   hibernation off) and wake. If `PowerRequests.Forwarded` did not grow, the volume got no
+   device power request: record that for R10; nothing below can run there. Otherwise
+   (healthy control) Forwarded grew by two with `LastState` 1 and `LastStatus` 0,
+   `PowerBarriers` by one, `BarrierFailures` by none, the data was written (lower write
+   and flush attempts counted, nothing unwritten) and the cache is enabled again.
+2. Failed write: write the pattern, `qcache lab-fault <volume> 1` (the next drain write
+   fails without reaching the disk), sleep and wake. The machine sleeps and wakes without a
+   hang; Forwarded grew by two with `LastStatus` 0, `BarrierFailures` by one, and the
+   debug message (WinDbg, or DebugView capturing kernel output) names the bytes kept; the
+   cache is faulted (0xC0000185), not enabled, with the unwritten bytes still in RAM.
+   Retry, then `qcache policy flush`: the bytes are written and read back equal, also
+   after `qcache policy disable`; then Enable works.
+   Repeat with lab fault 4 (the write reaches the disk and is reported failed).
+3. Failed flush: write the pattern, `qcache lab-fault <volume> 3` (the next barrier flush
+   reports failure without being sent; a Fast cache's application flushes do not use the
+   barrier, so nothing else takes it first), sleep and wake: as in 2, with nothing left
+   unwritten; after Retry, `qcache policy flush` counts one more lower flush and succeeds.
+4. Already faulted: arm lab fault 1 and let `qcache policy flush` fail before sleeping:
+   the power-down counts a failed drain with no new lower write, and recovery is as in 2.
 
 ## Verification record
 

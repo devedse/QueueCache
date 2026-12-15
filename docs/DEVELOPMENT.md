@@ -100,6 +100,13 @@ drain settings. Background age starts scheduling and is not a durability deadlin
 Explicit QueueCache flush, Pause, Remove and lifecycle boundaries still drain.
 Capacity exhaustion still applies backpressure.
 
+A device power-down drains first, like shutdown, but the filter never fails Windows'
+device power request (stabilization R3): the request worker sends it down once whatever
+the drain's result, and the lower drivers' status is the request's. A failed drain leaves
+the cache disabled, faulted and suspended with its unwritten data in RAM; D0 resumes a
+cache only after a complete drain, and explicit Retry recovers it. Diagnostics V33 counts
+those failed drains and the device power requests sent down.
+
 While an explicit flush drains a healthy enabled Fast cache, independent reads
 may pass queued application flushes. Those flushes remain queued and cannot finish
 early. Read selection still checks every older write for overlap and stops at
