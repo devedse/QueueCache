@@ -26,7 +26,7 @@ Contents: [Decisions](#current-decisions-and-when-to-repeat-tests) ·
 | Changed-region image checkpoints (#28) | Keep eligible older-candidate reuse with full read-back and safe full-save fallback. A small change to half-filled 1 GiB images saved **21–22% elapsed time** in the short plan-182 observation. **Mostly empty images have no consistent time gain** in plans 180/181. Protect current/original images and explicit exports. [Evidence](#checkpoint-reuse-28). | Changes to payload mapping, source hashing, verification, candidate ownership or host storage, or a materially different image size/occupancy. These are single observations; logical-byte reduction alone does not establish physical I/O or general speed gains. |
 | Asynchronous split RAM-disk reads | **Accepted, default adaptive** (1M Q8T1 +79.84%; Q1 and four readers unchanged). | Changes to provider workers, the Direct read path or chunking; a `ram-read-async` or `ram-read-async-lifecycle` regression. |
 | Cached read-hit bookkeeping (copy flag 4) | **Accepted, default on** (1M Q8T1 +7.92%, Q1T1 +4.52%, four readers +3.46%). | Changes to the read-hit path, pinning, recency lists or the slot index; a `cache-read-bookkeeping` regression. |
-| [Interleaved 4 KiB fills](#resident-locality-226) | Keep the default allocator. At about 83% in order, resident reads and rewrites lost throughput in all pairs. The size of the loss varied widely. The [four-cursor experiment](#placement-227) is off by default. | Require the same-driver comparison with identical input order, including initial fill costs and ordered and shuffled controls. |
+| [Interleaved 4 KiB fills](#resident-locality-226) | Keep the default allocator. [Four cursors](#placement-227) improved order from 83% to 99.7%, but missed the read target and lost 7.1% on already ordered reads. | Reopen for a representative input trace or a concrete explanation for the control losses. Require paired fill and hit measurements. |
 | Large RAM-disk writes | **No speedup available on this VM**: four writers ≤ +5% over one; queued writes already exceed user-mode copy rates into cold memory. Split writes (September) and streaming stores (plan 120) both rejected. | Different hardware with a measured gap between `ram-write-reference` disk writes and its memory-copy rows. |
 | Inline split RAM-disk reads | Retained for queue depth 1, several submitters, paging and synchronous callers. | As above. |
 | Shared whole-read queue (and the two earlier whole-read offloads) | Removed: each gave a whole 1 MiB read to one worker. | Not as such. |
@@ -152,9 +152,60 @@ and at eight from 83.13% to 83.33%. The checks also exercised allocation
 and reuse in one, two and seven chunks and reset to a smaller cache.
 
 The host loop excludes Windows I/O, locking, index updates and payload
-copies. It shows an added selection cost. It cannot establish a net speedup
-or predict performance from a game's memory map. Windows driver measurements
-and byte checks under Driver Verifier are still outstanding.
+copies. The paired Windows test below includes those costs.
+
+#### Paired Windows measurements
+
+Windows VM, spare NTFS Q:, 0.4.930.1 driver from `85f18e5`. Verified loaded
+SHA-256 hashes for the filter (`3F9EFCFA…9174DF6A`) and RAM disk
+(`C116BF64…B6309061`). Under Driver Verifier (0x209bb), both
+`cache-placement-check` cases passed with the hint on. They covered 128
+pairs of neighboring sector writes with guard bytes, ten partial-read checks
+and twelve rounds of concurrent cold or partial misses.
+Run `QueueCache-Verify-20261215-102342-8dad9ef0deb249e182d48d87effc7eac`.
+
+For timing, Verifier and driver timing were off. The local Windows CLI
+contained the preparation fix in `dac9fd7` (qcache.exe SHA-256
+`818AD95E…7BCE622E`, QueueCache.Developer.dll `30888BA6…9179283E`).
+Two earlier runs hit the empty-cache guard and two lacked RAM headroom
+during configuration. All four are excluded. The test kept the original
+512 MiB Fast budget with deferred write-out and the same 256 MiB file.
+Each arm issued the same 65,536 synchronous 4 KiB writes for its workload.
+DiskSpd 2.2 ran at normal priority with one thread, queue depth eight and
+five seconds per window. Repetition two reversed both arm and workload order.
+
+| Workload | Median MiB/s off → on | Change by pair (%) | Median fill ms off → on | Fill change by pair (%) |
+|---|---:|---|---:|---|
+| Interleaved, 1 MiB reads | 22,639 → 25,954 (+14.6%) | −10.0, +55.6, +14.6 | 265 → 249 (−5.9%) | −46.8, −0.7, −5.9 |
+| Interleaved, 1 MiB rewrites | 17,380 → 18,956 (+9.1%) | +9.1, +6.7, +3.7 | 258 → 293 (+13.5%) | +2.7, +34.0, +17.7 |
+| Sequential, 1 MiB reads | 26,747 → 24,847 (−7.1%) | −10.2, −2.3, −2.6 | 293 → 280 (−4.3%) | +15.6, −21.2, −4.3 |
+| Shuffled, 4 KiB random reads | 1,224 → 1,127 (−7.9%) | −11.1, −3.2, +39.3 | 323 → 300 (−7.1%) | −16.1, +8.7, −7.1 |
+
+**Keep the product allocator.** Interleaved maps went from 82.93–83.05%
+to 99.66–99.70% in order. The primary read target failed because one pair
+regressed and the ranges overlapped (18,923–28,120 versus 25,304–29,451
+MiB/s). Median read p99 improved from 0.783 to 0.639 ms. All three rewrites
+improved, but their ranges also overlapped.
+
+Two controls warrant caution.
+
+- Already ordered reads lost throughput in every pair. Median p99 rose from
+  0.674 to 0.751 ms and all six windows used 95–99% guest CPU. Both modes
+  were over 99.98% ordered. These reads had no misses or evictions and the
+  cursor search only runs on allocation. This test cannot attribute the loss
+  to search time.
+- Filling before rewrites took longer in every pair. The identical fill
+  before reads went the other way in every pair. The first read pair took
+  2,234 and 1,189 ms to fill, compared with 246–346 ms for the other
+  interleaved fills. Keep all samples. The test shows no consistent cost
+  per write across the six pairs.
+
+Run `QueueCache-Verify-20261215-104822-eca1d24b7397444a90986100e46a4e20`,
+24/24 in 9m01s. All 24 byte comparisons passed. No lower read, write or
+flush attempts during fill, readback or scoring. Maximum telemetry gap
+0.214 s. Cleanup restored flags 15 and left write ordering off. These
+are resident synthetic workloads. The map alone cannot predict a game’s
+load time or performance over a VPN.
 
 <a id="resident-locality-226"></a>
 ### Resident reads and rewrites after interleaved fills (December 14, plan 226)
