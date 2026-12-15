@@ -3,7 +3,9 @@
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][version]$Version,
-    [Parameter(Mandatory)][ValidateSet('Debug', 'Release')][string]$Configuration
+    [Parameter(Mandatory)][ValidateSet('Debug', 'Release')][string]$Configuration,
+    # Stabilization R12: every driver must be this variant. Only Distribution makes the attestation CAB.
+    [Parameter(Mandatory)][ValidateSet('Lab', 'Distribution')][string]$Variant
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -11,8 +13,11 @@ $wdk = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c"
 $kit = '10.0.28000.0'
 $targets = '10_GE_X64,10_25H2_X64'
 $date = [DateTime]::UtcNow.ToString('MM/dd/yyyy', [cultureinfo]::InvariantCulture)
-$work = Join-Path $root "artifacts/driver-packages/$([guid]::NewGuid().ToString('N'))"
+$work = Join-Path $root "artifacts/driver-packages/$Variant-$([guid]::NewGuid().ToString('N'))"
 $drivers = @{ qcachelab = 'driver'; qcramdisk = 'ramdisk' }
+# One variant for the whole set, read from the binaries themselves before anything is stamped or packed.
+& "$PSScriptRoot/Test-DriverVariant.ps1" -Variant $Variant -Driver @($drivers.Keys | Sort-Object | ForEach-Object {
+        Join-Path $PackageDirectory "$($drivers[$_])/$_.sys" })
 
 # Build a separate, unsigned tree. In particular, never put the primitive
 # filter INF or a pre-signing catalog into the lab installer.
@@ -54,7 +59,9 @@ foreach ($name in $drivers.Keys)
 
 # The lab signs the RAM disk SYS and regenerates its CAT over the signed file.
 Copy-Item "$work/qcramdisk/qcramdisk.inf" "$PackageDirectory/ramdisk"
-if ($Configuration -eq 'Release')
+# The attestation CAB goes to external signing, so it is made from Distribution drivers only (R12). Its
+# manifest beside it records the variant and every hash; build/Test-DriverCab.ps1 checks both.
+if ($Configuration -eq 'Release' -and $Variant -eq 'Distribution')
 {
     Push-Location $work
     try
@@ -63,7 +70,19 @@ if ($Configuration -eq 'Release')
         if ($LASTEXITCODE) { throw "MakeCab failed ($LASTEXITCODE)" }
         $cab = "QueueCache-$Version-x64-attestation-unsigned.cab"
         Move-Item 'output/Drivers.cab' $cab
-        Write-Host "Unsigned attestation CAB for external signing: $work/$cab"
+        $commit = & git -C $root rev-parse HEAD
+        if ($LASTEXITCODE) { throw 'Cannot determine source commit.' }
+        $files = foreach ($name in @($drivers.Keys | Sort-Object))
+        {
+            foreach ($extension in 'sys', 'pdb', 'inf', 'cat')
+            {
+                [ordered]@{ path = "$name/$name.$extension"; sha256 = (Get-FileHash "$name/$name.$extension" -Algorithm SHA256).Hash }
+            }
+        }
+        [ordered]@{ cab = $cab; cabSha256 = (Get-FileHash $cab -Algorithm SHA256).Hash; variant = $Variant;
+            version = $Version.ToString(); configuration = $Configuration; commit = $commit; files = @($files)
+        } | ConvertTo-Json -Depth 4 | Set-Content ([IO.Path]::ChangeExtension($cab, '.json')) -Encoding utf8
+        Write-Host "Unsigned attestation CAB of Distribution drivers for external signing: $work/$cab"
     }
     finally
     {

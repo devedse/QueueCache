@@ -36,12 +36,15 @@ public sealed class WindowsRamDisk : IDisposable
     /// <summary>Native proof of request-local developer failures; no persistent fault setting.</summary>
     public RamDiskAllocationFailureProof AllocationFailureProof()
     { var capabilities = Capabilities(); return new(capabilities.BootEpoch, capabilities.ResourceId, capabilities.WriteGeneration, capabilities.Transfers); }
-    /// <summary>Only the named new creation fails, after actual allocated slabs; existing resources are untouched.</summary>
+    /// <summary>Only the named new creation fails, after actual allocated slabs; existing resources are untouched.
+    /// Lab builds only: a Distribution provider refuses it as unsupported, which no earlier provider does (R12).</summary>
     public void CreateWithAllocationFailure(Guid resource, ulong capacity, uint sector, uint afterSlabs)
     {
         var wire = RamDiskSnapshot.Request(RamDiskAction.DeveloperCreateAllocationFailure, resource: resource,
             capacity: capacity, sector: sector, offset: afterSlabs);
-        Call(wire, wire.Length, wire.Length);
+        try { Call(wire, wire.Length, wire.Length); }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == LabControls.NotSupportedError)
+        { throw new LabControlsUnavailableException("the RAM disk allocation-failure simulation", ex); }
         throw new IOException("The requested native allocation failure unexpectedly succeeded.");
     }
     /// <summary>Authoritative qcache cold/hybrid startup epoch; sleep/hibernate and service restarts do not advance it.</summary>

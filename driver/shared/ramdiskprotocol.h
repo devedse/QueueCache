@@ -19,6 +19,9 @@ enum QC_RAM_ACTION : ULONG
     QcRamPhysicalMap,
     // Request-local test: Offset is the physical slab count after which this NEW creation fails.
     // No hook survives the request; no existing disk is targeted. Same administrator authorization as Create.
+    // Lab builds only (stabilization R12): a Distribution build refuses it with STATUS_NOT_SUPPORTED, which no
+    // earlier provider returns for it; that refusal is how management tells the variant (no Capabilities flag,
+    // because older management rejects a reply with an unknown one).
     QcRamDeveloperCreateAllocationFailure = 0x100,
     // Versioned per-resource research payload; no existing reply/flag changes.
     QcRamCoordination = 0x101,

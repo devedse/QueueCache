@@ -177,6 +177,12 @@ void ServiceRequest(PVOID extension, PVOID requestIrp)
             }
             if (command.Action == QcRamStartupSession) status = StartupSession(&reply->Epoch, &reply->Generation);
         }
+#if !QCACHE_LAB_CONTROLS
+        // Stabilization R12: a Distribution build has no failure simulation. Refused before anything is allocated or
+        // counted (the Capabilities proof fields stay zero); the action number stays reserved. Only this reply tells
+        // the variant: a new Capabilities flag would fail older management's strict decode (see ramdiskprotocol.h).
+        else if (command.Action == QcRamDeveloperCreateAllocationFailure) status = STATUS_NOT_SUPPORTED;
+#endif
         else if (command.Action == QcRamCreate || command.Action == QcRamDeveloperCreateAllocationFailure)
         {
             ULONG slot = QcRamMaxDisks; bool duplicate = false;

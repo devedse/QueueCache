@@ -40,6 +40,8 @@ internal static class LegacyCommands
         Unsafe-defer acknowledges OS flush/write-through before persistence. Manual flush/disable still drain.
         Policy changes require disabled/clean state; selected policy lasts until changed or reboot.
         Lab delay/fault commands are synthetic diagnostic hooks, not normal tuning controls.
+        Delays, faults, the TRIM hold (lab-trim-mode 4) and lab-flush-order 2 need a Lab build of the driver;
+        a Distribution build refuses them (clearing a delay or fault with 0 succeeds, as nothing can be set).
         """);
             return 0;
         }
@@ -165,6 +167,13 @@ internal static class LegacyCommands
             return 2;
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
+        // Stabilization R12: a Distribution build of the driver refused a lab hook. Before the generic handlers: this is
+        // not an absent filter, which ERROR_NOT_SUPPORTED otherwise means here.
+        catch (LabControlsUnavailableException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 1;
+        }
         // Distinct exit code: the volume's stack has no QueueCache filter (not loaded yet), so it has no cache.
         catch (Win32Exception ex) when (ex.NativeErrorCode is 1 or 50)
         {

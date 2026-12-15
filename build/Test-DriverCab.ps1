@@ -4,6 +4,20 @@ param([Parameter(Mandatory)][string]$Cab)
 $ErrorActionPreference = 'Stop'
 $file = Get-Item -LiteralPath $Cab
 $work = $file.DirectoryName
+# Stabilization R12: the submission CAB holds Distribution drivers only. Its manifest (written beside it by
+# build/Build-DriverPackages.ps1) must name this CAB, its hash and the Distribution variant, before anything is
+# extracted; the drivers' own version resources are checked after extraction.
+$manifestPath = [IO.Path]::ChangeExtension($file.FullName, '.json')
+if (-not (Test-Path -LiteralPath $manifestPath)) { throw "Missing CAB manifest $manifestPath" }
+$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+if ($manifest.variant -cne 'Distribution')
+{
+    throw "The submission CAB must hold Distribution drivers; its manifest records variant '$($manifest.variant)'."
+}
+if ($manifest.cab -ne $file.Name -or $manifest.cabSha256 -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)
+{
+    throw "CAB manifest $manifestPath does not describe $($file.Name)."
+}
 $unpacked = Join-Path $work "check-$([guid]::NewGuid().ToString('N'))"
 # Use an independent reader on the CI runner and keep the directory structure.
 & 7z.exe x $file.FullName "-o$unpacked"
@@ -15,12 +29,19 @@ foreach ($name in 'qcachelab', 'qcramdisk')
     foreach ($extension in 'sys', 'pdb', 'inf', 'cat')
     {
         $path = "$name/$name.$extension"
-        if ((Get-FileHash "$work/$path").Hash -ne (Get-FileHash "$unpacked/$path").Hash)
+        $hash = (Get-FileHash "$unpacked/$path").Hash
+        if ((Get-FileHash "$work/$path").Hash -ne $hash)
         {
             throw "CAB contents differ from validated input: $path"
         }
+        if (@($manifest.files | Where-Object { $_.path -ceq $path -and $_.sha256 -eq $hash }).Count -ne 1)
+        {
+            throw "CAB manifest does not record $path with its hash."
+        }
     }
 }
+if (@($manifest.files).Count -ne 8) { throw 'CAB manifest must list exactly the eight packaged files.' }
+& "$PSScriptRoot/Test-DriverVariant.ps1" -Variant Distribution -Driver "$unpacked/qcachelab/qcachelab.sys", "$unpacked/qcramdisk/qcramdisk.sys"
 # Exercise the rejection path with two real, valid files from the same build
 # but different driver projects.
 try
@@ -33,4 +54,4 @@ catch
     if ($_.Exception.Message -notlike 'PDB mismatch for *') { throw }
     Write-Host 'Verified rejection of mismatched driver symbols.'
 }
-Write-Host "Verified both driver packages in $($file.Name) (SHA256 $((Get-FileHash $file.FullName).Hash))"
+Write-Host "Verified both Distribution driver packages in $($file.Name) (SHA256 $((Get-FileHash $file.FullName).Hash))"

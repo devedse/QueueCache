@@ -248,6 +248,7 @@ static void ClearClean(QC_CACHE* c)
         }
     ClearRecall(c);
 }
+#if QCACHE_LAB_CONTROLS // QcLabResetFreeOrder: Lab builds only (stabilization R12).
 // Explicit diagnostic control only. Caller holds the cache mutex. Validate the
 // whole empty boundary before changing any links; never move/free/zero payload,
 // drain data, change eviction policy, or reset counters/generation.
@@ -266,6 +267,7 @@ static NTSTATUS ResetFreeOrder(QC_CACHE* c)
     ResetChunks(c);
     return STATUS_SUCCESS;
 }
+#endif
 // Explicit diagnostic control only. Caller holds the cache mutex. Read-only pass:
 // how many cached disk neighbours are also memory neighbours (V18 diagnostics).
 static NTSTATUS MeasureLayout(QC_CACHE* c)

@@ -4,7 +4,8 @@ param([Parameter(Mandatory)][string]$SignedPackageDirectory, [string]$Compiler)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $package = (Resolve-Path -LiteralPath $SignedPackageDirectory).Path
-& "$PSScriptRoot/Test-PackageLayout.ps1" -PackageDirectory $package
+# The lab installer takes Lab drivers only (stabilization R12).
+& "$PSScriptRoot/Test-PackageLayout.ps1" -PackageDirectory $package -Variant Lab
 $metadata = Get-Content -LiteralPath "$package/build-info.json" -Raw | ConvertFrom-Json
 if (-not $metadata.driverSigned -or -not $metadata.labWriteCache)
 {

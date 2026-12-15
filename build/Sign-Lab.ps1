@@ -4,7 +4,8 @@ param([Parameter(Mandatory)][string]$UnsignedPackageDirectory, [switch]$AllowWri
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $source = (Resolve-Path -LiteralPath $UnsignedPackageDirectory).Path
-& "$PSScriptRoot/Test-PackageLayout.ps1" -PackageDirectory $source
+# Lab signing takes Lab drivers only (stabilization R12): build-info.json and both drivers' version resources.
+& "$PSScriptRoot/Test-PackageLayout.ps1" -PackageDirectory $source -Variant Lab
 $metadata = Get-Content "$source/build-info.json" -Raw | ConvertFrom-Json
 if ((-not $metadata.labPassThrough -and -not ($metadata.labWriteCache -and $AllowWriteCache)) -or $metadata.driverSigned -or $metadata.configuration -ne 'Release')
 {

@@ -2,6 +2,7 @@
 #pragma once
 #include <ntifs.h>
 #include <ntddstor.h> // DEVICE_DATA_SET_RANGE (asynchronous TRIM fences)
+#include "../shared/buildvariant.h"
 #include "cachepolicy.h"
 
 #define IOCTL_QCACHE_STATE_V1 CTL_CODE(0x8844UL, 0xD10UL, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -32,7 +33,8 @@ enum : ULONG
     QcRangesForceDirect = 1,
     QcRangesReference = 2,
     QcRangesSafePaging = 3,
-    QcRangesLabPaging = 4 // Verification only: forced-direct writes are synthetic page-file writes.
+    // Verification only, Lab builds only (R12): forced-direct writes are synthetic page-file writes.
+    QcRangesLabPaging = 4
 };
 struct QC_SPECIAL_RANGES_HEADER
 {
@@ -360,6 +362,15 @@ struct QC_COMMAND
     ULONGLONG BudgetBytes, Value;
 };
 static_assert(sizeof(QC_STATE) == 128);
+// Stabilization R12: QC_STATE.Flags bit of a Distribution build (driver/shared/buildvariant.h): the lab controls
+// (QcLabOnlyControl, QcRangesLabPaging, DiagnosticMode) are compiled out. Clear on Lab builds and on every driver
+// before R12, which all had them, so an older driver never reads as Distribution. Constant for the driver's life.
+static constexpr ULONG QcStateDistribution = 8192;
+#if QCACHE_LAB_CONTROLS
+static constexpr ULONG QcStateVariant = 0;
+#else
+static constexpr ULONG QcStateVariant = QcStateDistribution;
+#endif
 struct QC_STATE_V2
 {
     QC_STATE Base;
@@ -382,14 +393,16 @@ enum : ULONG
     QcFlush,
     QcDisable,
     QcRetry,
+    // Lab builds only (R12, QcLabOnlyControl): Value = ms each drain batch waits before its lower write (0..2000).
     QcLabDelay,
+    // Lab builds only: Value = the next fault to inject (0 clears; 1..14, see qcache lab-fault).
     QcLabFault,
     QcFlushPolicy,
     QcRelease,
     QcDropClean,
     QcPerformanceTiming,
     QcEnablePaging, // Deprecated compatibility alias for QcEnable.
-    // Lab: BudgetBytes = range start; Value = mode << 48 | hold ms << 32 | range bytes.
+    // Lab builds only: BudgetBytes = range start; Value = mode << 48 | hold ms << 32 | range bytes.
     // Mode 1/2: the held batch's real lower write reports failure/short transfer
     // (last run of a sparse version) and faults the cache as a real error would.
     // Value 0 disarms. Refused on any disk hosting a paging/hibernation/dump path.
@@ -398,7 +411,7 @@ enum : ULONG
     // other request is queued or active, RAM hits and fitting writes are served on
     // the calling thread (see QcCacheTryCallerPath). Runtime only; not persisted.
     QcCallerPath,
-    // Diagnostic only: on an empty cache, mark every chunk wholly free and close the open
+    // Diagnostic only, Lab builds only: on an empty cache, mark every chunk wholly free and close the open
     // chunk, keeping buffers and generation unchanged. No parameters; limited to 2 GiB,
     // no usage paths.
     QcLabResetFreeOrder,
@@ -423,9 +436,10 @@ enum : ULONG
     // Value batches are outstanding. Barriers and paging-write fences are never held.
     QcLabReadAware,
     // Lab: Value = QcTrimLookup | QcTrimAsync | QcTrimLabHold (default QcDefaultTrimMode;
-    // 0: full slot scan, ordered lower TRIM).
+    // 0: full slot scan, ordered lower TRIM). QcTrimLabHold: Lab builds only.
     QcLabTrimMode,
-    // Experimental #13 ordering, 0/1 at a clean disabled boundary; never persisted.
+    // Fast write ordering (#13), a supported setting despite its name: 0 off, 1 on, at a clean disabled boundary;
+    // never persisted (saved profiles reapply it). 2 (#31, forced-unit-access groups): Lab builds only.
     QcLabFlushOrder
 };
 enum : ULONG
@@ -438,6 +452,26 @@ enum : ULONG
     // Lab (trim-cache): hold each asynchronous lower TRIM for QcTrimLabHoldMs first.
     QcTrimLabHold = 4
 };
+// Stabilization R12: the controls only a Lab build has. A Distribution build refuses them with STATUS_NOT_SUPPORTED
+// before anything is read or changed (Control), whatever the value, so nothing there can arm a delay, fault, gate
+// or TRIM hold; their action numbers stay reserved. Every other action, value and bit is the same in both builds.
+constexpr bool QcLabOnlyControl(ULONG action, ULONGLONG value)
+{
+    return action == QcLabDelay || action == QcLabFault || action == QcLabGate || action == QcLabResetFreeOrder ||
+           (action == QcLabTrimMode && (value & QcTrimLabHold) != 0) || (action == QcLabFlushOrder && value == 2);
+}
+static_assert(QcLabDelay == 6 && QcLabFault == 7 && QcLabGate == 13 && QcLabResetFreeOrder == 15 &&
+              QcLabTrimMode == 23 && QcLabFlushOrder == 24, "Reserved control numbers; update the managed enum");
+static_assert(QcLabOnlyControl(QcLabDelay, 0) && QcLabOnlyControl(QcLabFault, 0) && QcLabOnlyControl(QcLabGate, 0) &&
+              QcLabOnlyControl(QcLabResetFreeOrder, 0) && QcLabOnlyControl(QcLabTrimMode, QcTrimLabHold) &&
+              QcLabOnlyControl(QcLabTrimMode, QcTrimLookup | QcTrimAsync | QcTrimLabHold) &&
+              QcLabOnlyControl(QcLabFlushOrder, 2));
+static_assert(!QcLabOnlyControl(QcLabFlushOrder, 0) && !QcLabOnlyControl(QcLabFlushOrder, 1) &&
+              !QcLabOnlyControl(QcLabTrimMode, QcTrimLookup | QcTrimAsync) && !QcLabOnlyControl(QcLabTrimMode, 0) &&
+              !QcLabOnlyControl(QcLabMeasureLayout, 0) && !QcLabOnlyControl(QcLabCopyFlags, 0) &&
+              !QcLabOnlyControl(QcLabReadRecall, 1) && !QcLabOnlyControl(QcLabCallerBackoff, 256) &&
+              !QcLabOnlyControl(QcLabReadAware, 2) && !QcLabOnlyControl(QcConfigure, 0) &&
+              !QcLabOnlyControl(QcFlushPolicy, 1) && !QcLabOnlyControl(QcDropClean, 0));
 // Defaults since plan 164 (issue #15, plans 162/163): with Eager 2048 KiB x 8 drains, a
 // concurrent disk reader keeps the 1024 KiB x 4 default's IOPS, and mass-delete TRIMs no longer
 // stall the ordered request path. The lab switches still set any value for A/B.

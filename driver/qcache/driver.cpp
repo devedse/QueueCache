@@ -11,6 +11,7 @@
 #include "readselection.h"
 #include "devicecontrol.h"
 #include "../shared/budgetprotocol.h"
+#include "../shared/buildvariant.h"
 #if QCACHE_CACHE_DRIVER
 #include "writecache.h"
 #include "ramdirect.h"
@@ -68,7 +69,8 @@ static BOOLEAN ClassCoverage, LegacySelector;
 // 8 = never query the length/geometry (see EnsureDeviceGeometry). Lab faults for the
 // optional setup steps (stabilization R9): 16 = no budget control device, 32 = every
 // volume attached as if its shutdown notification failed (no cache), 64 = no volume
-// attached, as if each request worker failed to start.
+// attached, as if each request worker failed to start. Lab builds only (stabilization R12):
+// a Distribution build never reads the value, so it stays 0 and none of these applies.
 static ULONG DiagnosticMode;
 extern "C" DRIVER_INITIALIZE DriverEntry;
 DRIVER_ADD_DEVICE QcAddDevice;
@@ -1731,9 +1733,9 @@ void QcUnload(PDRIVER_OBJECT driver)
     UNREFERENCED_PARAMETER(driver);
 }
 
-// Stabilization R9: the attachment policy (QcShouldAttach) and the lab switches, read once at load. Nothing here can
-// fail the load: an unreadable service key, or a missing or malformed legacy selector without class coverage,
-// attaches the filter to no volume.
+// Stabilization R9: the attachment policy (QcShouldAttach) and the lab switches (Lab builds only, R12), read once at
+// load. Nothing here can fail the load: an unreadable service key, or a missing or malformed legacy selector without
+// class coverage, attaches the filter to no volume.
 static void ReadServiceSettings(PUNICODE_STRING registryPath)
 {
     OBJECT_ATTRIBUTES attrs;
@@ -1758,6 +1760,7 @@ static void ReadServiceSettings(PUNICODE_STRING registryPath)
         ClassCoverage = classValue->Type == REG_DWORD && classValue->DataLength == sizeof(ULONG) &&
                         *reinterpret_cast<ULONG*>(classValue->Data) == 1;
     }
+#if QCACHE_LAB_CONTROLS
     UNICODE_STRING diagnosticName = RTL_CONSTANT_STRING(L"DiagnosticMode");
     if (NT_SUCCESS(ZwQueryValueKey(
             key, &diagnosticName, KeyValuePartialInformation, classBuffer, sizeof(classBuffer), &classRequired)))
@@ -1766,6 +1769,7 @@ static void ReadServiceSettings(PUNICODE_STRING registryPath)
         if (diagnosticValue->Type == REG_DWORD && diagnosticValue->DataLength == sizeof(ULONG))
             DiagnosticMode = *reinterpret_cast<ULONG*>(diagnosticValue->Data);
     }
+#endif
     if (!ClassCoverage)
     {
         // Legacy per-device selection (lab bring-up, early per-device installs): one volume's exact driver key, a

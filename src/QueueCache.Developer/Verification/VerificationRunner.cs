@@ -380,6 +380,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                     }, deadline.Token);
                 var recovery = await Worker(new("capture", options.Volume, storage.PathFor("recovery.json"), CampaignBaseline?.Target), deadline.Token);
                 original = JsonSerializer.Deserialize<RecoverySnapshot>(await File.ReadAllTextAsync(recovery, deadline.Token))!;
+                if (original.State.DistributionBuild) Log(LabControls.RunnerNotice);
                 if (CampaignBaseline is not null) VerificationCampaignEvidence.ValidateConfiguration(CampaignBaseline, original);
                 target = original.Target;
             }

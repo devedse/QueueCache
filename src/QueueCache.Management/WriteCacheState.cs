@@ -130,6 +130,9 @@ public sealed record WriteCacheState(uint Flags, int LastError, ulong DeviceByte
     public bool Removed => (Flags & 16) != 0;
     public bool UnsafeDefer => (Flags & 32) != 0;
     public bool SupportsRelease => (Flags & 128) != 0;
+    /// <summary>A Distribution build of the driver (stabilization R12, flag 8192): its lab controls are compiled out and
+    /// refused (<see cref="LabControls"/>). Clear on Lab builds and on every driver before R12, which all had them.</summary>
+    public bool DistributionBuild => (Flags & LabControls.DistributionFlag) != 0;
     public string FlushPolicy => UnsafeDefer ? "UNSAFE-DEFER" : "STRICT";
     /// <summary>Accepted bytes superseded in RAM, not bytes written to the lower disk.</summary>
     public ulong CoalescedBytes => AcceptedBytes >= DrainedBytes && AcceptedBytes - DrainedBytes >= DirtyBytes &&
@@ -170,14 +173,18 @@ public sealed record WriteCacheState(uint Flags, int LastError, ulong DeviceByte
 }
 public enum WriteCacheAction : uint
 {
-    Configure = 1, Enable, Flush, Disable, Retry, LabDelay, LabFault, FlushPolicy, Release, DropClean,
-    PerformanceTiming, EnablePaging,
-    /// <summary>Lab only: budgetBytes = range start, value = holdMs &lt;&lt; 32 | rangeBytes; value 0 disarms.
+    Configure = 1, Enable, Flush, Disable, Retry,
+    /// <summary>Lab builds only (<see cref="LabControls"/>): value = ms each drain batch waits before its disk write; 0 clears.</summary>
+    LabDelay,
+    /// <summary>Lab builds only: value = the next fault to inject (1..14, see <c>qcache lab-fault</c>); 0 clears.</summary>
+    LabFault,
+    FlushPolicy, Release, DropClean, PerformanceTiming, EnablePaging,
+    /// <summary>Lab builds only: budgetBytes = range start, value = holdMs &lt;&lt; 32 | rangeBytes; value 0 disarms.
     /// The driver refuses it on disks hosting paging/hibernation/dump paths.</summary>
     LabGate,
     /// <summary>Value 1: serve RAM hits and fitting writes on the caller's thread when the disk is otherwise idle; 0: always use the request worker.</summary>
     CallerPath,
-    /// <summary>Diagnostic only: on an empty cache up to 2 GiB, mark every chunk free and close the open
+    /// <summary>Diagnostic only, Lab builds only: on an empty cache up to 2 GiB, mark every chunk free and close the open
     /// chunk; no parameters, no payload allocation/movement and no generation change.</summary>
     LabResetFreeOrder,
     /// <summary>Diagnostic only: measure block/memory adjacency into <see cref="CacheDiagnostics.Layout"/>.</summary>
@@ -202,9 +209,11 @@ public enum WriteCacheAction : uint
     /// within 10 ms, drainers start a batch only while fewer than value batches are outstanding.</summary>
     LabReadAware,
     /// <summary>Lab: value = 1 drop cached data of small TRIMs by index lookup | 2 send the lower TRIM
-    /// asynchronously with a range fence | 4 lab: hold that TRIM for 2 s (default 3 since plan 164; 0: full slot scan, ordered lower TRIM).</summary>
+    /// asynchronously with a range fence | 4 lab: hold that TRIM for 2 s (default 3 since plan 164; 0: full slot scan, ordered lower TRIM).
+    /// Bit 4 needs a Lab build.</summary>
     LabTrimMode,
     /// <summary>Fast write ordering (#13), 0 off / 1 on, only on a disabled, empty cache. Runtime only;
-    /// a saved profile's <c>WriteOrdering</c> reapplies it (driver name QcLabFlushOrder).</summary>
+    /// a saved profile's <c>WriteOrdering</c> reapplies it (driver name QcLabFlushOrder). 2, the forced-unit-access
+    /// variant (#31), needs a Lab build.</summary>
     FlushOrder
 }

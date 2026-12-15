@@ -295,7 +295,9 @@ internal static class ManagedDiskTests
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(capabilities.AsSpan(116), (uint)RamDiskSnapshot.MaximumDisks);
         Check(RamDiskSnapshot.Decode(capabilities, capabilities: true).Flags.HasFlag(RamDiskFlags.PhysicalMapSupported),
             "the capabilities reply accepts every flag the provider offers");
-        capabilities[109] |= 1; // 256: not offered by any provider.
+        // 256: not offered by any provider. A Distribution provider (R12) therefore reports itself by refusing
+        // DeveloperCreateAllocationFailure, not with a flag that this decoder, in every installed client, rejects.
+        capabilities[109] |= 1;
         Throws<InvalidDataException>(() => RamDiskSnapshot.Decode(capabilities, capabilities: true));
         Throws<ArgumentException>(() => RamDiskSnapshot.Request(RamDiskAction.Write, expected, transferBytes: RamDiskSnapshot.MaximumTransferBytes + 1));
         Throws<ArgumentException>(() => RamDiskSnapshot.Request(RamDiskAction.Create, resource: Guid.NewGuid(), capacity: 16 * MiB + 512));

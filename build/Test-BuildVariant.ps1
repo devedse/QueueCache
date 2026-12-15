@@ -1,0 +1,129 @@
+#Requires -Version 7
+# Lab and Distribution build variants (stabilization R12). The drivers cannot be built here, so the projects,
+# build script and workflow are checked as text, and the package checks run for real on synthetic packages: a
+# package or submission CAB of an unspecified, wrong or mixed variant must be rejected. Runs on Linux too
+# (pwsh -File build/Test-BuildVariant.ps1). Never builds, signs or installs anything.
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+function Read-Text([string]$Path)
+{
+    return (Get-Content -LiteralPath (Join-Path $root $Path) -Raw) -replace "`r`n", "`n"
+}
+function Assert-Rejected([scriptblock]$Action, [string]$Pattern, [string]$Label)
+{
+    try
+    {
+        & $Action | Out-Null
+    }
+    catch
+    {
+        if ($_.Exception.Message -notlike $Pattern)
+        {
+            throw "$Label failed for another reason: $($_.Exception.Message)"
+        }
+        return
+    }
+    throw "$Label was accepted."
+}
+
+# Both drivers: Lab unless asked, one output directory per variant, the variant compiled in and recorded.
+foreach ($project in 'driver/qcache/QueueCache.Driver.vcxproj', 'driver/ramdisk/QueueCache.RamDisk.vcxproj')
+{
+    $text = Read-Text $project
+    if ($text -notmatch [regex]::Escape("<QueueCacheVariant Condition=`"'`$(QueueCacheVariant)'==''`">Lab</QueueCacheVariant>") -or
+        $text -notmatch [regex]::Escape("<QueueCacheLabControls Condition=`"'`$(QueueCacheVariant)'=='Lab'`">1</QueueCacheLabControls>") -or
+        $text -notmatch [regex]::Escape("<QueueCacheLabControls Condition=`"'`$(QueueCacheVariant)'=='Distribution'`">0</QueueCacheLabControls>") -or
+        $text -notmatch [regex]::Escape('QCACHE_LAB_CONTROLS=$(QueueCacheLabControls);') -or
+        @([regex]::Matches($text, '<(OutDir|IntDir)>[^<]*\\\$\(QueueCacheVariant\)\\\$\(Configuration\)\\</\1>')).Count -ne 2 -or
+        $text -notmatch [regex]::Escape("Condition=`"'`$(QueueCacheVariant)'!='Lab' and '`$(QueueCacheVariant)'!='Distribution'`"") -or
+        $text -notmatch [regex]::Escape('#define QCACHE_VARIANT_COMMENT &quot;QueueCache variant $(QueueCacheVariant)&quot;'))
+    {
+        throw "$project must default to Lab, define QCACHE_LAB_CONTROLS, separate outputs and record the variant."
+    }
+}
+if ((Read-Text 'driver/qcache/qcache.rc') -notmatch '(?m)^\s+VALUE "Comments", QCACHE_VARIANT_COMMENT$' -or
+    (Read-Text 'driver/shared/buildvariant.h') -notmatch '#error QCACHE_LAB_CONTROLS must be' -or
+    (Read-Text 'driver/qcache/writecache.h') -notmatch '#include "../shared/buildvariant.h"' -or
+    (Read-Text 'driver/qcache/driver.cpp') -notmatch '#include "../shared/buildvariant.h"' -or
+    (Read-Text 'driver/ramdisk/provider.h') -notmatch '#include "../shared/buildvariant.h"')
+{
+    throw 'Every driver source must refuse to compile without a variant, and the version resource must record it.'
+}
+$build = Read-Text 'build/Build.ps1'
+if ($build -notmatch [regex]::Escape("[ValidateSet('Lab', 'Distribution')][string]`$Variant = 'Lab'") -or
+    @([regex]::Matches($build, [regex]::Escape('"/p:QueueCacheVariant=$Variant"'))).Count -ne 2 -or
+    @([regex]::Matches($build, [regex]::Escape('artifacts/driver/$flavor/$Variant/$Configuration/'))).Count -ne 2 -or
+    @([regex]::Matches($build, [regex]::Escape('artifacts/ramdisk/$Variant/$Configuration/'))).Count -ne 2 -or
+    $build -notmatch [regex]::Escape('-Configuration $Configuration -Variant $Variant') -or
+    $build -notmatch [regex]::Escape('Test-PackageLayout.ps1" -PackageDirectory $stage -Variant $Variant'))
+{
+    throw 'Build.ps1 must default to Lab and take both drivers from the selected variant only.'
+}
+if ((Read-Text 'build/Build-DriverPackages.ps1') -notmatch [regex]::Escape("if (`$Configuration -eq 'Release' -and `$Variant -eq 'Distribution')") -or
+    (Read-Text 'build/Sign-Lab.ps1') -notmatch [regex]::Escape('-PackageDirectory $source -Variant Lab') -or
+    (Read-Text 'build/Build-Installer.ps1') -notmatch [regex]::Escape('-PackageDirectory $package -Variant Lab'))
+{
+    throw 'Only Distribution drivers may make the submission CAB, and lab signing and the installer take Lab only.'
+}
+$workflow = Read-Text '.github/workflows/githubactionsbuilds.yml'
+$distribution = $workflow.IndexOf("./build/Build.ps1 -Configuration Release -Variant Distribution")
+if (@([regex]::Matches($workflow, '-Variant ')).Count -ne 1 -or $distribution -lt 0 -or
+    $distribution -gt $workflow.IndexOf('./build/Test-DriverCab.ps1'))
+{
+    throw 'CI must build the Distribution drivers once, before it verifies the submission CAB, and everything else as Lab.'
+}
+
+$scratch = Join-Path ([IO.Path]::GetTempPath()) "qcache-variant-$([guid]::NewGuid().ToString('N'))"
+try
+{
+    # A file without a version resource (a driver built before R12 looks the same) is no variant.
+    $plain = New-Item -ItemType File -Path (Join-Path $scratch 'plain.sys') -Force
+    foreach ($variant in 'Lab', 'Distribution')
+    {
+        Assert-Rejected { & "$PSScriptRoot/Test-DriverVariant.ps1" -Driver $plain.FullName -Variant $variant } 'Driver variant mismatch:*' "A driver without a $variant variant"
+    }
+
+    $package = Join-Path $scratch 'package'
+    foreach ($file in 'controller/qcache.exe', 'controller/QueueCache.Developer.dll', 'desktop/QueueCache.Desktop.exe')
+    {
+        New-Item -ItemType File -Path (Join-Path $package $file) -Force | Out-Null
+    }
+    $layout = "$PSScriptRoot/Test-PackageLayout.ps1"
+    & $layout -PackageDirectory $package | Out-Null # Build.ps1's early check, before build-info.json exists.
+    Assert-Rejected { & $layout -PackageDirectory $package -Variant Lab } '*variant is unspecified*' 'A package without build-info.json'
+    function Set-Metadata([hashtable]$Values)
+    {
+        $Values | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $package 'build-info.json') -Encoding utf8
+    }
+    Set-Metadata @{ version = '0.1.0.0'; driverIncluded = $false }
+    Assert-Rejected { & $layout -PackageDirectory $package } '*variant is unspecified or unknown*' 'A package without a variant'
+    Set-Metadata @{ version = '0.1.0.0'; variant = 'lab'; driverIncluded = $false }
+    Assert-Rejected { & $layout -PackageDirectory $package -Variant Lab } '*variant is unspecified or unknown*' 'A package with an unknown variant'
+    Set-Metadata @{ version = '0.1.0.0'; variant = 'Lab'; driverIncluded = $false }
+    & $layout -PackageDirectory $package -Variant Lab | Out-Null
+    Assert-Rejected { & $layout -PackageDirectory $package -Variant Distribution } 'Expected a Distribution package*' 'A Lab package taken as Distribution'
+    Set-Metadata @{ version = '0.1.0.0'; variant = 'Distribution'; driverIncluded = $true }
+    Assert-Rejected { & $layout -PackageDirectory $package -Variant Lab } 'Expected a Lab package*' 'A Distribution package signed or installed as Lab'
+    Assert-Rejected { & $layout -PackageDirectory $package } '*does not contain both*' 'A package missing its drivers'
+    New-Item -ItemType File -Path (Join-Path $package 'driver/qcachelab.sys'), (Join-Path $package 'ramdisk/qcramdisk.sys') -Force | Out-Null
+    Assert-Rejected { & $layout -PackageDirectory $package } 'Driver variant mismatch:*' 'Drivers that do not record the package variant'
+
+    # The submission CAB: its manifest must name it, its hash and Distribution before anything is extracted.
+    $cab = New-Item -ItemType File -Path (Join-Path $scratch 'QueueCache-0.1.0.0-x64-attestation-unsigned.cab') -Force
+    Set-Content -LiteralPath $cab.FullName -Value 'not a cabinet'
+    $manifest = [IO.Path]::ChangeExtension($cab.FullName, '.json')
+    $check = "$PSScriptRoot/Test-DriverCab.ps1"
+    Assert-Rejected { & $check -Cab $cab.FullName } 'Missing CAB manifest*' 'A CAB without its manifest'
+    $hash = (Get-FileHash -LiteralPath $cab.FullName -Algorithm SHA256).Hash
+    @{ cab = $cab.Name; cabSha256 = $hash; variant = 'Lab' } | ConvertTo-Json | Set-Content -LiteralPath $manifest
+    Assert-Rejected { & $check -Cab $cab.FullName } 'The submission CAB must hold Distribution drivers*' 'A CAB of Lab drivers'
+    @{ cab = $cab.Name; cabSha256 = $hash } | ConvertTo-Json | Set-Content -LiteralPath $manifest
+    Assert-Rejected { & $check -Cab $cab.FullName } 'The submission CAB must hold Distribution drivers*' 'A CAB without a recorded variant'
+    @{ cab = $cab.Name; cabSha256 = '0' * 64; variant = 'Distribution' } | ConvertTo-Json | Set-Content -LiteralPath $manifest
+    Assert-Rejected { & $check -Cab $cab.FullName } 'CAB manifest * does not describe *' 'A manifest of another CAB'
+}
+finally
+{
+    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host 'Build variant checks passed: Lab by default; no unspecified, wrong or mixed variant is packaged or submitted.'

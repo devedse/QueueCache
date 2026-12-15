@@ -8,7 +8,12 @@ using Microsoft.Win32.SafeHandles;
 
 namespace QueueCache.Operations;
 
-public sealed record LoadedDriverFile(string ModulePath, string FilePath, string? FileSha256, string? FileVersion, string? FileError);
+public sealed record LoadedDriverFile(string ModulePath, string FilePath, string? FileSha256, string? FileVersion, string? FileError)
+{
+    /// <summary>Lab or Distribution, from the file's version resource (stabilization R12); null for a driver built
+    /// before R12 (all were Lab) or a file that cannot be read.</summary>
+    public string? Variant { get; init; }
+}
 public sealed record LoadedDriverObservation(bool Available, string? Error, IReadOnlyList<LoadedDriverFile> Modules);
 public sealed record ThirdPartyDriver(string Name, string FilePath, string? FileSha256, string? FileVersion, string? Company,
     string? Product, string? FileError);
@@ -39,15 +44,17 @@ public static class LoadedDriverInspection
                         !name.Equals("qcramdisk.sys", StringComparison.OrdinalIgnoreCase) &&
                         !(name.StartsWith("QueueCache-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".sys", StringComparison.OrdinalIgnoreCase))) continue;
                     var file = NormalizePath(module);
-                    string? hash = null, version = null, error = null;
+                    string? hash = null, version = null, variant = null, error = null;
                     try
                     {
                         using var stream = File.OpenRead(file);
                         hash = Convert.ToHexString(SHA256.HashData(stream));
-                        version = FileVersionInfo.GetVersionInfo(file).FileVersion;
+                        var info = FileVersionInfo.GetVersionInfo(file);
+                        version = info.FileVersion;
+                        variant = QueueCache.Management.LabControls.VariantOf(info.Comments);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { error = ex.Message; }
-                    modules.Add(new(module, file, hash, version, error));
+                    modules.Add(new(module, file, hash, version, error) { Variant = variant });
                 }
                 return new(true, null, modules);
             }

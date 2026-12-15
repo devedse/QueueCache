@@ -48,6 +48,7 @@ still to do. Open items link to their details.
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). Host model checks only; not yet built by CI or run on the VM |
 | [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; not yet built by CI, and the test VM has no known way to power down a volume's device (R10) |
 | [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | The build after 0.4.932.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). Host checks only; not yet built by CI or run on the VM (`ram-reset`) |
+| [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). Host and script checks only; not yet built by CI, and no Distribution driver has run on the VM |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -673,7 +674,8 @@ The driver and installer are test-signed development builds; production signing
 and certification are not done. Windows loads the driver only with test signing on
 and Secure Boot off ([getting started](../README.md#getting-started)).
 Release CI prepares a separate unsigned Windows 11 x64 attestation CAB for
-external signing. Local package checks do not establish Partner Center acceptance,
+external signing, from [Distribution drivers](#distribution-builds-leave-out-the-lab-controls)
+without the lab controls. Local package checks do not establish Partner Center acceptance,
 HLK certification or Windows Server support. The submission-only cache filter
 INF is excluded from setup.
 
@@ -1508,6 +1510,84 @@ and target resets fail, as they do here. Next, on the VM with Driver Verifier on
 3. Not covered by the suite: a reset during disk removal, stop/restart of the adapter
    (power transitions, R10), a second RAM disk on the same adapter during the resets, and
    Direct access (whose requests are not Storport requests).
+
+### Distribution builds leave out the lab controls
+
+Found by review (stabilization R12). Every build of the volume filter, Release included,
+contained the controls the verification runner uses to break things on purpose: injected
+I/O and allocation faults (`QcLabFault` 1–14), an artificial delay before each drain write
+(`QcLabDelay`), a gate that holds or fails a drain batch (`QcLabGate`), a 2 s hold of each
+lower TRIM (TRIM mode bit 4), forced-unit-access ordering (#31, ordering mode 2), a reset of
+the allocator's free order, special ranges that make an ordinary write count as a page-file
+write, and the `DiagnosticMode` service value, whose bits turn the filter into a pure
+pass-through, stop it mirroring `DO_POWER_PAGABLE`, skip paging classification or geometry
+queries, or simulate setup failures. The RAM disk provider accepted an allocation-failure
+simulation. Only administrators reach them (read/write access to a volume, the service's
+registry key, or the RAM disk's administrator-only device), but the unsigned attestation CAB
+for external signing was built from these same binaries. Some controls with lab names are
+product settings: `QcLabFlushOrder` 0 and 1 is write ordering, which the app and saved
+profiles select.
+
+**Fix (the build after 0.4.932.1):**
+
+- An explicit build variant, independent of Debug and Release: **Lab** (the default,
+  unchanged) or **Distribution** (`build/Build.ps1 -Variant`, MSBuild `QueueCacheVariant`,
+  `QCACHE_LAB_CONTROLS`). Each has its own output directories and records itself in both
+  drivers' version resources; the lab package records it in `build-info.json` and the CAB in
+  its manifest. Packaging, lab signing, the installer build and the CAB check reject an
+  unspecified, wrong or mixed set ([variants](DEVELOPMENT.md#lab-and-distribution-builds)).
+- A Distribution filter refuses the controls above with `STATUS_NOT_SUPPORTED` before it
+  reads or changes the cache and never reads `DiagnosticMode`; its RAM disk refuses the
+  allocation-failure simulation the same way. Their numbers stay reserved. Supported settings
+  (write ordering 0 and 1, Fast and Strict, timing, caller path, policies, every RAM disk
+  control), the A/B tuning switches whose every value is a correct algorithm, and all
+  observation work the same in both variants.
+- A Distribution filter sets state flag 8192; `qcache developer driver loaded` shows each
+  module's variant. The `lab-*` commands and the verification runner report a refused hook as
+  "Lab controls are not available in this Distribution build of the QueueCache driver"; a
+  case that needs a hook fails with it and never passes. Clearing a hook (value 0) succeeds,
+  so cleanup code works with both variants. A client from before R12 gets the refusal as
+  ERROR_NOT_SUPPORTED, which its `lab-*` commands misreport as "No QueueCache filter answers
+  on this device"; a new client takes every driver from before R12 (no flag) for Lab, as it is.
+- CI builds the two drivers a second time as Distribution for the submission CAB (Release
+  only). The packages, lab signing, the installer and Debug builds stay Lab. Service names
+  (`qcachelab`, `qcramdisk`), IOCTL codes and structure layouts are unchanged.
+
+Still in a Distribution build: the checks of the refused controls' fields in the drain,
+paging and setup paths stay compiled (the fields keep their initial values and nothing can
+set them), so an inspection of the binary still finds them. The observation IOCTLs keep
+`FILE_ANY_ACCESS`: any local user who can open a volume can read its cache state,
+diagnostics, performance counters and layout map. Changing that changes the IOCTL codes, so
+it is left to R13's packaging decision. The RAM disk reports no capability flag for its
+variant: every management version so far rejects an unknown capabilities flag (one missing
+from the decoder once stopped the disk service at boot), so an older app or CLI could not use
+a Distribution provider at all. Its refusal of the simulation, which no earlier provider
+returns, tells the variant instead.
+
+**Verification gap:** host and script checks only. The management tests check the control
+classification against the driver's reserved numbers, the state flag, what a refused control
+means (unavailable on a Distribution build, already done for a clear, an ordinary failure when
+a Lab driver refuses for its own reason, and no extra state read otherwise) and the variant
+in loaded-driver evidence; compile-time asserts in `writecache.h` pin the classification.
+`build/Test-BuildVariant.ps1`, run on Linux, checks the projects, build script and workflow
+as text and rejects synthetic packages and CAB manifests of an unspecified, wrong or mixed
+variant; each of seven mutations of those checks made it fail. Not yet done:
+
+1. Windows CI: both variants compile with warnings as errors (the Distribution side is new:
+   the `#if` blocks in `Control`, `SetSpecialRanges`, `ReadServiceSettings`,
+   `cacheblocks.inl` and the RAM disk's `ServiceRequest`), the version resources carry the
+   variant, `Test-DriverCab.ps1` passes on the Distribution CAB, and the lab package, signing
+   and installer accept the Lab build.
+2. The Distribution binaries, inspected (map or disassembly): no delay, fault, gate or
+   free-order handler and no `DiagnosticMode` registry read.
+3. On the VM with the Lab build: `qcache developer driver loaded` shows `Lab` for both
+   modules, and a suite with hooks (for example `ordering-faults`) still passes.
+4. A Distribution build on a test machine. Nothing installs one yet: lab signing and the
+   installer take Lab only, and production packaging is R13. Then: every refused control
+   returns ERROR_NOT_SUPPORTED with the cache state unchanged, `qcache lab-fault` prints the
+   Distribution message, supported settings and their readbacks work, clean install, upgrade
+   and removal of both services, an ordinary suite without hooks passes, and an older client
+   against the new drivers and the new client against older drivers behave as described above.
 
 ## Verification record
 

@@ -101,4 +101,6 @@ if ($LASTEXITCODE)
     throw 'Windows PowerShell 5.1 setup failure contract failed.'
 }
 & "$PSScriptRoot/Test-SetupOutcome.ps1"
+# Lab and Distribution variants (stabilization R12); build scripts need PowerShell 7, so no 5.1 run.
+& "$PSScriptRoot/Test-BuildVariant.ps1"
 Write-Host 'Packaging syntax/contract checks passed. No installer or updater executed.'

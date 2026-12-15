@@ -133,7 +133,7 @@ internal static class DeveloperCommands
         var driver = new Command("driver", "Low-level diagnostics and synthetic hooks; not normal cache configuration.");
         foreach (var name in new[] { "delay", "fault", "copy-flags", "read-recall", "read-aware", "trim-mode", "flush-order" })
         {
-            var command = new Command(name, "Set synthetic hook value; 0 clears it. Requires an instrumented driver.");
+            var command = new Command(name, "Set synthetic hook value; 0 clears it. Delays, faults, the TRIM hold and flush-order 2 need a Lab build of the driver.");
             var device = new Argument<string>("device");
             var value = new Argument<uint>("value");
             command.Arguments.Add(device);
@@ -165,7 +165,7 @@ internal static class DeveloperCommands
             return 0;
         });
         driver.Subcommands.Add(layoutMap);
-        var loaded = new Command("loaded", "Observe loaded QueueCache module paths and current file hashes as JSON; changes no driver configuration.");
+        var loaded = new Command("loaded", "Observe loaded QueueCache module paths, current file hashes and build variants (Lab or Distribution) as JSON; changes no driver configuration.");
         loaded.SetAction(_ =>
         {
             var observation = QueueCache.Operations.LoadedDriverInspection.Capture();

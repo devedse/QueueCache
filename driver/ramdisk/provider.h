@@ -8,6 +8,7 @@ extern "C" {
 #include <ntddscsi.h>
 #include "../shared/lockedpages.h"
 #include "../shared/budgetprotocol.h"
+#include "../shared/buildvariant.h"
 #include "../shared/ramdiskprotocol.h"
 #include "../shared/ramstore.h"
 #include "../shared/ramview.h"

@@ -62,6 +62,12 @@ jobs:
           name: QueueCache-x64-${{ matrix.configuration }}-${{ needs.generate_version_number.outputs.version }}-unsigned
           path: artifacts/packages/*.zip
           if-no-files-found: error
+      # Stabilization R12: the submission CAB comes from Distribution drivers (no lab controls), built
+      # separately; the package, lab signing and the installer above and below stay Lab.
+      - name: Build Distribution drivers and the unsigned submission CAB
+        if: matrix.configuration == 'Release'
+        shell: pwsh
+        run: ./build/Build.ps1 -Configuration Release -Variant Distribution -Version '${{ needs.generate_version_number.outputs.version }}'
       - name: Verify the unsigned driver submission CAB
         if: matrix.configuration == 'Release'
         id: submission
@@ -71,11 +77,14 @@ jobs:
           if ($cab.Count -ne 1) { throw 'Expected one fresh submission CAB' }
           ./build/Test-DriverCab.ps1 -Cab $cab[0].FullName
           "path=$($cab[0].FullName)" >> $env:GITHUB_OUTPUT
+          "manifest=$([IO.Path]::ChangeExtension($cab[0].FullName, '.json'))" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         if: matrix.configuration == 'Release'
         with:
           name: QueueCache-attestation-${{ needs.generate_version_number.outputs.version }}-unsigned
-          path: ${{ steps.submission.outputs.path }}
+          path: |
+            ${{ steps.submission.outputs.path }}
+            ${{ steps.submission.outputs.manifest }}
           if-no-files-found: error
       - name: Sign disposable lab artifact
         if: matrix.configuration == 'Release'

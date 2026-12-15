@@ -35,13 +35,16 @@ checks in `build/Test-Cli.ps1`, test-signs the package and builds the installer.
 `build/Test-Packaging.ps1` includes `build/Test-SetupOutcome.ps1`, which checks that a
 failed driver setup withholds Setup's restart and returns the documented exit codes,
 and runs the updater's explanation of each code; it also runs on Linux
-(`pwsh -File build/Test-SetupOutcome.ps1`).
-For each native driver, `build/Build-DriverPackages.ps1` checks the version,
-native x64 PE headers and CodeView GUID/age against the PDB, stamps the UTC
-date and build version with StampInf, runs InfVerif /h and generates a catalog
-with Inf2Cat for Windows 11 x64 24H2 and 25H2. Release CI uses 7-Zip to extract
-the separate unsigned CAB, checks the eight files against their validated
-inputs by SHA-256 and checks that swapping PDBs fails. See the
+(`pwsh -File build/Test-SetupOutcome.ps1`). It also includes `build/Test-BuildVariant.ps1`
+(also on Linux): the driver projects default to Lab and separate the variants' outputs, and
+synthetic packages and CAB manifests of an unspecified, wrong or mixed variant are rejected.
+For each native driver, `build/Build-DriverPackages.ps1` checks the version, the build
+variant in its version resource, native x64 PE headers and CodeView GUID/age against the PDB,
+stamps the UTC date and build version with StampInf, runs InfVerif /h and generates a catalog
+with Inf2Cat for Windows 11 x64 24H2 and 25H2. Release CI builds the drivers a second time
+as [Distribution](DEVELOPMENT.md#lab-and-distribution-builds) for the separate unsigned CAB,
+uses 7-Zip to extract it, checks its manifest and both drivers' variant, the eight files
+against their validated inputs by SHA-256, and that swapping PDBs fails. See the
 [signing handoff](DEVELOPMENT.md) before sharing a CAB.
 
 Some runner contracts only run on Windows; the cross-platform subset runs on Linux.
@@ -69,7 +72,14 @@ can answer Windows' question about the RAM disk driver there), check that it exi
 (101, 105 or 109: driver setup failed, so do not restart before reading
 `C:\ProgramData\QueueCache\Logs`; see [setup results](DEVELOPMENT.md)), restart, then confirm the loaded
 drivers are the intended ones: `qcache developer driver loaded` lists their file
-hashes. A version string or the registered path is not proof of what is loaded.
+hashes and build variant. A version string or the registered path is not proof of what is loaded.
+The VM runs **Lab** builds, the lab installer's only kind: both modules must show
+`"Variant": "Lab"` (null: a build before stabilization R12, also Lab). A Distribution
+build has no delays, faults, gates or other lab hooks
+([variants](DEVELOPMENT.md#lab-and-distribution-builds)); on one, the runner logs that the
+driver is a Distribution build, and every case that needs a hook fails with "Lab controls
+are not available in this Distribution build of the QueueCache driver"; none passes
+without its hook.
 Run correctness checks of new driver code under Driver Verifier
 (`verifier /flags 0x209bb /driver <filter>.sys qcramdisk.sys`, restart). For any
 performance number, Verifier must be off (`verifier /reset`, restart): it slows

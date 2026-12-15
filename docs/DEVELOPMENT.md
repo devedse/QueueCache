@@ -83,7 +83,7 @@ Configure refuses a cache with `STATUS_DEVICE_NOT_READY` before any memory or th
 exists (`CacheControlFailure` explains ERROR_NOT_READY from Configure), because the
 shutdown request that writes a cache to the disk would not reach it. Each case is
 logged with `DbgPrintEx` and happens before a cache exists. `DiagnosticMode` 16, 32 and
-64 simulate them in the lab ([lab switches](CACHE_POLICIES.md#volume-filter-lab-switches)).
+64 simulate them in Lab builds ([lab switches](CACHE_POLICIES.md#volume-filter-lab-switches)).
 
 New tasks default to:
 
@@ -221,6 +221,7 @@ compatibility.
 
 ```powershell
 ./build/Build.ps1 -Configuration Release -Version 0.1.0.0
+./build/Build.ps1 -Configuration Release -Variant Distribution -Version 0.1.0.0
 ./build/Build.ps1 -ManagedOnly
 dotnet build QueueCache.Managed.slnx -c Release
 dotnet run --project tests/QueueCache.Management.Tests -c Release
@@ -235,18 +236,89 @@ two native drivers, checks package layout and creates a fresh unsigned package.
 It never installs, registers, formats or enables anything. GitHub Actions supplies
 release version numbers; do not bump them manually.
 
-`build/Sign-Lab.ps1` test-signs an unsigned Release package and
-`build/Build-Installer.ps1` creates the installer. Their historical names and the
-`labWriteCache` manifest key are compatibility surfaces, not separate driver
-editions. The private signing key stays outside packages.
+### Lab and Distribution builds
 
-**Windows 11 x64 signing handoff.** Before lab signing, a full Release build
-also writes `artifacts/driver-packages/<id>/QueueCache-<version>-x64-attestation-unsigned.cab`.
+Every native build is one of two variants, independent of Debug and Release
+(stabilization R12):
+
+| Variant | Test controls | Used for |
+|---|---|---|
+| **Lab** (default) | All, including those marked refused in the table below | Local builds, the VM, the lab package, its signing and the installer |
+| **Distribution** | Compiled out. Their control numbers stay reserved and are refused with `STATUS_NOT_SUPPORTED` before anything is read or changed | The unsigned attestation CAB |
+
+`./build/Build.ps1 -Variant Distribution` (default `Lab`) passes MSBuild's
+`QueueCacheVariant` to both driver projects. They define `QCACHE_LAB_CONTROLS` (1 or 0;
+`driver/shared/buildvariant.h` stops a compile without it), build into
+`artifacts/driver/current/<variant>/<configuration>` and
+`artifacts/ramdisk/<variant>/<configuration>`, and record the variant in each driver's
+version resource (*Comments*: `QueueCache variant Lab` or `QueueCache variant
+Distribution`). A Distribution build makes only the two drivers, staged under
+`artifacts/distribution`, and from Release the attestation CAB with a manifest beside
+it; the lab package records `variant` in `build-info.json`. `build/Test-DriverVariant.ps1`
+reads the variant from the binaries, so `Build-DriverPackages.ps1`, `Test-PackageLayout.ps1`
+(lab signing and the installer require Lab) and `Test-DriverCab.ps1` (Distribution only)
+reject an unspecified, wrong or mixed set. `build/Test-BuildVariant.ps1` checks this,
+also on Linux.
+
+Clients tell the variant from the volume filter's state flag 8192
+(`WriteCacheState.DistributionBuild`; every driver before R12 had the lab controls, so
+none sets it) and, for both drivers, from `qcache developer driver loaded` (`Variant`:
+`Lab`, `Distribution`, or null for a build before R12). The RAM disk reports nothing new,
+because older management rejects an unknown capabilities flag: its refusal of the
+allocation-failure simulation, which no earlier provider returns, is the signal. A refused
+hook becomes `LabControlsUnavailableException` ("Lab controls are not available in this
+Distribution build of the QueueCache driver…"): the `lab-*` commands print it, and a
+verification case that needs a hook fails with it, never passes. Clearing a delay, fault
+or gate (value 0) succeeds on a Distribution build, where none can be set.
+
+**Control surface.** *any*: `FILE_ANY_ACCESS`, any local user who can open the volume
+without data access. *RW*: read and write data access to the volume, which Windows grants
+administrators. The RAM disk's controls need an administrator token and pass its device
+ACL (SYSTEM and Administrators).
+
+| Control | Used by | Class | Access | Distribution |
+|---|---|---|---|---|
+| Filter `STATE_V1/V2/V3`, `DIAGNOSTICS_V1`, `PERFORMANCE_V1`, `LAYOUT_MAP_V1`, `RAM_DIRECT_STATE_V1`, `GET_DEVICE_DATA` | App, service, CLI, runner | Observation | any | Kept |
+| `OPTIONS_V1`, `RAM_DIRECT_BIND_V1` | App, service, saved profiles, RAM disks | Supported configuration | RW | Kept |
+| Legacy `ON`, `OFF`, `FLUSH` | None | Reserved: always `STATUS_NOT_SUPPORTED` | RW | Kept |
+| `SPECIAL_RANGES_V1` 3 SafePaging, 2 Reference, 1 ForceDirect | Ordering on C:; runner | Supported; observation; verification routing to the uncached path | RW | Kept |
+| `SPECIAL_RANGES_V1` 4 LabPaging | Runner | Override: a write is treated as a page-file write | RW | **Refused** |
+| `CONTROL_V1` 1–5, 8–12, 14: Configure, Enable, Flush, Disable, Retry, FlushPolicy (Fast/Strict), Release, DropClean, PerformanceTiming, EnablePaging, CallerPath | App, service, CLI | Supported configuration | RW | Kept |
+| 24 `QcLabFlushOrder` 0 and 1 | App (**Write to disk in save order**), saved profiles | Supported configuration, despite its name | RW | Kept |
+| 24 `QcLabFlushOrder` 2 (forced unit access, #31) | Runner | Override (experiment) | RW | **Refused** |
+| 16 `QcLabMeasureLayout` | Runner | Observation (fills the V18 counters) | RW | Kept |
+| 17 CopyFlags, 18 ReadRecall, 20 CallerBackoff, 22 ReadAware, 23 TrimMode bits 1 and 2 | Runner A/B, `lab-*` | Tuning: every value is a correct earlier algorithm | RW | Kept |
+| 19 RamReadQueue, 21 DrainGather | None | Reserved: 0 no-op, others `STATUS_NOT_SUPPORTED` | RW | Kept |
+| 6 `QcLabDelay`, 7 `QcLabFault` 1–14 (I/O errors and short transfers, allocation failures 6–9, paging faults 10–11, worker starts 12–14), 13 `QcLabGate` | Runner, `lab-delay`, `lab-fault` | Destructive test action | RW | **Refused** |
+| 15 `QcLabResetFreeOrder`, 23 TrimMode bit 4 (2 s TRIM hold) | Runner | Override; artificial delay | RW | **Refused** |
+| Service value `DiagnosticMode` 1, 2, 4, 8 (pass-through, no `DO_POWER_PAGABLE`, no paging classification, no geometry) and 16, 32, 64 (R9 setup faults) | Bisection, R9 checks | Override; destructive | Registry (administrators) | **Not read** |
+| Service values `ClassCoverage`, `LabAllowedDriverKey` | Setup; legacy bring-up | Supported configuration | Registry | Kept |
+| Budget device `KERNEL_BUDGET`, `KERNEL_RAM_VIEW` | RAM disk provider | Supported (kernel mode only) | Device ACL SYSTEM and Administrators | Kept |
+| RAM disk Create, Query, Read, Write, Publish, Freeze, Thaw, Remove, SetReadOnly, StartupSession, SetTiming | Service, app | Supported configuration | Administrator | Kept |
+| RAM disk Capabilities, Enumerate, Statistics, PhysicalMap, Coordination, AsyncReads; SetCoordination, SetAsyncReads | Service, app; runner | Observation; tuning | Administrator | Kept |
+| RAM disk `DeveloperCreateAllocationFailure` (0x100) | Runner | Destructive test action (one request) | Administrator | **Refused** |
+
+In a Distribution build the refused controls' code and the free-order reset are compiled
+out. The fields they set (`DelayMs`, `InjectFault`, the drain gate's state,
+`ForceDirectPaging`, `DiagnosticMode`, the RAM disk's failure counters) stay and keep their
+initial values, so the checks in the drain, paging and setup paths stay compiled but never
+fire. The observation IOCTLs keep `FILE_ANY_ACCESS`: a different access field is a
+different IOCTL code, an ABI decision left to R13.
+
+`build/Sign-Lab.ps1` test-signs an unsigned Release package and
+`build/Build-Installer.ps1` creates the installer; both take Lab packages only. The
+`labWriteCache` manifest key is a compatibility surface; `variant` names the driver
+variant. The private signing key stays outside packages.
+
+**Windows 11 x64 signing handoff.** A Release Distribution build
+(`./build/Build.ps1 -Configuration Release -Variant Distribution`, a second native build
+in CI) writes `artifacts/driver-packages/Distribution-<id>/QueueCache-<version>-x64-attestation-unsigned.cab`
+and its manifest (`.json`: variant, commit, CAB and file SHA-256). Lab builds make no CAB.
 Download the separate `QueueCache-attestation-<version>-unsigned` artifact
 from the successful Actions run for the reviewed commit. Extract the CAB from
-the artifact ZIP and compare its SHA-256 with the CAB verification step.
-It contains two folders (`qcachelab`, `qcramdisk`), each with an unsigned SYS,
-matching PDB, stamped INF and unsigned CAT. There are no lab certificates.
+the artifact ZIP and compare its SHA-256 with the CAB verification step and the manifest.
+It contains two folders (`qcachelab`, `qcramdisk`), each with an unsigned Distribution SYS
+(no lab controls), matching PDB, stamped INF and unsigned CAT. There are no lab certificates.
 The [attestation workflow](https://learn.microsoft.com/windows-hardware/drivers/dashboard/code-signing-attestation)
 requires the signing partner to sign the CAB and submit it in Partner Center.
 CI neither holds that key nor submits or repackages the returned drivers.

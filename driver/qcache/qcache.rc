@@ -27,6 +27,9 @@ BEGIN
    VALUE "ProductVersion", QCACHE_VERSION_STRING
    VALUE "ProductName", "QueueCache\0"
    VALUE "OriginalFilename", QCACHE_ORIGINAL_FILENAME
+   // Stabilization R12: the build variant (driver/shared/buildvariant.h); packaging checks it. No default: a
+   // version header without it does not compile.
+   VALUE "Comments", QCACHE_VARIANT_COMMENT
   END
  END
  BLOCK "VarFileInfo"

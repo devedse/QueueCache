@@ -125,7 +125,8 @@ other users); the lab VM was converted by hand.
 
 ### Volume filter lab switches
 
-`DiagnosticMode` (service DWORD, read at driver load) exists for bisecting boot
+`DiagnosticMode` (service DWORD, read at driver load by Lab builds only; a Distribution
+build ignores it, stabilization R12) exists for bisecting boot
 problems and support only; it must be absent or 0 in normal use, and every
 cache-changing verification suite refuses to run otherwise: 1 = pure pass-through,
 2 = do not mirror `DO_POWER_PAGABLE`, 4 = skip paging classification at dispatch,

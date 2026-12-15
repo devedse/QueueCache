@@ -348,6 +348,61 @@ Check(CacheControlFailure.Message(WriteCacheAction.Enable, 21) == "Cache Enable 
     CacheControlFailure.Message(WriteCacheAction.Configure, 1450) == "Cache Configure failed. Inspect cache-status; dirty buffers may be retained.",
     "other control failures keep their text");
 Check((registration with { DiagnosticMode = 8 }).Problems().Count == 1, "a lab diagnostic mode is reported");
+// R12: the controls only a Lab build has, the Distribution state flag, and what a refused control means.
+Check((uint)WriteCacheAction.LabDelay == 6 && (uint)WriteCacheAction.LabFault == 7 && (uint)WriteCacheAction.LabGate == 13 &&
+    (uint)WriteCacheAction.LabResetFreeOrder == 15 && (uint)WriteCacheAction.LabTrimMode == 23 && (uint)WriteCacheAction.FlushOrder == 24,
+    "lab-only control numbers stay the driver's reserved values (QcLabOnlyControl)");
+var labOnly = new[] { WriteCacheAction.LabDelay, WriteCacheAction.LabFault, WriteCacheAction.LabGate, WriteCacheAction.LabResetFreeOrder };
+foreach (var action in Enum.GetValues<WriteCacheAction>())
+    foreach (var value in new ulong[] { 0, 1, 2, 3, 4, 7, 2000 })
+    {
+        var expected = labOnly.Contains(action) || action == WriteCacheAction.LabTrimMode && (value & 4) != 0 ||
+            action == WriteCacheAction.FlushOrder && value == 2;
+        Check(LabControls.Requires(action, value) == expected, $"{action} {value} needs a Lab build only as the driver says");
+    }
+Check(!LabControls.Requires(WriteCacheAction.FlushOrder, 1) && !LabControls.Requires(WriteCacheAction.LabTrimMode, 3) &&
+    !LabControls.Requires(WriteCacheAction.LabCopyFlags, 15) && !LabControls.Requires(WriteCacheAction.LabMeasureLayout, 0),
+    "write ordering, the default TRIM mode, tuning and observation work on both builds");
+var labState = new WriteCacheState(256 | 512 | 4096, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+var distributionState = labState with { Flags = labState.Flags | LabControls.DistributionFlag };
+Check(LabControls.DistributionFlag == 8192 && !labState.DistributionBuild && distributionState.DistributionBuild &&
+    distributionState.RuntimeStatus == labState.RuntimeStatus, "QcStateDistribution reads as a Distribution build and changes no status");
+var stateReads = 0;
+bool Distribution() { stateReads++; return true; }
+bool Lab() { stateReads++; return false; }
+Check(LabControls.Resolve(WriteCacheAction.LabFault, 8, 50, Distribution) == LabControls.Outcome.Unavailable &&
+    LabControls.Resolve(WriteCacheAction.LabDelay, 100, 50, Distribution) == LabControls.Outcome.Unavailable &&
+    LabControls.Resolve(WriteCacheAction.LabGate, 1, 50, Distribution) == LabControls.Outcome.Unavailable &&
+    LabControls.Resolve(WriteCacheAction.LabResetFreeOrder, 0, 50, Distribution) == LabControls.Outcome.Unavailable &&
+    LabControls.Resolve(WriteCacheAction.LabTrimMode, 7, 50, Distribution) == LabControls.Outcome.Unavailable &&
+    LabControls.Resolve(WriteCacheAction.FlushOrder, 2, 50, Distribution) == LabControls.Outcome.Unavailable,
+    "a Distribution build's refusal of a lab hook is reported as unavailable, not as a driver error");
+Check(LabControls.Resolve(WriteCacheAction.LabDelay, 0, 50, Distribution) == LabControls.Outcome.AlreadyClear &&
+    LabControls.Resolve(WriteCacheAction.LabFault, 0, 50, Distribution) == LabControls.Outcome.AlreadyClear &&
+    LabControls.Resolve(WriteCacheAction.LabGate, 0, 50, Distribution) == LabControls.Outcome.AlreadyClear,
+    "clearing a delay, fault or gate on a Distribution build is already done");
+Check(LabControls.Resolve(WriteCacheAction.FlushOrder, 2, 50, Lab) == LabControls.Outcome.Failed &&
+    LabControls.Resolve(WriteCacheAction.LabFault, 0, 50, Lab) == LabControls.Outcome.Failed && stateReads == 11,
+    "a Lab driver's own refusal (forced-unit-access ordering without write-through) stays an ordinary failure");
+Check(LabControls.Resolve(WriteCacheAction.LabFault, 8, 87, Distribution) == LabControls.Outcome.Failed &&
+    LabControls.Resolve(WriteCacheAction.Configure, 0, 50, Distribution) == LabControls.Outcome.Failed &&
+    LabControls.Resolve(WriteCacheAction.FlushOrder, 1, 50, Distribution) == LabControls.Outcome.Failed &&
+    LabControls.Resolve(WriteCacheAction.LabTrimMode, 3, 50, Distribution) == LabControls.Outcome.Failed && stateReads == 11,
+    "other errors and supported controls never read the state and keep their failure");
+var unavailable = new LabControlsUnavailableException(LabControls.Describe(WriteCacheAction.FlushOrder));
+Check(unavailable is NotSupportedException && !typeof(System.ComponentModel.Win32Exception).IsAssignableFrom(unavailable.GetType()) &&
+    unavailable.Message.StartsWith("Lab controls are not available in this Distribution build of the QueueCache driver") &&
+    unavailable.Message.Contains("lab-flush-order 2") && LabControls.Describe(WriteCacheAction.LabFault) == "LabFault" &&
+    LabControls.RunnerNotice.Contains("Distribution build"), "the refusal names the build and the control; Win32 handlers cannot swallow it");
+Check(LabControls.VariantOf("QueueCache variant Lab") == "Lab" && LabControls.VariantOf("QueueCache variant Distribution") == "Distribution" &&
+    LabControls.VariantOf(null) is null && LabControls.VariantOf("") is null && LabControls.VariantOf("QueueCache variant lab") is null &&
+    LabControls.VariantOf("QueueCache variant Lab ") is null, "only the exact version-resource variants are recognized");
+var loadedFile = new LoadedDriverFile("qcachelab.sys", "qcachelab.sys", new string('A', 64), "0.4.1.1", null) { Variant = "Distribution" };
+var loadedJson = System.Text.Json.JsonSerializer.Serialize(new LoadedDriverObservation(true, null, [loadedFile]));
+Check(loadedJson.Contains("\"Variant\":\"Distribution\"") &&
+    System.Text.Json.JsonSerializer.Deserialize<LoadedDriverObservation>(loadedJson)!.Modules.Single().Variant == "Distribution" &&
+    System.Text.Json.JsonSerializer.Deserialize<LoadedDriverObservation>(loadedJson.Replace(",\"Variant\":\"Distribution\"", ""))!.Modules.Single().Variant is null,
+    "loaded-driver evidence records the variant, and older evidence without it still reads");
 Check((registration with { ServiceInstalled = false, AllVolumes = false }).Problems().Count == 1, "a missing installation is reported once");
 Check(s.Enabled && s.LastError == unchecked((int)0xC000009A), "flags and signed NTSTATUS");
 Check(s.DeviceBytes == 200L << 30 && s.WrittenBytes == 9L << 30, "64-bit byte counters");

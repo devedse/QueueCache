@@ -137,6 +137,13 @@ public sealed class CacheDevice : IDisposable
         if (!Native.DeviceIoControlCommand(handle, WriteControlIoctl, command, (uint)command.Length, IntPtr.Zero, 0, out var returned, IntPtr.Zero))
         {
             var error = Marshal.GetLastWin32Error();
+            switch (LabControls.Resolve(action, value, error, ReportsDistribution))
+            {
+                case LabControls.Outcome.AlreadyClear:
+                    return; // A Distribution build has no delay, fault or gate to clear.
+                case LabControls.Outcome.Unavailable:
+                    throw new LabControlsUnavailableException(LabControls.Describe(action), new Win32Exception(error));
+            }
             throw new Win32Exception(error, CacheControlFailure.Message(action, error));
         }
         if (returned != 0)
@@ -147,9 +154,21 @@ public sealed class CacheDevice : IDisposable
     {
         var data = SpecialRangeMap.Encode(ranges, kind, generation);
         if (!Native.DeviceIoControlCommand(handle, SpecialRangesIoctl, data, (uint)data.Length, IntPtr.Zero, 0, out var returned, IntPtr.Zero))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "Special-file range map update failed.");
+        {
+            var error = Marshal.GetLastWin32Error();
+            if (kind == SpecialRangeKind.LabPaging && error == LabControls.NotSupportedError && ReportsDistribution())
+                throw new LabControlsUnavailableException("synthetic page-file ranges (LabPaging)", new Win32Exception(error));
+            throw new Win32Exception(error, "Special-file range map update failed.");
+        }
         if (returned != 0)
             throw new InvalidDataException("Unexpected special-range response.");
+    }
+    // Stabilization R12: read only after the driver refused a lab control as unsupported. A state that cannot be read
+    // is not taken for a Distribution build, so the original refusal is reported.
+    private bool ReportsDistribution()
+    {
+        try { return GetWriteCacheState().DistributionBuild; }
+        catch (Exception ex) when (ex is Win32Exception or InvalidDataException) { return false; }
     }
     public void SetOptions(CacheOptions options)
     {

@@ -140,7 +140,8 @@ static void Publish(QC_CACHE* c)
     c->State.Flags = (c->Enabled ? 1UL : 0UL) | (!NT_SUCCESS(c->State.LastError) ? 2UL : 0UL) |
                      (c->Suspended ? 4UL : 0UL) | (c->Barrier ? 8UL : 0UL) | (c->Gone ? 16UL : 0UL) |
                      (c->UnsafeDefer ? 32UL : 0UL) | 64UL | 128UL | 256UL | 1024UL |
-                     2048UL | 4096UL; // 4096: Deferred policy and one-hour age support.
+                     2048UL | 4096UL | // 4096: Deferred policy and one-hour age support.
+                     QcStateVariant;   // R12: QcStateDistribution on a Distribution build.
     c->State.OccupiedSlots = c->Count;
     KIRQL irql;
     KeAcquireSpinLock(&c->SnapshotLock, &irql);
@@ -1118,6 +1119,12 @@ static NTSTATUS SetSpecialRanges(QC_CACHE* c, PIRP irp)
          header.Flags != QcRangesSafePaging && header.Flags != QcRangesLabPaging) ||
         inputBytes != sizeof(header) + header.Count * sizeof(QC_SPECIAL_RANGE))
         return STATUS_INVALID_PARAMETER;
+#if !QCACHE_LAB_CONTROLS
+    // Stabilization R12: a Distribution build never treats a request as a page-file write it is not. Refused before
+    // any range changes; ForceDirectPaging stays FALSE.
+    if (header.Flags == QcRangesLabPaging)
+        return STATUS_NOT_SUPPORTED;
+#endif
     auto ranges = reinterpret_cast<const QC_SPECIAL_RANGE*>(
         static_cast<PUCHAR>(irp->AssociatedIrp.SystemBuffer) + sizeof(header));
     for (ULONG i = 0; i < header.Count; ++i)
@@ -2501,6 +2508,12 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
     const auto command = *static_cast<QC_COMMAND*>(irp->AssociatedIrp.SystemBuffer);
     if (command.Version != 1 || command.Size != sizeof(command) || command.Reserved || size <= 0)
         return STATUS_INVALID_PARAMETER;
+#if !QCACHE_LAB_CONTROLS
+    // Stabilization R12: a Distribution build has no test controls. Refused here, before the cache is read or changed;
+    // their cases below are compiled out and their fields (DelayMs, InjectFault, LabGate*) keep their initial values.
+    if (QcLabOnlyControl(command.Action, command.Value))
+        return STATUS_NOT_SUPPORTED;
+#endif
     // A successful QUERY_REMOVE holds admission closed until removal or cancel.
     // An operator command queued behind that query must not reopen the cache.
     AcquireCache(c);
@@ -2663,9 +2676,11 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
         else
             ClearClean(c);
         break;
+#if QCACHE_LAB_CONTROLS
     case QcLabResetFreeOrder:
         status = command.Value || command.BudgetBytes ? STATUS_INVALID_PARAMETER : ResetFreeOrder(c);
         break;
+#endif
     case QcLabMeasureLayout:
         status = command.Value || command.BudgetBytes ? STATUS_INVALID_PARAMETER : MeasureLayout(c);
         break;
@@ -2720,6 +2735,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
         else
             InterlockedExchange(&c->TrimMode, static_cast<LONG>(command.Value));
         break;
+#if QCACHE_LAB_CONTROLS // Lab builds only (R12); a Distribution build refused these above.
     case QcLabDelay:
         if (command.Value > 2000)
             status = STATUS_INVALID_PARAMETER;
@@ -2765,6 +2781,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
         }
         break;
     }
+#endif
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
     }
