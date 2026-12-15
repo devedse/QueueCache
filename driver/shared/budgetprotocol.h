@@ -11,7 +11,10 @@ struct QC_KERNEL_RESERVATION
     GUID Resource, Token;
     ULONGLONG Bytes;
 };
-NTSTATUS QcBudgetInitialize(PDRIVER_OBJECT driver);
+// The memory budget is always set up; a failure means only that its control device does not exist (the volume
+// filter still loads and attaches, stabilization R9). labNoControlDevice: lab fault (DiagnosticMode 16), fail as if
+// the device could not be created.
+NTSTATUS QcBudgetInitialize(PDRIVER_OBJECT driver, bool labNoControlDevice);
 void QcBudgetDestroy();
 bool QcBudgetOwnsDevice(PDEVICE_OBJECT device);
 NTSTATUS QcBudgetDispatch(PDEVICE_OBJECT device, PIRP irp);

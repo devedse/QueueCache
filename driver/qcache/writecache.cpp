@@ -2122,6 +2122,14 @@ void QcCacheDestroy(QC_CACHE* c)
 static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
 {
     if (c->OwnedRamDevice) return STATUS_NOT_SUPPORTED;
+    // R9: this volume would not get the shutdown request that writes a cache's data to the disk, so it keeps passing
+    // I/O through. Before any memory or thread: without memory nothing can be enabled, dirty or reported active.
+    if (!c->ShutdownRegistered)
+    {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: no cache on this volume: its shutdown notification was not registered at attach\n");
+        return QcCachingUnavailable;
+    }
     if (budget < (1ULL << 20) || budget > (128ULL << 30))
         return STATUS_INVALID_PARAMETER;
     // R5: the drainers and offloaded-request threads exist before the cache has memory; if this fails, nothing

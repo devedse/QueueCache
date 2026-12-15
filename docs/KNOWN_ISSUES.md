@@ -44,6 +44,7 @@ still to do. Open items link to their details.
 | [Found by review: when driver setup failed, even when it could not restore the previous driver registration, Setup still offered a restart (an unattended `/VERYSILENT` install without `/NORESTART` restarted at once) and exited 0, so the updater and unattended installs reported success; its message boxes ignored `/SUPPRESSMSGBOXES`, so an unattended install could wait for a click](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | The build after 0.4.932.1: driver setup runs before Setup decides on a restart; after a failure Setup neither offers nor performs one and exits 101, 105 or 109 (stabilization R8). Text and updater checks only; the compiled installer has not run on the VM |
 | [Found by review: when a settings change (Apply, Pause, Resume, the app's Cache settings, a saved profile at startup) could not empty the cache first, the error said its settings were unchanged without asking the driver, although the driver disables the cache before it drains: a failed drain write left it disabled and faulted with writes still in RAM, and a failed disk flush left it disabled and faulted](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | The build after 0.4.932.1: after any failure the same cache is read back under the same configuration lock and the error says whether it is confirmed unchanged, confirmed restored, changed (with its state, the bytes still in RAM and how to recover) or unknown; the app shows the same and never a paused cache with writes in RAM as idle (stabilization R6). Host tests only; not yet run against the driver |
 | [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Host model checks only; not yet built by CI or run on the VM |
+| [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). Host model checks only; not yet built by CI or run on the VM |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -1113,6 +1114,113 @@ faults 12, 13 and 14 in turn before a configure (it fails with insufficient reso
 no thread is left, the next configure works); check that removing a volume with and
 without a cache returns its threads; and compare a short active-cache workload with the
 parent build.
+
+### Optional setup failures no longer stop a volume from starting
+
+Found by review (stabilization R9); inferred from the code, never observed. The filter
+is a boot-start Volume-class upper filter, so it is in every volume's stack, the
+Windows volume's too. If its `DriverEntry` fails, or its `QcAddDevice` fails for a
+volume, Windows does not start that volume's stack; for the Windows volume that is a
+boot failure (INACCESSIBLE_BOOT_DEVICE). Up to 0.4.932.1:
+
+- The load required `LabAllowedDriverKey`, the old one-volume selector, even with
+  `ClassCoverage` 1: a missing value, one that was not a terminated string, or one
+  longer than 511 characters failed it. Setup writes `unconfigured`, so only a value
+  removed or damaged later did this.
+- The load returned the result of creating `\Device\QueueCacheBudget`, the control
+  device through which the RAM-disk provider reserves memory from the shared budget.
+- `QcAddDevice` returned the failure when it could not create its device object,
+  attach, register the last-chance shutdown notification, or start the volume's request
+  worker. (Since R5 it no longer starts any cache thread.)
+
+**Fix (the build after 0.4.932.1):** neither the load nor an attach fails any more.
+
+- The attachment policy is decided first (`QcShouldAttach`). `ClassCoverage` 1 attaches
+  to every volume and never reads `LabAllowedDriverKey`. Without it, only the volume
+  whose driver key equals a valid `LabAllowedDriverKey` (a non-empty, terminated
+  string without an embedded NUL) is attached; a missing or malformed value, or an
+  unreadable service key, loads the driver attached to no volume. A bad value never
+  widens coverage: the part before an embedded NUL is not used. `qcache volume list`
+  and `qcache developer driver registration` then say that QueueCache attaches to no
+  volume.
+- The shared memory budget (its limit, reservations and startup epoch) is in-memory
+  state that cannot fail. If only its control device cannot be created, the driver
+  loads, volume caches keep the same budget and limit, and the RAM-disk provider can
+  reach no budget, as when the filter is not loaded: it creates no RAM disk, and its
+  startup session fails, so the managed-disk service (`QueueCache.ManagedDisks`) stops
+  at startup with that error and does not restore saved caches until a restart with
+  the device. The control device's pointer is now set only once the device exists.
+- A volume that cannot get a device object, an attachment or its request worker
+  starts without the filter: everything created for it is undone (shutdown
+  notification if registered, cache state and work item, attachment, then the device
+  object) and the attach reports success. QueueCache does not answer on that volume
+  (`qcache volume list` shows no filter there).
+- A volume whose shutdown notification cannot be registered is attached and passes
+  I/O through, but configuring a cache on it is refused with `STATUS_DEVICE_NOT_READY`
+  before any memory or thread exists, because the shutdown request that writes a
+  cache's data to the disk would not reach it. Management turns that error from
+  Configure into "QueueCache cannot cache this volume ... restart Windows (or reconnect
+  the disk) to try again" (`CacheControlFailure`), which the failed settings change
+  quotes in the app and in `qcache policy apply`. Removal unregisters the notification
+  only if it was registered.
+- Each case is logged with `DbgPrintEx` (no event log entry). All of them happen before
+  a cache exists, so no written data is at stake. Lab faults: `DiagnosticMode` 16 (no
+  budget control device), 32 (every volume attached as if its shutdown notification
+  failed) and 64 (no volume attached, as if each request worker failed); any nonzero
+  `DiagnosticMode` is reported as a registration problem and blocks the verification
+  suites.
+
+Not changed: setup still writes `LabAllowedDriverKey` `unconfigured`, which a driver
+older than this build needs in order to load. Write ordering can still be selected on a
+volume attached without its shutdown notification; without a cache it holds no data.
+The managed-disk service still needs the provider's startup session, so without the
+budget's control device it neither offers RAM disks nor restores saved caches.
+
+**Verification gap:** host checks only. The policy checks (`QcShouldAttach`) compile
+into every driver build, and `writecache.h` with them compiled with g++ against stub
+Windows headers. A host model (kept outside the repository) compiled the exact text of
+`QcAddDevice`, `ReadServiceSettings` and `DriverEntry` with g++ against stub WDK calls
+and ran 66 checks: class coverage with the selector missing, `unconfigured`, a DWORD,
+unterminated, overlong and valid; without class coverage a valid selector (also in
+another letter case), and a missing, DWORD, REG_EXPAND_SZ, empty, zero-length,
+unterminated, odd-length, embedded-NUL and overlong one; `ClassCoverage` as a string or
+2; an unreadable service key; a failed budget control device; each attach failure
+(device object, attachment, shutdown notification, CSQ, request worker, notification
+and worker together); an existing attachment; and `DiagnosticMode` 1, 16, 32 and 64.
+Every load and attach reported success, nothing was left behind, and a notification was
+unregistered only when registered and a device detached before its deletion. Nine
+mutations (the old failing load or attach, an unconditional unregister, a missing
+detach or cache teardown, a leaked device, an unrecorded notification failure, and
+matching without the selector's validity) each failed it. The management tests cover
+the messages. The Windows build (warnings as errors) and the VM have not run it.
+
+On the VM, from a snapshot taken just before (each case changes boot-start settings;
+keep the offline-hive recovery of [the C: boot reset](#volume-filter-boot-reset-on-cs-volume-found-and-fixed-before-merge)
+ready), restart after each change and check that Windows starts, that
+`qcache developer driver loaded` shows this build, and that ordinary reads and writes
+work on C: and on Q:. Then:
+
+1. `ClassCoverage` 1 with `LabAllowedDriverKey` deleted, then as a DWORD, then as a
+   600-character string: `qcache volume list` shows the filter on every volume, and a
+   cache on Q: configures, enables and passes `quick`.
+2. `ClassCoverage` 0 with `LabAllowedDriverKey` deleted, then as a DWORD, then as a
+   string with an embedded NUL after Q:'s driver key: no volume shows the filter, and
+   the registration check reports the lab restriction (with no key: attaches to no
+   volume). Then a valid value naming Q:'s volume: only Q: shows it.
+3. `DiagnosticMode` 16: volumes work and a cache applied by hand works; no RAM disk
+   can be created and no memory is reserved for one; the managed-disk service stops at
+   startup with the provider's error (record what the app and `qcache volume list` show
+   for saved caches it did not restore).
+4. `DiagnosticMode` 32: every volume shows the filter and works; `qcache policy apply`
+   on Q: fails with the message above and leaves no cache, memory or extra thread.
+5. `DiagnosticMode` 64: Windows starts with the filter on no volume; every volume
+   works and `qcache volume list` shows no filter on any of them.
+6. Remove `DiagnosticMode`, restart and confirm that the registration check is clean
+   again. Separately, attach and detach the lab VHDX 20 times with Driver Verifier's
+   low-resources simulation on `qcachelab` (it starts injecting about seven minutes
+   after boot, so it reaches runtime attaches, not the boot volume): the system stays
+   up, the VHDX volume mounts every time with or without the filter, and the driver's
+   current pool allocations in `verifier /query` do not grow over the cycles.
 
 ## Verification record
 

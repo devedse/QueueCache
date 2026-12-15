@@ -57,13 +57,18 @@ struct QC_EXTENSION
     ULONG WorkerWindow;   // QueueLock: candidates still routed to the worker (QcCallerPathWorkerWindow).
 #endif
 };
+// Attachment policy (QcShouldAttach), read once at load (ReadServiceSettings). LegacySelector: AllowedDriverKey
+// holds a valid LabAllowedDriverKey; read only without class coverage.
 static WCHAR ExpectedDriverKey[512];
 static UNICODE_STRING AllowedDriverKey;
-static BOOLEAN ClassCoverage;
+static BOOLEAN ClassCoverage, LegacySelector;
 // Lab bisection aid for the volume-filter branch (service value DiagnosticMode, read
 // once at load): 1 = attach as a pure pass-through filter (no cache, no threads),
 // 2 = do not mirror DO_POWER_PAGABLE, 4 = skip paging classification at dispatch,
-// 8 = never query the length/geometry (see EnsureDeviceGeometry).
+// 8 = never query the length/geometry (see EnsureDeviceGeometry). Lab faults for the
+// optional setup steps (stabilization R9): 16 = no budget control device, 32 = every
+// volume attached as if its shutdown notification failed (no cache), 64 = no volume
+// attached, as if each request worker failed to start.
 static ULONG DiagnosticMode;
 extern "C" DRIVER_INITIALIZE DriverEntry;
 DRIVER_ADD_DEVICE QcAddDevice;
@@ -1044,7 +1049,8 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
             ZwClose(ext->Worker);
 #endif
 #if QCACHE_CACHE_DRIVER
-            IoUnregisterShutdownNotification(device);
+            if (ext->Cache.ShutdownRegistered) // R9: attached without it if its registration failed.
+                IoUnregisterShutdownNotification(device);
             QcCacheDestroy(&ext->Cache);
 #endif
             auto lower = ext->Lower;
@@ -1571,6 +1577,10 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
 
 NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
 {
+    // Stabilization R9: a failed AddDevice fails the volume's stack, and for the Windows volume the boot. So this
+    // never fails. A volume it cannot attach to safely (no device object, attachment or request worker) starts
+    // without the filter once everything created for it is undone; one attached without its shutdown notification
+    // passes I/O through and refuses a cache (QC_CACHE::ShutdownRegistered).
     // Idempotent migration: class and old per-device registrations may coexist
     // if setup was interrupted. Never attach this driver twice to the same stack.
     auto existing = IoGetAttachedDeviceReference(pdo);
@@ -1585,21 +1595,32 @@ NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
         ObDereferenceObject(existing);
         existing = next;
     }
-    WCHAR key[512] = {};
-    ULONG required = 0;
-    auto status = IoGetDeviceProperty(pdo, DevicePropertyDriverKeyName, sizeof(key), key, &required);
-    if (!NT_SUCCESS(status) || required < sizeof(WCHAR) || required > sizeof(key) ||
-        key[required / sizeof(WCHAR) - 1] != 0)
-        return STATUS_SUCCESS;
-    UNICODE_STRING actual;
-    RtlInitUnicodeString(&actual, key);
-    if (!ClassCoverage && !RtlEqualUnicodeString(&actual, &AllowedDriverKey, TRUE))
+    // R9: class coverage attaches to every volume; only a legacy per-device selection reads this volume's driver key.
+    bool selected = false;
+    if (!ClassCoverage && LegacySelector)
+    {
+        WCHAR key[512] = {};
+        ULONG required = 0;
+        const auto keyStatus = IoGetDeviceProperty(pdo, DevicePropertyDriverKeyName, sizeof(key), key, &required);
+        if (NT_SUCCESS(keyStatus) && required >= sizeof(WCHAR) && required <= sizeof(key) &&
+            key[required / sizeof(WCHAR) - 1] == 0)
+        {
+            UNICODE_STRING actual;
+            RtlInitUnicodeString(&actual, key);
+            selected = RtlEqualUnicodeString(&actual, &AllowedDriverKey, TRUE) != FALSE;
+        }
+    }
+    if (!QcShouldAttach(ClassCoverage != FALSE, LegacySelector != FALSE, selected))
         return STATUS_SUCCESS;
     PDEVICE_OBJECT device = nullptr;
-    status = IoCreateDevice(
+    auto status = IoCreateDevice(
         driver, sizeof(QC_EXTENSION), nullptr, FILE_DEVICE_DISK, FILE_DEVICE_SECURE_OPEN, FALSE, &device);
     if (!NT_SUCCESS(status))
-        return status;
+    {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: not attached to volume PDO %p: no device object (0x%08X)\n", pdo, status);
+        return STATUS_SUCCESS;
+    }
     auto ext = static_cast<QC_EXTENSION*>(device->DeviceExtension);
     RtlZeroMemory(ext, sizeof(*ext));
 #if QCACHE_CACHE_DRIVER
@@ -1612,7 +1633,9 @@ NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     if (!NT_SUCCESS(status))
     {
         IoDeleteDevice(device);
-        return status;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: not attached to volume PDO %p: attachment failed (0x%08X)\n", pdo, status);
+        return STATUS_SUCCESS;
     }
     // Volume stacks (volume.sys, volsnap) are power-pageable: a filter above a
     // pageable driver must be pageable too, so power IRPs arrive at PASSIVE_LEVEL.
@@ -1627,14 +1650,14 @@ NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
 #if QCACHE_CACHE_DRIVER
     // Cache state only (stabilization R5): its offloaded-request threads and drainers start when it is configured.
     QcCacheInitialize(&ext->Cache, device, ext->Lower);
-    status = IoRegisterLastChanceShutdownNotification(device);
+    // R9: without it the volume would not get the shutdown request that writes a cache's data to the disk. It stays
+    // attached and passes I/O through; Configure refuses a cache (QcCachingUnavailable).
+    status = (DiagnosticMode & 32) ? STATUS_INSUFFICIENT_RESOURCES : IoRegisterLastChanceShutdownNotification(device);
+    ext->Cache.ShutdownRegistered = NT_SUCCESS(status) ? TRUE : FALSE;
     if (!NT_SUCCESS(status))
-    {
-        QcCacheDestroy(&ext->Cache);
-        IoDetachDevice(ext->Lower);
-        IoDeleteDevice(device);
-        return status;
-    }
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: volume PDO %p attached without a cache: shutdown notification failed (0x%08X)\n", pdo,
+                   status);
 #endif
 #if QCACHE_SERIALIZED_IO
     KeInitializeSpinLock(&ext->QueueLock);
@@ -1658,17 +1681,23 @@ NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     {
         OBJECT_ATTRIBUTES attrs;
         InitializeObjectAttributes(&attrs, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
-        status = PsCreateSystemThread(&ext->Worker, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, RequestWorker, ext);
+        status = (DiagnosticMode & 64) ? STATUS_INSUFFICIENT_RESOURCES
+                 : PsCreateSystemThread(&ext->Worker, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, RequestWorker, ext);
     }
     if (!NT_SUCCESS(status))
     {
+        // R9: without its request worker the filter cannot route a request, so the volume starts without it. Nothing
+        // has reached this device yet (it is still initializing): undo in reverse order and detach before deleting.
 #if QCACHE_CACHE_DRIVER
-        IoUnregisterShutdownNotification(device);
+        if (ext->Cache.ShutdownRegistered)
+            IoUnregisterShutdownNotification(device);
         QcCacheDestroy(&ext->Cache);
 #endif
         IoDetachDevice(ext->Lower);
         IoDeleteDevice(device);
-        return status;
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: not attached to volume PDO %p: no request worker (0x%08X)\n", pdo, status);
+        return STATUS_SUCCESS;
     }
 #endif
     device->Flags &= ~DO_DEVICE_INITIALIZING;
@@ -1682,22 +1711,22 @@ void QcUnload(PDRIVER_OBJECT driver)
     UNREFERENCED_PARAMETER(driver);
 }
 
-extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registryPath)
+// Stabilization R9: the attachment policy (QcShouldAttach) and the lab switches, read once at load. Nothing here can
+// fail the load: an unreadable service key, or a missing or malformed legacy selector without class coverage,
+// attaches the filter to no volume.
+static void ReadServiceSettings(PUNICODE_STRING registryPath)
 {
-    // No default/all-disk target. Installer records one exact device's driver key.
     OBJECT_ATTRIBUTES attrs;
     InitializeObjectAttributes(&attrs, registryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, nullptr, nullptr);
     HANDLE key = nullptr;
     auto status = ZwOpenKey(&key, KEY_QUERY_VALUE, &attrs);
     if (!NT_SUCCESS(status))
-        return status;
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"LabAllowedDriverKey");
-    alignas(KEY_VALUE_PARTIAL_INFORMATION)
-        UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ExpectedDriverKey)] = {};
-    ULONG required;
-    status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer), &required);
-    // Preserve compatibility with per-device packages while class coverage is
-    // validated. An explicit installer DWORD selects the new attachment model.
+    {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: service key unreadable (0x%08X); attached to no volume\n", status);
+        return;
+    }
+    // An explicit installer DWORD selects class coverage; setup always writes it.
     UNICODE_STRING className = RTL_CONSTANT_STRING(L"ClassCoverage");
     alignas(KEY_VALUE_PARTIAL_INFORMATION)
         UCHAR classBuffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)] = {};
@@ -1717,19 +1746,42 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registryP
         if (diagnosticValue->Type == REG_DWORD && diagnosticValue->DataLength == sizeof(ULONG))
             DiagnosticMode = *reinterpret_cast<ULONG*>(diagnosticValue->Data);
     }
+    if (!ClassCoverage)
+    {
+        // Legacy per-device selection (lab bring-up, early per-device installs): one volume's exact driver key, a
+        // REG_SZ of at least one character, terminated and without an embedded NUL. Class coverage never reads it.
+        UNICODE_STRING name = RTL_CONSTANT_STRING(L"LabAllowedDriverKey");
+        alignas(KEY_VALUE_PARTIAL_INFORMATION)
+            UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ExpectedDriverKey)] = {};
+        ULONG required;
+        status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer), &required);
+        auto value = reinterpret_cast<KEY_VALUE_PARTIAL_INFORMATION*>(buffer);
+        const ULONG bytes = NT_SUCCESS(status) && value->Type == REG_SZ ? value->DataLength : 0;
+        if (bytes >= 2 * sizeof(WCHAR) && bytes <= sizeof(ExpectedDriverKey) && bytes % sizeof(WCHAR) == 0)
+        {
+            RtlCopyMemory(ExpectedDriverKey, value->Data, bytes);
+            // Terminated before RtlInitUnicodeString scans it.
+            if (ExpectedDriverKey[bytes / sizeof(WCHAR) - 1] == 0)
+            {
+                RtlInitUnicodeString(&AllowedDriverKey, ExpectedDriverKey);
+                LegacySelector = AllowedDriverKey.Length + sizeof(WCHAR) == bytes ? TRUE : FALSE;
+            }
+        }
+        if (!LegacySelector)
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "QueueCache: ClassCoverage is not 1 and LabAllowedDriverKey is missing or malformed (0x%08X); "
+                       "attached to no volume\n",
+                       status);
+    }
     ZwClose(key);
-    if (!NT_SUCCESS(status))
-        return status;
-    auto value = reinterpret_cast<KEY_VALUE_PARTIAL_INFORMATION*>(buffer);
-    if (value->Type != REG_SZ || value->DataLength < 2 * sizeof(WCHAR) ||
-        value->DataLength > sizeof(ExpectedDriverKey) || value->DataLength % sizeof(WCHAR) != 0)
-        return STATUS_INVALID_PARAMETER;
-    RtlCopyMemory(ExpectedDriverKey, value->Data, value->DataLength);
-    if (ExpectedDriverKey[value->DataLength / sizeof(WCHAR) - 1] != 0)
-        return STATUS_INVALID_PARAMETER;
-    RtlInitUnicodeString(&AllowedDriverKey, ExpectedDriverKey);
-    if (AllowedDriverKey.Length + sizeof(WCHAR) != value->DataLength)
-        return STATUS_INVALID_PARAMETER;
+}
+
+extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registryPath)
+{
+    // Stabilization R9: this Volume-class upper filter is in every volume's stack, the Windows volume's too, and a
+    // failed load fails each of those stacks. So nothing here fails it: attachment needs no particular service value
+    // (ReadServiceSettings), and the budget's control device is optional.
+    ReadServiceSettings(registryPath);
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i)
         driver->MajorFunction[i] = QcDispatch;
     driver->DriverExtension->AddDevice = QcAddDevice;
@@ -1737,5 +1789,12 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registryP
 #if QCACHE_CACHE_DRIVER
     QcRamDirectInitialize();
 #endif
-    return QcBudgetInitialize(driver);
+    // The shared memory budget is set up in any case; only its control device can fail. Without it no RAM disk can
+    // reserve memory, register Direct access or read the startup session (each request is refused), while volume
+    // caches keep the same budget and limit.
+    const auto budget = QcBudgetInitialize(driver, (DiagnosticMode & 16) != 0);
+    if (!NT_SUCCESS(budget))
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "QueueCache: budget control device not created (0x%08X); RAM disks are unavailable\n", budget);
+    return STATUS_SUCCESS;
 }

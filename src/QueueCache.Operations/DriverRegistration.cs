@@ -26,8 +26,12 @@ public sealed record FilterRegistration(bool ServiceInstalled, bool AllVolumes, 
             problems.Add("QueueCache appears more than once in the Volume-class upper filters. Reinstall QueueCache.");
         if (DiskClassUpperFilters.Contains(Service, StringComparer.OrdinalIgnoreCase))
             problems.Add("An earlier disk-level QueueCache registration is still present. Reinstall QueueCache.");
+        // Without class coverage the driver attaches only to the volume a valid driver key names, and with none to no
+        // volume at all (stabilization R9).
         if (ServiceInstalled && !AllVolumes)
-            problems.Add($"QueueCache is restricted to one volume by a lab setting (ClassCoverage 0, driver key {RestrictedDriverKey ?? "unset"}). Reinstall QueueCache to cover every volume.");
+            problems.Add(string.IsNullOrEmpty(RestrictedDriverKey)
+                ? "QueueCache attaches to no volume: a lab setting (ClassCoverage 0) restricts it to one volume, but no driver key is set. Reinstall QueueCache to cover every volume."
+                : $"QueueCache is restricted to one volume by a lab setting (ClassCoverage 0, driver key {RestrictedDriverKey}). Reinstall QueueCache to cover every volume.");
         if (DiagnosticMode != 0)
             problems.Add($"The lab DiagnosticMode value is {DiagnosticMode}; remove it and restart Windows.");
         return problems;

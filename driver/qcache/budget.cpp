@@ -29,7 +29,7 @@ struct RESERVATION
 static constexpr ULONG Tag = 'bRCQ';
 static const GUID ControlClass = {0x7c67ec5a,0x88df,0x4dd0,{0xb1,0x2e,0x8d,0x25,0xee,0x3b,0x41,0x97}};
 
-NTSTATUS QcBudgetInitialize(PDRIVER_OBJECT driver)
+NTSTATUS QcBudgetInitialize(PDRIVER_OBJECT driver, bool labNoControlDevice)
 {
     ExInitializeFastMutex(&ReservationLock);
     InitializeListHead(&Reservations);
@@ -41,10 +41,16 @@ NTSTATUS QcBudgetInitialize(PDRIVER_OBJECT driver)
     // query, and return the real failure to that caller without inventing an epoch.
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Device\\QueueCacheBudget");
     UNICODE_STRING security = RTL_CONSTANT_STRING(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-    auto status = IoCreateDeviceSecure(driver, 0, &name, FILE_DEVICE_UNKNOWN,
-        FILE_DEVICE_SECURE_OPEN, FALSE, &security, &ControlClass, &ControlDevice);
-    if (NT_SUCCESS(status)) ControlDevice->Flags &= ~DO_DEVICE_INITIALIZING;
-    return status;
+    // Stabilization R9: a failure here no longer fails DriverEntry. The budget above is complete without this device;
+    // ControlDevice stays null (QcBudgetOwnsDevice, QcBudgetDestroy), so no RAM disk can reach the budget, and each
+    // of its requests is refused (it cannot open the device).
+    PDEVICE_OBJECT device = nullptr;
+    auto status = labNoControlDevice ? STATUS_INSUFFICIENT_RESOURCES : IoCreateDeviceSecure(driver, 0, &name,
+        FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &security, &ControlClass, &device);
+    if (!NT_SUCCESS(status)) return status;
+    ControlDevice = device; // Before it can be opened: dispatch tells it from the volume filters by this pointer.
+    ControlDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
 }
 bool QcBudgetOwnsDevice(PDEVICE_OBJECT device) { return device == ControlDevice; }
 static NTSTATUS EnsureStartupEpoch()

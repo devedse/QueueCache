@@ -64,6 +64,27 @@ all exist, and an active, paused or faulted cache keeps them for its drain, flus
 Retry. Lab faults 12, 13 and 14 (`qcache lab-fault`) fail the next start at its first
 thread, after half the offloaded-request threads, or at its last thread.
 
+The filter is a boot-start Volume-class upper filter, in every volume's stack including
+the Windows volume's, so a failed load (`DriverEntry`) or attach (`QcAddDevice`) would
+stop that volume, or Windows, from starting. Since stabilization R9 neither can fail.
+The attachment policy comes first (`QcShouldAttach` in `cachepolicy.h`): `ClassCoverage`
+1, which setup writes, attaches to every volume and never reads the legacy
+`LabAllowedDriverKey`; without it only the volume whose driver key equals a valid
+`LabAllowedDriverKey` is attached, and a missing or malformed value (or an unreadable
+service key) attaches to none, so a bad value never widens coverage. Optional parts
+degrade instead. The shared memory budget is in-memory state that cannot fail; if its
+control device (`\Device\QueueCacheBudget`, through which the RAM-disk provider reserves
+memory) cannot be created, the driver loads without it, the provider's requests are
+refused, and volume caches keep the same budget. A volume that cannot get a device
+object, an attachment or its request worker starts without the filter once everything
+created for it is undone (management finds no filter there). A volume whose last-chance
+shutdown notification cannot be registered stays attached and passes I/O through, but
+Configure refuses a cache with `STATUS_DEVICE_NOT_READY` before any memory or thread
+exists (`CacheControlFailure` explains ERROR_NOT_READY from Configure), because the
+shutdown request that writes a cache to the disk would not reach it. Each case is
+logged with `DbgPrintEx` and happens before a cache exists. `DiagnosticMode` 16, 32 and
+64 simulate them in the lab ([lab switches](CACHE_POLICIES.md#volume-filter-lab-switches)).
+
 New tasks default to:
 
 - Fast write behavior, requiring explicit volatility acknowledgement in the CLI;

@@ -334,6 +334,19 @@ Check((registration with { VolumeClassUpperFilters = ["qcachelab", "volsnap"] })
 Check((registration with { VolumeClassUpperFilters = ["volsnap", "qcachelab", "qcachelab"] }).Problems().Count == 1, "a duplicate registration is reported");
 Check((registration with { DiskClassUpperFilters = ["partmgr", "qcachelab"] }).Problems().Count == 1, "a leftover disk-level registration is reported");
 Check((registration with { AllVolumes = false }).Problems().Count == 1, "a single-volume lab restriction is reported");
+// R9: without class coverage and without a driver key the driver loads but attaches to no volume; say so.
+foreach (var unset in new[] { null, "" })
+    Check((registration with { AllVolumes = false, RestrictedDriverKey = unset }).Problems().Single().Contains("attaches to no volume"),
+        "a lab restriction without a driver key is reported as covering no volume");
+Check(!(registration with { AllVolumes = false }).Problems().Single().Contains("no volume"), "a lab restriction to a named driver key covers that volume");
+// R9: Configure's ERROR_NOT_READY means the volume was attached without its shutdown notification; other refusals
+// (and ERROR_NOT_READY from Enable, a cache without memory) keep the generic text.
+Check(CacheControlFailure.CachingUnavailable == 21, "QcCachingUnavailable (STATUS_DEVICE_NOT_READY) reaches management as ERROR_NOT_READY");
+Check(CacheControlFailure.Message(WriteCacheAction.Configure, 21).StartsWith("QueueCache cannot cache this volume") &&
+    CacheControlFailure.Message(WriteCacheAction.Configure, 21).Contains("restart Windows"), "caching unavailable on a volume names the cause and the remedy");
+Check(CacheControlFailure.Message(WriteCacheAction.Enable, 21) == "Cache Enable failed. Inspect cache-status; dirty buffers may be retained." &&
+    CacheControlFailure.Message(WriteCacheAction.Configure, 1450) == "Cache Configure failed. Inspect cache-status; dirty buffers may be retained.",
+    "other control failures keep their text");
 Check((registration with { DiagnosticMode = 8 }).Problems().Count == 1, "a lab diagnostic mode is reported");
 Check((registration with { ServiceInstalled = false, AllVolumes = false }).Problems().Count == 1, "a missing installation is reported once");
 Check(s.Enabled && s.LastError == unchecked((int)0xC000009A), "flags and signed NTSTATUS");

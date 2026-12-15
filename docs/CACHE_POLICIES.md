@@ -117,9 +117,14 @@ other users); the lab VM was converted by hand.
 problems and support only; it must be absent or 0 in normal use, and every
 cache-changing verification suite refuses to run otherwise: 1 = pure pass-through,
 2 = do not mirror `DO_POWER_PAGABLE`, 4 = skip paging classification at dispatch,
-8 = never query the length or sector size. `ClassCoverage` 0 with
-`LabAllowedDriverKey` restricts the filter to one volume's driver key (first-boot
-bring-up); the installer always sets `ClassCoverage` 1.
+8 = never query the length or sector size. Lab faults for the optional setup steps
+(stabilization R9): 16 = no budget control device (RAM disks unavailable), 32 = every
+volume attached as if its shutdown notification failed (passes I/O through, no
+cache), 64 = no volume attached, as if each request worker failed to start.
+`ClassCoverage` 0 with a valid `LabAllowedDriverKey` restricts the filter to one
+volume's driver key (first-boot bring-up); without a valid one (missing, not a
+string, empty or too long) the driver loads and attaches to no volume. The installer
+always sets `ClassCoverage` 1, which ignores `LabAllowedDriverKey`.
 
 ### Volume filter limitations
 

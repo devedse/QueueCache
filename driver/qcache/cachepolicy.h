@@ -112,6 +112,15 @@ constexpr bool QcCacheNeedsWorkers(bool allocated, LONG flushOrderMode)
 }
 // Ordering is off by default, so a newly attached volume starts no optional thread.
 static_assert(!QcCacheNeedsWorkers(false, QcDefaultFlushOrder));
+// Stabilization R9: the volumes this Volume-class upper filter attaches to (QcAddDevice). It is in every volume's
+// stack, the Windows volume's too, so no service value may fail its load or a volume's start. ClassCoverage 1, which
+// setup writes, covers every volume and never reads LabAllowedDriverKey. Otherwise (lab bring-up, early per-device
+// installs) only the volume whose driver key equals a valid LabAllowedDriverKey is attached; with a missing or
+// malformed one, none: a bad selector never widens coverage.
+constexpr bool QcShouldAttach(bool classCoverage, bool selectorValid, bool selectorMatches)
+{
+    return classCoverage || (selectorValid && selectorMatches);
+}
 // Registered special paths are supported by the safe paging-range protocol.
 // Reservations and selection still serialize under RoutingLock. Negative counts
 // are invalid; lab FUA mode remains limited to a disk without special paths.

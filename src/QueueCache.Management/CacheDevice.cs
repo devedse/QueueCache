@@ -135,7 +135,10 @@ public sealed class CacheDevice : IDisposable
         BinaryPrimitives.WriteUInt64LittleEndian(command.AsSpan(16), budgetBytes);
         BinaryPrimitives.WriteUInt64LittleEndian(command.AsSpan(24), value);
         if (!Native.DeviceIoControlCommand(handle, WriteControlIoctl, command, (uint)command.Length, IntPtr.Zero, 0, out var returned, IntPtr.Zero))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), $"Cache {action} failed. Inspect cache-status; dirty buffers may be retained.");
+        {
+            var error = Marshal.GetLastWin32Error();
+            throw new Win32Exception(error, CacheControlFailure.Message(action, error));
+        }
         if (returned != 0)
             throw new InvalidDataException("Unexpected cache control response.");
     }
@@ -234,4 +237,20 @@ public sealed class CacheDevice : IDisposable
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
         internal static extern uint QueryDosDeviceW(string? name, [Out] char[] target, int capacity);
     }
+}
+
+/// <summary>The text of a refused <see cref="CacheDevice.Control"/> request, by its action and Win32 error.</summary>
+public static class CacheControlFailure
+{
+    /// <summary>ERROR_NOT_READY, which Configure returns only on a volume that the driver attached without its
+    /// shutdown notification (stabilization R9): the volume works without a cache, and caching is refused because the
+    /// shutdown request that writes a cache's data to the disk would not reach it.</summary>
+    public const int CachingUnavailable = 21;
+
+    public static string Message(WriteCacheAction action, int error) =>
+        action == WriteCacheAction.Configure && error == CachingUnavailable
+            ? "QueueCache cannot cache this volume: when Windows attached it, QueueCache could not register for the " +
+              "shutdown request that writes cached data to the disk. The volume works normally without a cache; " +
+              "restart Windows (or reconnect the disk) to try again."
+            : $"Cache {action} failed. Inspect cache-status; dirty buffers may be retained.";
 }

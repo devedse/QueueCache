@@ -47,6 +47,12 @@ constexpr bool PolicyChecks()
     if (QcCacheNeedsWorkers(false, 0) || !QcCacheNeedsWorkers(true, 0) || !QcCacheNeedsWorkers(false, 1) ||
         !QcCacheNeedsWorkers(false, 2) || !QcCacheNeedsWorkers(true, 1))
         return false;
+    // R9: class coverage attaches to every volume whatever the legacy selector (valid, missing or malformed);
+    // without it only to the volume a valid selector names, and a missing or malformed selector to none.
+    if (!QcShouldAttach(true, true, true) || !QcShouldAttach(true, true, false) || !QcShouldAttach(true, false, false) ||
+        !QcShouldAttach(false, true, true) || QcShouldAttach(false, true, false) || QcShouldAttach(false, false, false) ||
+        QcShouldAttach(false, false, true))
+        return false;
     // #13: only frontier work wakes ordered drainers; unordered writes keep their policy wake-up.
     if (!QcSealWakes(4, 5, 0) || QcSealWakes(4, 5, 4096) || QcSealWakes(3, 5, 0) ||
         !QcWriteWakes(false, false, 5, 4) || !QcWriteWakes(true, false, 4, 4) ||

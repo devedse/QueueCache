@@ -282,6 +282,9 @@ static_assert(QcLabAllocationFailures < QcLowerAllocationAttempts);
 // Lab faults 12-14 (stabilization R5): the next start of a cache's offloaded-request threads and drainers fails, as
 // if thread creation had failed, at its first creation, after half the offloaded-request threads, or at its last.
 static constexpr ULONG QcLabWorkerStartFirst = 12, QcLabWorkerStartMiddle = 13, QcLabWorkerStartLast = 14;
+// Stabilization R9: Configure's refusal on a volume attached without its shutdown notification (ShutdownRegistered).
+// No other Configure failure returns it, so management names the cause (ERROR_NOT_READY, CacheControlFailure).
+static constexpr NTSTATUS QcCachingUnavailable = STATUS_DEVICE_NOT_READY;
 // The optional threads of a cache (R5): none on an inactive volume; see QcCacheNeedsWorkers (cachepolicy.h).
 enum : LONG
 {
@@ -601,6 +604,11 @@ struct QC_CACHE
     LONGLONG RangeStart, RangeEnd;
     BOOLEAN BlockedPlacement; // partmgr below us would reject generated background writes.
     BOOLEAN OwnedRamDevice;   // Correlated against an active kernel-owned budget reservation.
+    // Stabilization R9: set by QcAddDevice once the last-chance shutdown notification is registered (before the
+    // request worker starts; never changed later). Without it the volume gets no shutdown request, which writes a
+    // cache's data to the disk, so it is attached and passes I/O through, and Configure refuses a cache
+    // (QcCachingUnavailable).
+    BOOLEAN ShutdownRegistered;
     volatile LONG Gone, PagingPathCount;
     volatile LONG PagingUsageCount, HibernationUsageCount, DumpUsageCount;
     volatile LONG64 UsageInRequests[3], UsageOutRequests[3];
