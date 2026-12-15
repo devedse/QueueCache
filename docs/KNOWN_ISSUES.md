@@ -46,6 +46,7 @@ still to do. Open items link to their details.
 | [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Host model checks only; not yet built by CI or run on the VM |
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). Host model checks only; not yet built by CI or run on the VM |
 | [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; not yet built by CI, and the test VM has no known way to power down a volume's device (R10) |
+| [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | The build after 0.4.932.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). Host checks only; not yet built by CI or run on the VM (`ram-reset`) |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK is not VM-tested |
@@ -1336,6 +1337,94 @@ stays in RAM, and `qcache lab-fault <volume> 0` after each case:
    unwritten; after Retry, `qcache policy flush` counts one more lower flush and succeeds.
 4. Already faulted: arm lab fault 1 and let `qcache policy flush` fail before sleeping:
    the power-down counts a failed drain with no new lower write, and recovery is as in 2.
+
+### A Storport bus reset completes the RAM disk's queued writes
+
+Found by review (stabilization R4); inferred from the code, never observed. The RAM disk
+provider (`qcramdisk`, a Storport virtual miniport) completes most requests inside StartIo,
+but hands a write of 128 KiB or more to a per-processor worker thread when its adaptive
+policy chooses one (mostly while other writes are in flight): StartIo returns, the request
+waits in the worker's queue (linked through its SRB extension) and the worker copies and
+completes it. [Microsoft's contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/storport/nc-storport-hw_reset_bus):
+Storport pauses the adapter's queues and calls `HwStorResetBus` at DISPATCH_LEVEL holding
+the StartIo lock, and the miniport completes the requests it received through StartIo
+during that routine, with `SRB_STATUS_BUS_RESET` if necessary. Storport resets the bus when a
+request times out and when a program asks (`IOCTL_STORAGE_RESET_BUS`,
+`IOCTL_STORAGE_BREAK_RESERVATION`); its multi-tier reset first tries a logical-unit and a
+target reset, which the provider does not support. Up to 0.4.932.1 the reset routine
+returned success and did nothing, so writes waiting in a worker queue stayed outstanding
+through the reset. They
+were not lost and nothing was completed twice: the workers never wait, so they copied and
+completed those writes, successfully, a moment later, and no request was handed back to
+Storport while a worker could still use it.
+
+**Fix (the build after 0.4.932.1):**
+
+- The reset removes every write still waiting in a worker queue, under that worker's queue
+  lock, and completes it with `SRB_STATUS_BUS_RESET` without copying it; Windows' disk class
+  driver sends it again. Its admission is undone as a worker's completion would: the write
+  gate's count that Freeze and read-only wait for, the disk's outstanding-transfer count and
+  its reference (removal waits for those) each drop once.
+- Removal from a queue under its lock is the only way to own such a request, for a worker
+  as for the reset, so each completes exactly once, and no queue link in Storport's SRB
+  extension survives its completion. No interlocked state was added; the requests' path
+  costs nothing more.
+- A write a worker already took is being copied (at PASSIVE_LEVEL, possibly on the
+  processor the reset runs on) and completes normally once copied; the reset never waits
+  for a worker and never completes a request a worker still uses. This reads the
+  contract's "if necessary" as allowing a request that completes on its own moments later;
+  Storport's `ResetDetected` description likewise leaves active requests to the miniport.
+  The VM run has to confirm that Storport accepts it.
+- Large reads are copied before StartIo returns (also when idle workers help), and the
+  reset runs under the same StartIo lock, so no read, and no split of one, is ever in
+  progress during a reset. The helper requests of Direct access copies and asynchronous
+  Direct reads are not Storport requests: the reset leaves them queued.
+
+Not changed: the logical-unit and target reset requests still fail as unsupported, so a
+reset ends at the bus reset. `ScsiStopAdapter` and `ScsiRestartAdapter` only record a flag
+that nothing reads; the workers run across them and finish what they hold, and
+`FreeAdapter` still withdraws Direct access and stops the workers after they finish their
+queues. The admitted-write counters (`WriteBytes`, and `WriteRequests` in `disk
+statistics`) count a write each time StartIo admits it, so a write the reset completed
+counts again when Windows resends it; the write generation also advances again. No new
+counter: the RAM disk statistics reply has a fixed size without a version, so adding one
+would break older management against a newer provider.
+
+**Verification gap:** host checks only. A host model (kept outside the repository)
+compiled the exact text of the new `ResetTransfers` with g++ against stub WDK calls and ran
+it under AddressSanitizer, resetting repeatedly under a stand-in for the StartIo lock while
+a StartIo thread queued writes under the same lock, one to four worker threads took and
+finished them, and a Direct-access thread posted and withdrew help requests. In three runs
+of 1,200,000 writes (about 40% completed by a reset) every write completed exactly once,
+never while still linked or being copied, the write gate, outstanding count and disk
+references balanced, and every help request was taken or withdrawn once; a sequential case
+left help requests and a request on another bus linked, in order. Seven mutations (no kind
+check, no bus check, completing before unlinking, scanning without the queue lock, a
+missing write-gate end or reference release, a double outstanding decrement) each failed
+it. The management tests check the `ram-reset` plan
+(plan 229): its single case, slot layout, reset request layouts and IOCTL codes, the byte
+oracle (a stale generation or another slot's data is found and named), the witness
+arithmetic, every verdict and the check list, and on Windows that a missing check or an
+unexercised reset fails the run. The Windows build (warnings as errors) has not compiled the
+new reset routine, and nothing has run on the VM. Which control reaches `HwStorResetBus`
+is undocumented for `IOCTL_STORAGE_RESET_BUS` on a Storport disk;
+`IOCTL_STORAGE_BREAK_RESERVATION` is documented to end at the bus reset when the logical-unit
+and target resets fail, as they do here. Next, on the VM with Driver Verifier on
+`qcramdisk.sys` (flags `0x209bb`) and the build under test loaded:
+
+1. `qcache developer verify Q: --suite ram-reset --output <evidence folder>`. Expect all five
+   checks PASS; `resets-under-load` names, per control, the resets accepted and the write
+   bytes a reset completed. A bugcheck, a hang (writes outstanding 60 s after the last
+   reset, or Freeze not done in 30 s) or a byte mismatch blocks the change; keep the dump
+   and the run folder.
+2. Negative control, when 0.4.932.1's provider is installed for another reason: the same
+   suite must fail `queued-writes-reset` (no write bytes above the written ones) with every
+   other check passing. If the new build also shows no surplus, neither control reached the
+   reset routine while writes waited: the fixture cannot force the reset, and R4 stays
+   unverified (a timeout-triggered reset would need a lab hook that holds a worker).
+3. Not covered by the suite: a reset during disk removal, stop/restart of the adapter
+   (power transitions, R10), a second RAM disk on the same adapter during the resets, and
+   Direct access (whose requests are not Storport requests).
 
 ## Verification record
 

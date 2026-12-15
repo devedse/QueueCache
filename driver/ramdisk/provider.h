@@ -54,7 +54,8 @@ constexpr ULONG MaxWorkers = 16, WorkerSpinMicroseconds = 50, WorkerMinBytes = 1
 struct ADAPTER;
 enum WORK_KIND : UCHAR { WorkRequest, WorkHelp, WorkAsyncHelp };
 struct WORK { LIST_ENTRY Link; WORK_KIND Kind; };
-// A transfer admitted by StartIo and completed by a worker thread (lives in the SRB extension).
+// A transfer admitted by StartIo and completed by a worker thread, or by a bus reset while it still waits
+// in a worker queue (lives in the SRB extension).
 struct REQUEST { WORK Work; PSCSI_REQUEST_BLOCK Srb; DISK* Disk; PUCHAR Buffer; ULONGLONG Offset; ULONG Bytes; BOOLEAN Write; LONG64 Started; };
 struct WORKER
 {
@@ -106,6 +107,7 @@ void StartWorkers(ADAPTER* adapter);
 void StopWorkers(ADAPTER* adapter);
 bool UseWorker(ADAPTER* adapter, DISK* disk, ULONG bytes, bool write);
 void QueueTransfer(ADAPTER* adapter, REQUEST* request);
+void ResetTransfers(ADAPTER* adapter, ULONG pathId); // HwStorResetBus: DISPATCH_LEVEL, StartIo lock held.
 void CopySplit(ADAPTER* adapter, QC_RAM_STORE* store, ULONGLONG offset, PUCHAR buffer, ULONG bytes, bool write);
 QC_RAM_LARGE_COPY LargeCopy;
 QC_RAM_LARGE_READ_ASYNC LargeReadAsync;

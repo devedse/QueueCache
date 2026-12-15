@@ -59,6 +59,48 @@ static void Finish(ADAPTER* adapter, REQUEST* request)
     StorPortNotification(RequestComplete, adapter, request->Srb);
     KeLowerIrql(irql);
 }
+// Storport bus reset (HwStorResetBus: DISPATCH_LEVEL, StartIo lock held, so no StartIo is admitting
+// or splitting a transfer). A SCSI transfer still waiting in a worker queue is completed here with
+// SRB_STATUS_BUS_RESET, which the class driver retries. Taking a request off its queue under the
+// worker's lock is the only way to own it, for a worker (WorkerMain) as for this reset: each request
+// is completed exactly once, by one of them, and its queue link (in the SRB extension) is gone before
+// Storport owns the SRB again. A request a worker already took is being copied and completes normally:
+// the copy waits for nothing, while a reset must not wait at DISPATCH_LEVEL for a worker that copies at
+// PASSIVE_LEVEL, possibly on this processor. Help requests (CopySplit, asynchronous Direct reads) are
+// not Storport requests and stay queued.
+void ResetTransfers(ADAPTER* adapter, ULONG pathId)
+{
+    NT_ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    LIST_ENTRY detached; InitializeListHead(&detached);
+    for (ULONG i = 0; i < adapter->WorkerCount; ++i)
+    {
+        auto worker = &adapter->Workers[i];
+        KeAcquireSpinLockAtDpcLevel(&worker->Lock);
+        for (auto entry = worker->Queue.Flink; entry != &worker->Queue;)
+        {
+            const auto next = entry->Flink;
+            const auto work = CONTAINING_RECORD(entry, WORK, Link);
+            if (work->Kind == WorkRequest && static_cast<ULONG>(CONTAINING_RECORD(work, REQUEST, Work)->Srb->PathId) == pathId)
+            {
+                RemoveEntryList(entry);
+                InsertTailList(&detached, entry);
+            }
+            entry = next;
+        }
+        KeReleaseSpinLockFromDpcLevel(&worker->Lock);
+    }
+    while (!IsListEmpty(&detached))
+    {
+        auto request = CONTAINING_RECORD(CONTAINING_RECORD(RemoveHeadList(&detached), WORK, Link), REQUEST, Work);
+        auto disk = request->Disk; auto srb = request->Srb;
+        // Undo what StartIo admitted, as Finish does after its copy; nothing was copied.
+        if (request->Write) QcRamStoreEndWrite(&disk->Store);
+        InterlockedDecrement(&disk->Outstanding);
+        DereferenceDisk(disk);
+        srb->SrbStatus = SRB_STATUS_BUS_RESET; srb->DataTransferLength = 0;
+        StorPortNotification(RequestComplete, adapter, srb);
+    }
+}
 static void CopyChunks(SPLIT* split, bool helper = false)
 {
     ULONG copied = 0;
@@ -103,6 +145,7 @@ static void WorkerMain(PVOID context)
         KeAcquireSpinLockAtDpcLevel(&worker->Lock);
         if (!IsListEmpty(&worker->Queue))
         {
+            // Removal claims the work; a bus reset may instead remove a waiting request (ResetTransfers).
             work = CONTAINING_RECORD(RemoveHeadList(&worker->Queue), WORK, Link);
             // Taken and Helpers change under the queue lock that CopySplit's withdrawal holds.
             if (work->Kind == WorkHelp)

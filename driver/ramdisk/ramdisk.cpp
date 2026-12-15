@@ -55,7 +55,14 @@ BOOLEAN Initialize(PVOID extension)
     }
     return TRUE;
 }
-BOOLEAN ResetBus(PVOID, ULONG) { return TRUE; }
+// Storport pauses the adapter's queues and calls this at DISPATCH_LEVEL holding the StartIo lock. StartIo
+// completes every request it does not queue to a worker, so the requests still waiting in worker queues are
+// the only ones received and not executing; they complete here with SRB_STATUS_BUS_RESET (ResetTransfers).
+BOOLEAN ResetBus(PVOID extension, ULONG pathId)
+{
+    ResetTransfers(static_cast<ADAPTER*>(extension), pathId);
+    return TRUE;
+}
 SCSI_ADAPTER_CONTROL_STATUS AdapterControl(PVOID extension, SCSI_ADAPTER_CONTROL_TYPE type, PVOID parameters)
 {
     auto adapter = static_cast<ADAPTER*>(extension);

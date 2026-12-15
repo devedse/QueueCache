@@ -46,7 +46,7 @@ public sealed record TreeDecisionCase(
 /// <summary>Versioned scenarios are data; they never choose filenames themselves.</summary>
 public static class VerificationPlan
 {
-    public const int Version = 228;
+    public const int Version = 229;
     public const string ParallelCopiesSuite = "parallel-copies";
     public const int StressDefaultSeconds = 240;
     /// <summary>Suites that raise the cache's lifetime error count on purpose through lab faults and recover each with
@@ -123,6 +123,7 @@ public static class VerificationPlan
         "ram-read-async",
         "ram-read-async-lifecycle",
         "ram-write-reference",
+        RamResetPlan.Suite,
         "write-performance",
         "sequential-resident",
         "cache-layout",
@@ -234,6 +235,7 @@ public static class VerificationPlan
         PagingReadProgressScenario.Suite => [new("paging-read-progress-v215", PagingReadProgressScenario.Suite)],
         "cache-concurrency" => [new("concurrent-neighbor-sectors", "concurrent-sectors")],
         SharedBlockWritePlan.Suite => SharedBlockWritePlan.Cases(),
+        RamResetPlan.Suite => RamResetPlan.Cases(),
         "partial-read-accounting" => [new("partial-read-accounting", "partial-read-accounting")],
         var suite when IsRamReadSuite(suite) => [new("ram-read-reference", "ram-read-reference")],
         "flush-order" => [new("flush-order-v224", "flush-order")],
@@ -519,6 +521,8 @@ public static class VerificationPlan
             throw new ArgumentException("paging-read-progress requires --budget-mib 256, a fresh disposable NTFS lab, and no DiskSpd/case filter.");
         if (options.Suite == SharedBlockWritePlan.Suite && (options.DiskSpd is not null || options.CaseFilter is not null))
             throw new ArgumentException($"{SharedBlockWritePlan.Suite} sizes its own cache and files and takes no DiskSpd or case filter.");
+        if (options.Suite == RamResetPlan.Suite && (options.DiskSpd is not null || options.CaseFilter is not null))
+            throw new ArgumentException($"{RamResetPlan.Suite} owns its RAM disk and workload and takes no DiskSpd or case filter.");
         if (!Suites.Contains(options.Suite))
         {
             throw new ArgumentException("Unknown verification suite.");

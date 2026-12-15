@@ -46,7 +46,7 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 228, "plan 228 adds the standalone shared-block-writes suite (R2) without expanding the retained matrix");
+        Check(VerificationPlan.Version == 229, "plan 229 adds the standalone ram-reset suite (R4) without expanding the retained matrix");
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&
@@ -1785,6 +1785,24 @@ internal static class VerificationRunnerTests
                         "shared-block failures retain completion and independent restoration evidence");
                     OwnedProcess.EnsureStopped(directory);
                 }
+                foreach (var mode in new[] { "ram-reset-success", "ram-reset-incomplete", "ram-reset-unexercised" })
+                {
+                    var parent = store.PathFor(mode);
+                    var runner = new VerificationRunner(executable, [.. prefix, "--fake-verification", mode], store.PathFor("leases"));
+                    var exit = await runner.RunAsync(new("Q:", Suite: RamResetPlan.Suite, Output: parent),
+                        new InlineProgress(_ => { }), CancellationToken.None);
+                    var directory = Directory.GetDirectories(parent).Single();
+                    using var state = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "status.json")));
+                    using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "manifest.json")));
+                    var success = mode == "ram-reset-success";
+                    Check((exit == 0) == success && state.RootElement.GetProperty("Status").GetString() == (success ? "COMPLETED" : "INCOMPLETE") &&
+                        state.RootElement.GetProperty("Expected").GetInt32() == 1 &&
+                        manifest.RootElement.GetProperty("ExpectedCases")[0].GetString() == RamResetPlan.CaseId,
+                        "ram-reset completes only with all five checks, a missing check or an unexercised reset path stops it: " + mode);
+                    Check(File.Exists(Path.Combine(directory, "restored.json")) && File.Exists(Path.Combine(directory, "FINISHED.txt")),
+                        "ram-reset runs retain completion and independent restoration evidence");
+                    OwnedProcess.EnsureStopped(directory);
+                }
                 foreach (var mode in new[] { "ram-reference-empty", "ram-reference-failed" })
                 foreach (var suiteName in new[] { "ram-read-reference" })
                 {
@@ -2248,6 +2266,14 @@ internal static class VerificationRunnerTests
             reply = mode == "shared-block-incomplete" ? complete[..^1] : mode == "shared-block-offloaded"
                 ? complete.Select(check => check.Name.EndsWith("/trailing-edge", StringComparison.Ordinal)
                     ? check with { Result = "FAIL", Detail = "fixture: a partial-edge write copy was offloaded" } : check).ToArray()
+                : complete;
+        }
+        if (job.Operation == RamResetPlan.Operation)
+        {
+            var complete = RamResetPlan.CheckNames.Select(name => new QueueCache.Operations.CheckResult(name, "PASS", "fixture")).ToArray();
+            reply = mode == "ram-reset-incomplete" ? complete[..^1] : mode == "ram-reset-unexercised"
+                ? complete.Select(check => check.Name == RamResetPlan.CheckNames[2]
+                    ? check with { Result = "FAIL", Detail = "fixture: no reset completed a queued write" } : check).ToArray()
                 : complete;
         }
         if (job.Operation is "disk-removal-eject" or "disk-removal-eject-windows")

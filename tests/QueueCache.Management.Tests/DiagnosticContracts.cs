@@ -36,7 +36,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 228, "plan 228 adds the shared-block-writes suite (R2); 226 and 227 belong to the unmerged placement experiment");
+        Check(VerificationPlan.Version == 229, "plan 229 adds the ram-reset suite (R4); 228 added shared-block-writes (R2); 226 and 227 belong to the unmerged placement experiment");
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
         Check(VerificationPlan.Integrity(progressOptions).Single().Id == "paging-read-progress-v215" &&
@@ -1008,6 +1008,7 @@ internal static class DiagnosticContracts
         CompareDrainContracts.Run(Check, Reject);
         CompareDrainReadContracts.Run(Check, Reject);
         SharedBlockWriteContracts.Run(Check, Reject);
+        RamResetContracts.Run(Check, Reject);
         DrainLockContracts.Run(Check, Reject);
         RunTreeDecisionContracts(Check, Reject);
         RunReadTailDecisionContracts(Check, Reject);

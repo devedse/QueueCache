@@ -262,7 +262,8 @@ or a stopped/missing broker make activation unavailable with an error.
 
 Use the maintained opt-in verification suites ([testing](TESTING.md)):
 `managed-provider`, `ram-disk`, `vhdx-backed`, `image-in-ram` and `checkpoint-reuse`, plus
-`ram-read-reference`, `ram-read-async` and `ram-read-async-lifecycle` for reads. The legacy
+`ram-read-reference`, `ram-read-async` and `ram-read-async-lifecycle` for reads, and
+`ram-reset` for Storport bus resets while large writes wait for the provider's workers. The legacy
 `developer lab-disk` helper remains for the multi-volume/raw legacy verification
 fixtures; product managed disks do not replace those test layouts.
 

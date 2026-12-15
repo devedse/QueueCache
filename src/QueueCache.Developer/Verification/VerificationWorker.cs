@@ -754,6 +754,11 @@ public static class VerificationWorker
                 RunStorage.AtomicJson(job.Reply, providerChecks);
                 ReportFailures(providerChecks, Console.Error);
                 return providerChecks.Count > 0 && providerChecks.All(c => c.Result == "PASS") ? 0 : 1;
+            case RamResetPlan.Operation:
+                var resetChecks = await RamResetScenario.RunAsync(device, job.Reply + ".reset.json");
+                RunStorage.AtomicJson(job.Reply, resetChecks);
+                ReportFailures(resetChecks, Console.Error);
+                return resetChecks.Count > 0 && resetChecks.All(c => c.Result == "PASS") ? 0 : 1;
             case "disk-removal-prepare":
                 result = DiskRemovalScenarios.Prepare(target, device, job.WorkDirectory!, job.BudgetMiB);
                 break;
