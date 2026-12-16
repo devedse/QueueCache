@@ -52,7 +52,7 @@ still to do. Open items link to their details.
 | [Found on the VM under Driver Verifier: the volume filter's dispatch routine reserved 3.2 KiB of kernel stack on every request, also one it only passes down, most of it for management replies; on 0.4.947.1 a request through two cached volume stacks (a VHDX on a lab VHDX) overflowed the stack in `volumes/volume-detach`](#the-filter-no-longer-reserves-its-management-replies-on-every-requests-stack) | ✅ | 0.4.948.1: every management reply the filter completes itself (the diagnostics reply alone is 1,704 bytes, 144 more than in 0.4.932.1) is reserved only while that request runs; the dispatch frame is 304 bytes per pass, and `volumes` passed 6/6 under Driver Verifier, `volume-detach` included. No check measures stack depth through nested volume stacks |
 | [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). On the VM the 0.4.947.1 lab package reports Lab for both drivers and its suites with lab faults passed; no Distribution driver has been installed anywhere |
 | [Found by review: setup accepted any 64-bit-capable Windows, including Arm64 Windows, which runs x64 programs in emulation but cannot load x64 drivers, and any version and edition; it could install only test-signed lab drivers in test mode, and no build step could turn Microsoft-signed drivers into a package; the packages carried no check of their license notices](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | The build after 0.4.932.1: setup stops before it copies or changes anything unless Windows is native x64 Windows 11 24H2 (build 26100) or later; a production package also needs a client edition and never trusts a certificate. A package records its trust path (lab or production) and setup verifies Microsoft's driver signatures, chain and catalogs for production without test mode; `build/Assemble-ProductionPackage.ps1` builds that package from the drivers Partner Center returns, and every package must carry the license notices unchanged (stabilization R13). The 0.4.947.1 lab installer passed its platform check on the VM (native x64, build 28000) and logged the lab package; the refusals (Arm64, before 24H2, Windows Server) are untested, and no Microsoft-signed payload exists yet |
-| [Found by review: Update QueueCache installed the highest-numbered build, test builds from any development branch included, with no way to stay on regular releases; it read only the newest 100 releases](#update-queuecache-asks-whether-to-include-beta-builds) | ✅ | The build after 0.4.932.1: it asks for Stable only (default), Include beta builds or Cancel, or takes `-Channel`, uses Stable when nobody can answer, reads up to five pages and never downgrades (stabilization R14, narrow). Branch pre-releases are still published; stable-only publication, workflow permissions, installer signing and publisher verification are deferred to go-live. On the VM with branch build 0.4.947.1 installed, `-Channel Stable` changed nothing (installed build newer than stable 0.4.932.1) and `-Channel IncludeBeta` found it the newest; the interactive prompt and an update that installs a newer build are untested on Windows |
+| [Found by review: Update QueueCache installed the highest-numbered build, test builds from any development branch included, with no way to stay on regular releases; it read only the newest 100 releases](#update-queuecache-asks-whether-to-include-beta-builds) | ✅ | Stable by default, beta by choice (R14). R14a checks all pages, rejects unknown installed versions and prevents unattended setup. Mocked host tests passed. Windows verification is pending |
 | Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK first ran on the VM as 0.4.947.1 (stabilization verification) |
@@ -1869,21 +1869,13 @@ with no way to stay on regular releases. Only the first page was read, so a run 
 builds could hide every regular release. It installed whatever was highest, even the
 version already installed.
 
-**Change, narrow by owner decision (the build after 0.4.932.1):** publication is unchanged;
-branch pre-releases stay available for testing. The updater asks once before downloading:
-**Stable only** (default: regular releases, tag `<version>`, not a pre-release), **Include
-beta builds** (also branch pre-releases, tag `<version>-<branch>`) or **Cancel** (exit 0,
-nothing changed), and shows the version and, for a beta build, its tag. `-Channel Stable` or
-`-Channel IncludeBeta` (passed on by `Update QueueCache.cmd`) chooses without asking; a run
-nobody can answer uses Stable and never waits for input. Drafts, malformed tags and
-releases whose pre-release flag contradicts the tag are skipped; Stable never falls back to
-a beta build; up to five pages are read. The installed version (the setup's uninstall
-entry) is never downgraded: when a beta build newer than the newest stable build is
-installed and Stable is chosen, the updater says that no newer stable build exists and
-changes nothing. When the newest build is already installed it says so; **Reinstall** (or
-`-Reinstall`) repeats it, for example after a failed driver setup. The existing checks
-(one installer asset, exact URL, SHA-256 digest and download hash, installer exit codes)
-are unchanged. Details are in [development](DEVELOPMENT.md#updates).
+**R14** added **Stable only** (default), **Include beta builds** and **Cancel**.
+Branch pre-releases remain available. **R14a** fixes early selection from a partial
+list, unsafe handling of unknown installed versions, unattended waits and leftover
+downloads. The highest eligible version wins across pages, with Stable preferred
+on ties. An incomplete search after 20 pages or an unreadable, invalid or conflicting
+installed version stops the update. Unattended runs exit 1 if setup is needed.
+See [updater behavior](DEVELOPMENT.md#updates).
 
 **Deferred to go-live (owner decision):** publishing regular releases only from approved
 revisions, pinning the release workflow's dependencies, reducing its permissions, signing
@@ -1893,7 +1885,7 @@ the same release, so it detects a damaged download but does not establish who pu
 it. Updaters installed before this change still pick the highest version, beta builds
 included, until an update replaces them; setup refreshes changed desktop copies.
 
-`build/Test-Updater.ps1` ran on Linux in PowerShell 7.6 (each of 27 mutations of the
+For R14, `build/Test-Updater.ps1` ran on Linux in PowerShell 7.6 (each of 27 mutations of the
 updater and its wrapper made it fail), and the real prompt, Cancel, `-Channel` and
 non-interactive runs were checked there in a pseudo-terminal with the network blocked. On
 the VM with branch build 0.4.947.1 installed, against the real release list:
@@ -1901,11 +1893,10 @@ the VM with branch build 0.4.947.1 installed, against the real release list:
 0.4.932.1, downloaded nothing and exited 0; `-Channel IncludeBeta` reported the installed
 build already the newest and exited 0.
 
-**Verification gap:** the test in Windows PowerShell 5.1 (Windows CI); the interactive
-prompt and the wrapper on Windows (double-click: the question, the window kept open after a
-failure; `-Channel` from a script: no pause, exit code returned); an update on the VM that
-downloads and installs a newer build, in either channel; and Reinstall after a failed
-driver setup.
+**R14a verification.** Mocked updater and setup outcome tests passed on Linux
+with PowerShell 7.6.11. The earlier VM checks covered only R14 no-change outcomes.
+Windows PowerShell 5.1, the wrapper, prompts, UAC, actual downloads, installation
+and reinstall remain unverified for R14a.
 
 ## Verification record
 

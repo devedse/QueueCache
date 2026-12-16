@@ -393,27 +393,29 @@ offers two channels (stabilization R14):
 - **Choice.** Without `-Channel`, an interactive run asks once before downloading:
   *Stable only* (default), *Include beta builds* or *Cancel* (exit 0, nothing changed).
   `-Channel Stable|IncludeBeta` (the wrapper passes its arguments on) chooses without
-  asking. A run nobody can answer (no interactive desktop such as a service or an SSH
-  session, redirected input, `-NonInteractive`) uses Stable and never waits for input. No
-  preference is stored.
-- **Selection.** Drafts, malformed tags (four plain decimal parts without leading zeros,
-  optionally `-` and `[A-Za-z0-9._-]+`) and releases whose `prerelease` flag contradicts
-  the tag are skipped, never reinterpreted. Versions compare numerically; on a tie the
-  regular release wins. The release list is read 100 at a time, newest first, until a
-  page holds a build of the channel or the list ends, at most five pages. Stable never
-  falls back to a beta build: without a stable build it fails and says so.
-- **Installed version.** Read from the uninstall entry of the setup `AppId`
-  (`DisplayVersion`). The selected build installs only when it is newer. When it is the
-  installed version, the run says so and exits 0; an interactive run offers *Reinstall*
-  (Close is the default) and `-Reinstall` does the same unattended, for example after a
-  failed driver setup. When the installed version is newer (a beta build while Stable is
-  chosen, or a local build), the run explains that no newer build of the channel exists
-  and never downgrades. Interactive runs that install nothing wait for Enter, so the
-  message stays on screen.
-- **Unchanged checks.** Exactly one asset named `QueueCache-<version>-setup.exe`, its exact
-  `releases/download/<tag>/` URL, a `sha256:` digest, the SHA-256 of the download in a new
-  temporary folder, the elevated installer and its exit code (the table above): any
-  failure exits 1, and the wrapper keeps its window open when started without arguments.
+  asking. No preference is stored.
+- **Unattended checks.** Pass `-NonInteractive` to the wrapper or script for scheduled
+  runs. The updater also detects redirected input or output, a noninteractive desktop
+  and PowerShell's `-NonInteractive`. It defaults to Stable and exits 0 if no action is
+  needed. An install or requested reinstall requires an interactive session, so it
+  exits 1 before downloading the installer or requesting elevation.
+- **Selection.** Skip drafts, malformed tags (four plain decimal parts without leading
+  zeros, optionally `-` and `[A-Za-z0-9._-]+`) and contradictory `prerelease` flags.
+  Compare versions numerically across all pages. Stable wins a tie, then tag order
+  breaks beta ties. Stable never falls back to beta. Request 100 releases per page
+  with a 30-second request timeout. A full page or a `Link` header with `rel="next"`
+  triggers the next numbered request at the same endpoint. An incomplete list after
+  20 pages fails the update.
+- **Installed version.** Check both registry views for the setup `AppId`. Only absent
+  entries mean a fresh install. Missing, invalid or conflicting `DisplayVersion`
+  values stop the update. A newer installation is kept. For an equal version the
+  interactive channel picker offers *Reinstall* (default *Close*). `-Reinstall` also
+  requests this explicitly, for example after failed driver setup.
+- **Setup.** Require one `QueueCache-<version>-setup.exe` asset, its exact
+  `releases/download/<tag>/` URL and a matching SHA-256 digest. Wait for the elevated
+  installer and check its exit code (table above). Remove the download and temporary
+  folder on success or failure, warning if cleanup fails. The wrapper returns the
+  updater's exit code without pausing.
 
 `build/Test-Updater.ps1`, run by `build/Test-Packaging.ps1` in Windows PowerShell 5.1 and
 PowerShell 7 and also on Linux, loads the updater's functions and runs them on synthetic

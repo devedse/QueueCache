@@ -100,12 +100,20 @@ log and final page. Use `/NORESTART` for success. Rehearse recovery on a disposa
 SYSTEM hive copy and check the complete typed registration after remounting.
 Keep a real failed rollback and uninstall as separate Windows checks.
 
-Packaging also runs `build/Test-Updater.ps1`
-(stabilization R14; Windows PowerShell 5.1 and PowerShell 7, also on Linux), which runs the
-updater's channel choice, release selection, pagination, installed-version decision and
-existing download checks on synthetic release lists, with GitHub, the download, the
-installed version, the console and the installer launch replaced, and checks that the
-wrapper passes its arguments on.
+Run `pwsh -NoProfile -NonInteractive -File build/Test-Updater.ps1` for R14a.
+Windows packaging runs it in Windows PowerShell 5.1 and PowerShell 7. The test
+mocks HTTP, uninstall entries, console input and setup. It checks both channels,
+later higher versions and stable ties, short pages with next links, full pages
+without links, broken responses and the 20-page limit. Unknown installed versions
+must fail. Unattended runs must never prompt, download an installer or elevate.
+The test writes synthetic files and checks cleanup after interruption, checksum
+failure, cancelled elevation, setup failure and success.
+
+On Windows, check the desktop prompt and Cancel, then run the wrapper with
+`-NonInteractive` and with redirected input. Expect exit 0 for an equal or newer
+installed version and exit 1 if setup is required, with no UAC prompt or pause.
+Separately check interactive installation and `-Reinstall`, including the exit
+code and removal of the temporary download.
 
 Run `pwsh build/Test-BuildVariant.ps1` with the .NET SDK on Linux or Windows (also
 part of packaging). It substitutes empty VC imports and runs each project's MSBuild

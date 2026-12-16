@@ -134,17 +134,18 @@ in an administrator terminal and restart. Windows then shows "Test Mode" on the 
 To update, stop any running virtual disks, then run **Update QueueCache** on the
 desktop. It asks which builds to install: **Stable only** (recommended) or **Include
 beta builds**, newer test builds from development branches. It shows the version it
-picked and never replaces the installed version with an older one. To update without
-the question, for example from a script, give the choice as an argument:
+picked and never replaces the installed version with an older one. To skip the channel
+question in an interactive console, give the choice as an argument:
 
 ```bat
 "%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel Stable
 "%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel IncludeBeta
 ```
 
-Without `-Channel`, a session that cannot ask uses Stable only. `-Reinstall` installs
-the newest version again when it is already installed, for example after a failed
-driver setup.
+For unattended checks, add `-NonInteractive`. The default is Stable. If setup is
+needed, the updater exits 1 before downloading or requesting elevation. Run it
+interactively to install. Use `-Reinstall` to repeat setup for the current version,
+for example after a failed driver setup.
 
 Everything in the app is also available from an administrator terminal:
 

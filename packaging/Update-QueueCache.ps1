@@ -1,13 +1,14 @@
 #Requires -Version 5.1
-# Installs the newest published QueueCache build of a channel (stabilization R14):
+# Installs the newest published QueueCache build of a channel (stabilization R14a):
 #   Stable       releases from master: tag <version>, not a pre-release.
 #   IncludeBeta  Stable plus beta builds: pre-releases from other branches, tag <version>-<branch>.
 # Without -Channel an interactive run asks; a run nobody can answer (no interactive desktop,
-# redirected input, -NonInteractive) uses Stable and never waits for input. It never installs an
+# redirected console, -NonInteractive) defaults to Stable and exits 1 if setup is needed.
+# Only interactive sessions can launch setup, even with -Channel or -Reinstall. Never installs an
 # older version than the installed one; -Reinstall repeats the installed version when it is the
 # newest of the channel. Exit 0: installed, nothing to install, or cancelled. Exit 1: failed.
 [CmdletBinding()]
-param([ValidateSet('Stable', 'IncludeBeta')][string]$Channel, [switch]$Reinstall)
+param([ValidateSet('Stable', 'IncludeBeta')][string]$Channel, [switch]$Reinstall, [switch]$NonInteractive)
 $ErrorActionPreference = 'Stop'
 # Explains why the installer failed, or returns nothing when it succeeded. Inno Setup's own codes 1-8
 # mean Setup stopped; 101, 105 and 109 mean driver setup failed (packaging/QueueCache.iss).
@@ -82,55 +83,87 @@ function Select-UpdateCandidate($Candidates, [string]$Channel)
         Sort-Object @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { $_.Beta } }, @{ Expression = { $_.Tag } } |
         Select-Object -First 1
 }
-# Reads GitHub's release list (newest first, 100 a page) until a page holds a build of the channel or
-# the list ends, at most five pages: a run of beta builds can fill the first page.
-function Get-UpdateCandidates([string]$Channel)
+# Publication order is not version order. Stop on a short page with no next link.
+function Get-UpdateCandidate([string]$Channel)
 {
     $headers = @{ 'User-Agent' = 'QueueCache-Updater'; Accept = 'application/vnd.github+json' }
-    $candidates = @()
-    for ($page = 1; $page -le 5; $page++)
+    # Newer PowerShell separates connection and response timeouts. Keep 5.1 compatibility.
+    $timeouts = @{ TimeoutSec = 30 }
+    if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('OperationTimeoutSeconds'))
     {
-        $response = Invoke-RestMethod "https://api.github.com/repos/devedse/QueueCache/releases?per_page=100&page=$page" -Headers $headers
-        # Windows PowerShell returns a JSON array as one object, PowerShell 7 enumerates it.
-        $releases = @(foreach ($release in $response) { $release })
-        $found = @(ConvertTo-UpdateCandidate $releases)
-        $candidates += $found
-        if (@(Select-UpdateCandidate $found $Channel).Count -or $releases.Count -lt 100)
+        $timeouts.OperationTimeoutSeconds = 30
+    }
+    $maxPages = 20
+    $best = $null
+    for ($page = 1; $page -le $maxPages; $page++)
+    {
+        $url = "https://api.github.com/repos/devedse/QueueCache/releases?per_page=100&page=$page"
+        $result = Invoke-WebRequest $url -Headers $headers -UseBasicParsing @timeouts
+        $content = $result.Content
+        if ($content -is [byte[]])
         {
-            break
+            $content = [Text.Encoding]::UTF8.GetString($content)
+        }
+        if ($content -isnot [string] -or $content -notmatch '^\s*\[')
+        {
+            throw "Invalid release list on page $page."
+        }
+        # Flatten both Windows PowerShell's array result and PowerShell 7's enumerated output.
+        $response = ConvertFrom-Json -InputObject $content
+        $releases = @(foreach ($release in $response) { $release })
+        $best = Select-UpdateCandidate (@($best) + @(ConvertTo-UpdateCandidate $releases)) $Channel
+        # Treat Link as a continuation hint only. Never request a URL from a response header.
+        $links = $result.Headers['Link'] -join ','
+        $hasNext = $links -match ';\s*rel\s*=\s*("next"|next)\s*([,;]|$)'
+        if ($releases.Count -lt 100 -and -not $hasNext)
+        {
+            return $best
         }
     }
-    return $candidates
+    throw "Release list incomplete after $maxPages pages. Cannot safely select the newest build."
 }
-# The installed version from the uninstall entry setup writes (AppId in packaging/QueueCache.iss;
-# DisplayVersion is its AppVersion), or $null when QueueCache is not installed or the entry is unreadable.
-function Get-InstalledVersion
+# Keep a missing key distinct from an existing key with no DisplayVersion.
+function Get-UninstallEntry($view)
 {
     $name = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D664F471-5707-420A-ABAB-9EDD5217B771}_is1'
-    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32))
+    $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+    try
     {
-        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
-        try
+        $key = $hive.OpenSubKey($name)
+        if ($key)
         {
-            $key = $hive.OpenSubKey($name)
-            if ($key)
+            try
             {
-                try
-                {
-                    return ConvertTo-FourPartVersion $key.GetValue('DisplayVersion')
-                }
-                finally
-                {
-                    $key.Dispose()
-                }
+                return [pscustomobject]@{ DisplayVersion = $key.GetValue('DisplayVersion') }
+            }
+            finally
+            {
+                $key.Dispose()
             }
         }
-        finally
+    }
+    finally
+    {
+        $hive.Dispose()
+    }
+}
+function Get-InstalledVersion
+{
+    $installed = $null
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32))
+    {
+        $entry = Get-UninstallEntry $view
+        if ($null -ne $entry)
         {
-            $hive.Dispose()
+            $version = ConvertTo-FourPartVersion $entry.DisplayVersion
+            if ($null -eq $version -or ($null -ne $installed -and $installed -ne $version))
+            {
+                throw 'Cannot determine the installed QueueCache version. Check the uninstall entries for missing, invalid or conflicting DisplayVersion values.'
+            }
+            $installed = $version
         }
     }
-    return $null
+    return $installed
 }
 function Format-Candidate($Candidate)
 {
@@ -164,10 +197,10 @@ function Get-UpdateDecision($Selected, $Installed, [string]$Channel)
     return [pscustomobject]@{ Action = 'Newer'; Message = "The installed QueueCache $Installed is newer than every published build (the newest is $(Format-Candidate $Selected)). The updater never installs an older version, so nothing was changed." }
 }
 # False when nobody can answer: no interactive desktop (a service, a scheduled task, an SSH session),
-# redirected input, or powershell.exe -NonInteractive.
+# redirected input or output, or powershell.exe -NonInteractive.
 function Test-InteractiveSession
 {
-    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected)
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
     {
         return $false
     }
@@ -203,10 +236,11 @@ function Read-UpdateChannel
     return $null
 }
 # The update. Returns when it installed, found nothing to install or was cancelled; throws on failure.
-function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall)
+function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall, [switch]$NonInteractive)
 {
-    # Ask only without -Channel and when someone can answer; otherwise never wait for input.
-    $ask = -not $Channel -and (Test-InteractiveSession)
+    # Choosing a channel never overrides an unattended session.
+    $interactive = -not $NonInteractive -and (Test-InteractiveSession)
+    $ask = -not $Channel -and $interactive
     if ($ask)
     {
         $Channel = Read-UpdateChannel
@@ -227,7 +261,7 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall)
         throw 'The channel must be Stable or IncludeBeta.'
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $selected = Select-UpdateCandidate @(Get-UpdateCandidates $Channel) $Channel
+    $selected = Get-UpdateCandidate $Channel
     if (-not $selected)
     {
         if ($Channel -eq 'Stable')
@@ -237,6 +271,10 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall)
         throw 'No published QueueCache installer release found.'
     }
     $decision = Get-UpdateDecision $selected (Get-InstalledVersion) $Channel
+    if (-not $interactive -and ($decision.Action -eq 'Install' -or ($decision.Action -eq 'Current' -and $Reinstall)))
+    {
+        throw "Installing $(Format-Candidate $selected) requires an interactive session. Run Update QueueCache interactively with -Channel $Channel. Nothing was downloaded or changed."
+    }
     Write-Host $decision.Message
     if ($decision.Action -eq 'Newer')
     {
@@ -271,15 +309,36 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall)
         throw 'Invalid installer URL or missing SHA-256 digest.'
     }
     $folder = Join-Path ([IO.Path]::GetTempPath()) ('QueueCache-Update-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $folder | Out-Null
     $installer = Join-Path $folder $asset.name
-    Write-Host "Downloading QueueCache $version$(if ($release.prerelease) { " (beta build $($release.tag_name))" })..."
-    $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest $expectedUrl -OutFile $installer -UseBasicParsing
-    if ((Get-FileHash -LiteralPath $installer).Hash -ine $asset.digest.Substring(7))
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    try
     {
-        throw 'Checksum mismatch. Installer will not run.'
+        Write-Host "Downloading QueueCache $version$(if ($release.prerelease) { " (beta build $($release.tag_name))" })..."
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest $expectedUrl -OutFile $installer -UseBasicParsing -TimeoutSec 300
+        if ((Get-FileHash -LiteralPath $installer).Hash -ine $asset.digest.Substring(7))
+        {
+            throw 'Checksum mismatch. Installer will not run.'
+        }
+        Start-QueueCacheInstaller $installer
+        Write-Host 'Installer finished.'
     }
+    finally
+    {
+        # Delete only our own download. Keep any setup or download error if cleanup also fails.
+        try
+        {
+            [IO.File]::Delete($installer)
+            [IO.Directory]::Delete($folder)
+        }
+        catch
+        {
+            Write-Warning "Could not clean up $folder. $($_.Exception.Message)"
+        }
+    }
+}
+function Start-QueueCacheInstaller([string]$installer)
+{
     Write-Host 'Checksum verified. Opening installer; approve the Windows elevation prompt. Driver is test-signed.'
     # Deliberately interactive: the installer, not this helper, owns reboot choice.
     $process = Start-Process -FilePath $installer -Verb RunAs -PassThru -Wait
@@ -288,11 +347,10 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall)
     {
         throw $failure
     }
-    Write-Host "Installer finished. Download retained at $installer"
 }
 try
 {
-    Invoke-QueueCacheUpdate -Channel $Channel -Reinstall:$Reinstall
+    Invoke-QueueCacheUpdate -Channel $Channel -Reinstall:$Reinstall -NonInteractive:$NonInteractive
 }
 catch
 {
