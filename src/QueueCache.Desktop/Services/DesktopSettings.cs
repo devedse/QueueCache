@@ -7,7 +7,7 @@ public enum AppTheme { System, Light, Dark }
 /// <summary>Per-user preferences of the desktop app. Kept apart from cache and disk configuration,
 /// which belong to the driver and the managed-disk service.</summary>
 public sealed record DesktopSettings(double UpdateSeconds = 1, AppTheme Theme = AppTheme.System, bool KeepRunningInTray = true,
-    bool DriverTiming = false, bool CallerPath = true)
+    bool DriverTiming = false, bool CallerPath = true, bool AutomaticUpdateChecks = false, UpdateChannel Channel = UpdateChannel.Stable)
 {
     public static readonly double[] UpdateChoices = [0.1, 0.5, 1, 2, 5, 10];
 }
@@ -27,7 +27,9 @@ public sealed class DesktopSettingsStore(string path) : IDesktopSettingsStore
         try
         {
             var settings = JsonSerializer.Deserialize<DesktopSettings>(File.ReadAllText(path)) ?? new();
-            return DesktopSettings.UpdateChoices.Contains(settings.UpdateSeconds) && Enum.IsDefined(settings.Theme) ? settings : new();
+            if (!DesktopSettings.UpdateChoices.Contains(settings.UpdateSeconds) || !Enum.IsDefined(settings.Theme))
+                return new();
+            return Enum.IsDefined(settings.Channel) ? settings : settings with { Channel = UpdateChannel.Stable };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {

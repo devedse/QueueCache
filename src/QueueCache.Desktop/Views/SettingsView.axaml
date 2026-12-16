@@ -9,7 +9,12 @@
     <StackPanel Classes="page" Spacing="4">
       <TextBlock Classes="title" Text="Settings" Margin="0,0,0,12" />
 
-      <TextBlock Classes="section" Text="Appearance" Margin="0,0,0,4" />
+      <TextBlock Classes="error" Text="{Binding SaveError}" TextWrapping="Wrap"
+                 IsVisible="{Binding SaveError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      <TextBlock Classes="section" Text="Updates" Margin="0,0,0,4" />
+      <views:UpdatesView DataContext="{Binding Updates}" />
+
+      <TextBlock Classes="section" Text="Appearance" Margin="0,16,0,4" />
       <ui:FASettingsExpander Header="App theme" Description="Light, dark, or the same as Windows">
         <ui:FASettingsExpander.IconSource><ui:FAPathIconSource Data="{StaticResource IconWindow}" /></ui:FASettingsExpander.IconSource>
         <ui:FASettingsExpander.Footer>

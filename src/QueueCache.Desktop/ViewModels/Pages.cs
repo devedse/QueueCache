@@ -219,7 +219,8 @@ public sealed partial class SettingsViewModel : ObservableObject
 
     private readonly ISignInTask signIn;
 
-    internal SettingsViewModel(IDesktopSettingsStore store, ISignInTask? signIn = null, WindowsStatusViewModel? windowsStatus = null)
+    internal SettingsViewModel(IDesktopSettingsStore store, ISignInTask? signIn = null, WindowsStatusViewModel? windowsStatus = null,
+        Func<string?>? installBlock = null)
     {
         this.store = store;
         WindowsStatus = windowsStatus ?? new WindowsStatusViewModel();
@@ -236,6 +237,7 @@ public sealed partial class SettingsViewModel : ObservableObject
             SignInAvailable = false;
         }
         Current = store.Load();
+        Updates = new(Current, Save, installBlock ?? (() => null));
         theme = (int)Current.Theme;
         updateChoice = Math.Max(0, Array.IndexOf(DesktopSettings.UpdateChoices, Current.UpdateSeconds));
         keepRunningInTray = Current.KeepRunningInTray;
@@ -245,6 +247,7 @@ public sealed partial class SettingsViewModel : ObservableObject
         Version = typeof(SettingsViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "unknown";
     }
 
+    public UpdatesViewModel Updates { get; }
     public DesktopSettings Current { get; private set; }
     public WindowsStatusViewModel WindowsStatus { get; }
     public IReadOnlyList<string> ThemeChoices { get; } = ["Use the Windows setting", "Light", "Dark"];
@@ -264,6 +267,7 @@ public sealed partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private bool keepRunningInTray;
     [ObservableProperty] private bool startAtSignIn;
     [ObservableProperty] private string? signInError;
+    [ObservableProperty] private string? saveError;
     /// <summary>False when setup did not register the task (for example a copied build).</summary>
     public bool SignInAvailable { get; }
     public string SignInDescription => SignInAvailable
@@ -305,14 +309,16 @@ public sealed partial class SettingsViewModel : ObservableObject
     {
         if (loading)
             return;
-        Current = new(DesktopSettings.UpdateChoices[Math.Clamp(UpdateChoice, 0, DesktopSettings.UpdateChoices.Length - 1)], (AppTheme)Theme, KeepRunningInTray, DriverTiming, CallerPath);
+        Current = new(DesktopSettings.UpdateChoices[Math.Clamp(UpdateChoice, 0, DesktopSettings.UpdateChoices.Length - 1)], (AppTheme)Theme, KeepRunningInTray, DriverTiming, CallerPath,
+            Updates.Automatic, Updates.Channel);
         try
         {
             store.Save(Current);
+            SaveError = null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Preferences still apply for this session.
+            SaveError = "Settings could not be saved. These changes apply only until QueueCache exits.";
         }
         Changed?.Invoke(this, Current);
     }

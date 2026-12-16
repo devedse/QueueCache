@@ -18,7 +18,10 @@ public sealed partial class ShellViewModel : ObservableObject
     {
         var status = new WindowsStatusViewModel(windowsStatus);
         Monitor = new DashboardMonitor(caches, disks, dialogs, clock, availableRam, usedLetters, volumeSpace, status);
-        Settings = new SettingsViewModel(settings, signIn, status);
+        Settings = new SettingsViewModel(settings, signIn, status, () =>
+            HasRunningOperation ? "Wait for the current operation to finish before installing." :
+            Monitor.VirtualDisks.Any(d => d.IsRunning || d.StateUnavailable)
+                ? "Stop all virtual disks and refresh their status before installing." : null);
         Overview = new OverviewViewModel(this);
         Caches = new CachesViewModel(Monitor);
         Caches.SetActive(false);
@@ -57,6 +60,8 @@ public sealed partial class ShellViewModel : ObservableObject
     partial void OnPageChanged(AppPage value)
     {
         Caches.SetActive(windowVisible && value == AppPage.Caches);
+        if (value == AppPage.Settings)
+            _ = Settings.Updates.EnsurePlatformAsync();
         CurrentPage = value switch
         {
             AppPage.Caches => Caches,
@@ -71,12 +76,14 @@ public sealed partial class ShellViewModel : ObservableObject
     public async Task StartAsync()
     {
         timer.Start();
+        _ = Settings.Updates.StartAsync();
         await Monitor.RefreshAsync();
     }
 
     public void Stop()
     {
         timer.Stop();
+        Settings.Updates.Stop();
         Monitor.Close();
     }
 

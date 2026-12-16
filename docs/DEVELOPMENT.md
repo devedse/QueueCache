@@ -399,7 +399,6 @@ page, neither offers nor performs a restart (also under `/VERYSILENT` without
 
 Look in `%ProgramData%\QueueCache\Logs\Setup-*.log`. An early failure may precede
 logging or backup. Setup retains the installed files and any backup and logs.
-**Update QueueCache** explains these codes and exits 1.
 `build/Test-SetupOutcome.ps1` and `build/Test-Registration.ps1` check this contract.
 
 ### Updates
@@ -412,57 +411,41 @@ Microsoft-signed drivers and come only from the signed build, which a maintainer
 on master ([production packages](#production-packages-and-the-publisher-handoff)): tag
 `<version>`, not a pre-release, published at once, with the build record
 `QueueCache-<version>-x64-production.json`.
-**Update QueueCache** (`setup\Update QueueCache.cmd` running `setup\Update-QueueCache.ps1`
-in Windows PowerShell 5.1; setup also refreshes changed copies on the public desktop)
-offers three channels:
 
-| Channel | Installs | Drivers |
+The desktop app owns updates. The per-user desktop settings store saves the channel
+and **Automatic update checks**. Both the sign-in and windowed startup paths call
+`UpdatesViewModel.StartAsync`. With checks off (default), neither startup nor the
+hourly timer contacts GitHub. Opening Settings reads only the local boot state.
+Enabling checks starts a check immediately and schedules hourly checks while running,
+including in the tray. Disabling them stops the timer and cancels an active automatic
+check. Manual checks remain available. Concurrent checks are skipped.
+
+| Channel | GitHub metadata | Eligible builds |
 |---|---|---|
-| `Stable` | The highest Stable release | Signed by Microsoft; no test mode needed |
-| `Beta` | The highest Stable release or beta build (master) | Beta builds are test-signed and need test mode |
-| `Alpha` | The highest of all, branch builds included | Beta and alpha builds are test-signed and need test mode |
+| Stable (default) | One GET to `/repos/devedse/QueueCache/releases/latest` | Latest regular release with the production record |
+| Beta | Paged `/releases` | Stable and master test builds |
+| Alpha | Paged `/releases` | Stable, master and branch builds |
 
-Releases from before the three channels stay listed: a `<version>` release without the
-production build record is an older test-signed master build and counts as beta, a
-`<version>-<branch>` pre-release as alpha. `-Channel IncludeBeta`, the earlier name for
-including every pre-release, means `Alpha`.
-
-- **Choice.** Without `-Channel`, an interactive run asks once before downloading:
-  *Stable* (default), *Also beta builds*, *Also alpha builds* or *Cancel* (exit 0, nothing
-  changed). `-Channel Stable|Beta|Alpha` (the wrapper passes its arguments on) chooses
-  without asking. No preference is stored.
-- **Test mode.** Setup installs beta and alpha builds only while Windows test signing is
-  on. Without it the updater considers Stable only, says why, and does not ask.
-- **Unattended checks.** Pass `-NonInteractive` to the wrapper or script for scheduled
-  runs. The updater also detects redirected input or output, a noninteractive desktop
-  and PowerShell's `-NonInteractive`. It defaults to Stable and exits 0 if no action is
-  needed. An install or requested reinstall requires an interactive session, so it
-  exits 1 before downloading the installer or requesting elevation.
-- **Selection.** Skip drafts, malformed tags (four plain decimal parts without leading
-  zeros, optionally `-` and `[A-Za-z0-9._-]+`) and contradictory `prerelease` flags.
-  Compare versions numerically across all pages. On a tie Stable wins, then beta, then
-  alpha, then tag order. Stable never falls back to a test build. Request 100 releases per page
-  with a 30-second request timeout. A full page or a `Link` header with `rel="next"`
-  triggers the next numbered request at the same endpoint. An incomplete list after
-  20 pages fails the update.
-- **Installed version.** Check both registry views for the setup `AppId`. Only absent
-  entries mean a fresh install. Missing, invalid or conflicting `DisplayVersion`
-  values stop the update. A newer installation is kept. For an equal version the
-  interactive channel picker offers *Reinstall* (default *Close*). `-Reinstall` also
-  requests this explicitly, for example after failed driver setup. One exception: a
-  Stable release of the installed version is installed when the installed build is known to be
-  test-signed (`signing: lab` in the `build-info.json` of the uninstall entry's
-  `InstallLocation`); an unreadable or other value keeps it.
-- **Setup.** Require one `QueueCache-<version>-setup.exe` asset, its exact
-  `releases/download/<tag>/` URL and a matching SHA-256 digest. Wait for the elevated
-  installer and check its exit code (table above). Remove the download and temporary
-  folder on success or failure, warning if cleanup fails. The wrapper returns the
-  updater's exit code without pausing.
-
-`build/Test-Updater.ps1`, run by `build/Test-Packaging.ps1` in Windows PowerShell 5.1 and
-PowerShell 7 and also on Linux, loads the updater's functions and runs them on synthetic
-release lists with GitHub, the download, the installed version, the console and the
-installer launch replaced.
+- A local background task queries the live code integrity test-signing bit and
+  `UEFISecureBootEnabled`. Beta and Alpha require test signing on and Secure Boot off.
+  If either check fails or is unknown, the app resets a saved test channel to Stable.
+- Skip drafts, malformed tags and contradictory prerelease flags. A plain version
+  without the production record counts as legacy Beta. Other prerelease suffixes
+  count as Alpha. Compare four-part versions numerically, preferring Stable on a
+  tie, then Beta, then Alpha and finally ordinal tag order. Read up to 20 pages
+  of 100 releases. Incomplete results fail the check. Stable never falls back to
+  the list. The running assembly version prevents downgrades. Equal versions qualify
+  only for a move to Stable from a matching `signing: lab` in `build-info.json`.
+- **Download and install** requires an explicit click. Check for busy operations
+  and running or unavailable virtual disks before download and again before launch.
+  Require one exact `QueueCache-<version>-setup.exe` asset at its GitHub release URL,
+  verify the byte count and SHA-256 digest and hold the read lock through interactive
+  launch. Setup repeats its own preflight, closes the desktop and reports its result.
+  Remove interrupted downloads and retry cleanup of the staged installer at startup.
+- The CMD and PowerShell updaters and their unattended checks are retired. Setup
+  removes the old setup-folder scripts and matching public desktop copies on upgrade.
+  `tests/QueueCache.Desktop.Tests/UpdateTests.cs` uses simulated GitHub responses
+  and a launch callback. `build/Test-SetupOutcome.ps1` checks the installer cleanup.
 
 The channel choice does not establish who built a release: a SHA-256 digest from the same
 release only detects a damaged download. Before a production release the maintainers

@@ -34,7 +34,7 @@
       <ui:FANavigationViewItem Content="Diagnostics" Tag="Diagnostics" AutomationProperties.Name="Diagnostics">
         <ui:FANavigationViewItem.IconSource><ui:FAPathIconSource Data="{StaticResource IconDiagnostics}" /></ui:FANavigationViewItem.IconSource>
       </ui:FANavigationViewItem>
-      <ui:FANavigationViewItem Content="Settings" Tag="Settings" AutomationProperties.Name="Settings">
+      <ui:FANavigationViewItem Content="{Binding Settings.Updates.SettingsLabel}" Tag="Settings" AutomationProperties.Name="Settings">
         <ui:FANavigationViewItem.IconSource><ui:FAPathIconSource Data="{StaticResource IconSettings}" /></ui:FANavigationViewItem.IconSource>
       </ui:FANavigationViewItem>
     </ui:FANavigationView.FooterMenuItems>

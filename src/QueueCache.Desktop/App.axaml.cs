@@ -26,6 +26,7 @@ public sealed class App : Application
     {
         if (OperatingSystem.IsWindows() && ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            GitHubUpdates.Cleanup(GitHubUpdates.InstallerPath);
             var dialogs = new DialogService(() => window);
             shell = new ShellViewModel(new WindowsCacheTaskService(), new WindowsManagedDiskService(), dialogs, new DesktopSettingsStore(DesktopSettingsStore.DefaultPath),
                 signIn: new WindowsSignInTask(), windowsStatus: new WindowsStatusPolicy());
@@ -70,13 +71,20 @@ public sealed class App : Application
         open.Click += (_, _) => ShowWindow();
         var flush = new NativeMenuItem("Write all pending data to disk") { Command = shell!.FlushAllCommand };
         var save = new NativeMenuItem("Save all unsaved disks") { Command = shell.SaveAllCommand };
+        var updates = new NativeMenuItem("Check for updates…");
+        updates.Click += (_, _) => { shell.Page = AppPage.Settings; ShowWindow(); };
+        shell.Settings.Updates.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(UpdatesViewModel.Available))
+                updates.Header = shell.Settings.Updates.Available ? "Update available…" : "Check for updates…";
+        };
         var exit = new NativeMenuItem("Exit QueueCache");
         exit.Click += (_, _) => window?.Exit();
         tray = new TrayIcon
         {
             Icon = new WindowIcon(icon),
             ToolTipText = "QueueCache",
-            Menu = new NativeMenu { Items = { open, new NativeMenuItemSeparator(), trayStatus, flush, save, new NativeMenuItemSeparator(), exit } }
+            Menu = new NativeMenu { Items = { open, new NativeMenuItemSeparator(), trayStatus, flush, save, new NativeMenuItemSeparator(), updates, exit } }
         };
         tray.Clicked += (_, _) => ShowWindow();
         TrayIcon.SetIcons(this, [tray]);

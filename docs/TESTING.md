@@ -70,8 +70,8 @@ The first uses an in-memory registry and fake service manager. Check activation,
 failed flush with and without verified rollback, unreadable and mistyped values,
 missing versus empty lists, filter ordering, pending service deletion, uninstall,
 declined and dry-run recovery and offline hive unload failure. The second checks
-Inno Setup as text, including restart suppression and silent messages, and executes
-the updater's explanations. Windows CI separately exercises multi-string handling
+Inno Setup as text, including restart suppression, silent messages and removal
+of retired updater scripts. Windows CI separately exercises multi-string handling
 in a disposable HKCU key with `build/Test-RegistryFilters.ps1`.
 
 For R17, the registration fixture traces each filesystem flush, filter query,
@@ -112,20 +112,19 @@ Repeat with two Stable builds sharing signed drivers on a client with test signi
 The memory fixture covers changed hashes, paths, variants, INF or catalog, incomplete
 observations, pending restarts, registration changes and service startup failure.
 
-Run `pwsh -NoProfile -NonInteractive -File build/Test-Updater.ps1` for R14a.
-Windows packaging runs it in Windows PowerShell 5.1 and PowerShell 7. The test
-mocks HTTP, uninstall entries, console input and setup. It checks all three channels,
-later higher versions and stable ties, short pages with next links, full pages
-without links, broken responses and the 20-page limit. Unknown installed versions
-must fail. Unattended runs must never prompt, download an installer or elevate.
-The test writes synthetic files and checks cleanup after interruption, checksum
-failure, cancelled elevation, setup failure and success.
+For update channels (R14), run the desktop tests above. They simulate GitHub,
+the boot flags and the installer launch. Check zero automatic requests when off,
+one Stable request per check, enabled startup and hourly checks, cancellation,
+channel eligibility, pagination, version ties, URL, size and digest failures.
+The rendered Settings page must keep manual checks available with automatic checks off.
 
-On Windows, check the desktop prompt and Cancel, then run the wrapper with
-`-NonInteractive` and with redirected input. Expect exit 0 for an equal or newer
-installed version and exit 1 if setup is required, with no UAC prompt or pause.
-Separately check interactive installation and `-Reinstall`, including the exit
-code and removal of the temporary download.
+On Windows, upgrade from a build with the old updater scripts. Check the setup
+folder and public desktop for cleanup and confirm the QueueCache shortcut remains.
+Check both boot indicators on a normal client and a test machine. Start normally
+and at sign-in with automatic checks off, then on. Verify the tray notice, manually
+check each eligible channel, cancel a download, then complete a verified download
+and interactive setup with virtual disks stopped. Check setup's result, restart
+decision and cleanup on the next launch. Never publish a Stable release for a test.
 
 Run `pwsh build/Test-BuildVariant.ps1` with the .NET SDK on Linux or Windows (also
 part of packaging). It substitutes empty VC imports and runs each project's MSBuild

@@ -1205,8 +1205,8 @@ flushes on C: and QueueCache flush counts 0 to 1 before activation and 1 to 2
 after it. Both Lab hashes matched after restart. The cache on C: was disabled.
 An active Fast system cache and recovery after interrupted upgrades remain unverified.
 
-PowerShell 7 host tests exercise these paths in memory, check the Inno Setup
-source and run the updater messages against synthetic results.
+PowerShell 7 host tests exercise these paths in memory and check the Inno Setup
+source and driver setup outcomes.
 On the VM the compiled 0.4.947.1 lab installer ran
 unattended (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TRUSTTESTCERTIFICATE`) with driver
 setup succeeding: exit code 0; its log records `Install-Driver.ps1` exiting with 3010
@@ -2022,19 +2022,25 @@ with no way to stay on regular releases. Only the first page was read, so a run 
 builds could hide every regular release. It installed whatever was highest, even the
 version already installed.
 
-**Current behavior.** Stable is the default and requires the production record.
-Beta includes Stable and master test builds. Alpha also includes branch builds.
-The legacy `IncludeBeta` option maps to Alpha. Without active test signing the updater
-considers Stable only. It checks all pages, prefers Stable on a version tie, stops
-on incomplete results or an unknown installed version and never installs unattended.
-See [updater behavior](DEVELOPMENT.md#updates).
+**Current behavior.** Settings defaults to Stable and checks only GitHub's latest
+release for the production record. Beta includes Stable and master test builds.
+Alpha also includes branch builds. Both test channels require Windows test signing
+on and Secure Boot off. Both search the paged list and prefer Stable on a version
+tie. Automatic checks at startup and hourly are opt-in. Downloads and installation
+always require user action. The script updaters and their unattended checks have
+been retired. See [updater behavior](DEVELOPMENT.md#updates).
+
+**Desktop verification.** Headless tests cover the automatic switch, eligibility,
+request counts, channel selection, pagination, version ties, and rejection of
+incorrect URLs, lengths and hashes. Windows interactive installation from the
+app and cleanup of the previous scripts still need a live upgrade check.
 
 **Remaining release work.** Pin the release workflow's dependencies, reduce its permissions, sign
 the installer and verify the expected publisher before the updater launches it
 (rejecting unsigned, wrong-publisher and altered installers). The SHA-256 digest comes from
 the same release, so it detects a damaged download but does not establish who published
 it. Updaters installed before this change still pick the highest version, beta builds
-included, until an update replaces them; setup refreshes changed desktop copies.
+included, until an update removes them.
 
 **Historical two-channel checks.** For R14, `build/Test-Updater.ps1` ran on Linux in PowerShell 7.6 (each of 27 mutations of the
 updater and its wrapper made it fail), and the real prompt, Cancel, `-Channel` and
@@ -2044,7 +2050,7 @@ the VM with branch build 0.4.947.1 installed, against the real release list:
 0.4.932.1, downloaded nothing and exited 0; `-Channel IncludeBeta` reported the installed
 build already the newest and exited 0.
 
-**R14a verification.** Mocked updater and setup outcome tests passed on Linux
+**Historical R14a verification.** Mocked updater and setup outcome tests passed on Linux
 with PowerShell 7.6.11. The earlier VM checks covered only R14 no-change outcomes.
 On Windows PowerShell 5.1, the mock cases passed and the wrapper checked the
 live list unattended. Stable kept 0.4.948.1 over 0.4.932.1 (exit 0). IncludeBeta

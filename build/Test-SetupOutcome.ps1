@@ -1,8 +1,6 @@
 #Requires -Version 5.1
 # Driver-setup failure contract (stabilization R8): after a failed driver setup, Setup must offer no
-# restart and exit with a code the updater explains. Inno Setup cannot run here, so QueueCache.iss is
-# checked as text; the updater's explanation runs for real on mocked installer results. Never runs an
-# installer, the updater or driver setup.
+# restart and exit with the documented code. Check QueueCache.iss as text without running setup.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 function Read-Text([string]$Path)
@@ -79,7 +77,7 @@ $exits = @($installerAst.FindAll({ param($node) $node -is [Management.Automation
         ForEach-Object { "$($_.Pipeline)" } | Sort-Object -Unique)
 if (($exits -join ',') -cne '0,1,3010,41,5')
 {
-    throw "Install-Driver.ps1 exit codes changed ($($exits -join ', ')); map each in SetUpDriver and Update-QueueCache.ps1."
+    throw "Install-Driver.ps1 exit codes changed ($($exits -join ', ')); map each in SetUpDriver in QueueCache.iss."
 }
 $branches = [ordered]@{
     Started = '(?s)if not RunDriverSetup\(False, Code\) then\n  begin\n(.*?)\n  end\n  else\n'
@@ -148,48 +146,15 @@ if ($deletes -match 'Recover-Registration|Install-Driver|\{commonappdata\}|Progr
     throw 'Setup must keep the registration backup, its logs and the recovery tool after a failure.'
 }
 
-# The updater's real explanation of each installer result, on mocked Start-Process results.
-$tokens = $null; $errors = $null
-$updaterAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'packaging/Update-QueueCache.ps1'), [ref]$tokens, [ref]$errors)
-if ($errors.Count)
+# The desktop app owns updates. Old desktop copies are compared with the installed scripts
+# before removing those scripts. Never delete unrelated files by wildcard.
+foreach ($name in @('Update-QueueCache.ps1', 'Update QueueCache.cmd'))
 {
-    throw ($errors | Out-String)
-}
-$definitions = @($updaterAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-InstallerFailure' }, $true))
-$updater = $updaterAst.Extent.Text -replace "`r`n", "`n"
-if ($definitions.Count -ne 1 -or
-    $updater -notmatch '(?s)\$process = Start-Process -FilePath \$installer -Verb RunAs -PassThru -Wait\n    \$failure = Get-InstallerFailure \$process\.ExitCode\n    if \(\$failure\)\n    \{\n        throw \$failure\n    \}' -or
-    $updater -notmatch '(?s)\ncatch\n\{\n    Write-Error \$_; exit 1\n\}')
-{
-    throw 'The updater must explain the installer result with Get-InstallerFailure and exit 1 on failure.'
-}
-. ([scriptblock]::Create($definitions[0].Extent.Text))
-function Expect-Result($Process, $Pattern, [string]$Case)
-{
-    $failure = Get-InstallerFailure $Process.ExitCode
-    if ($null -eq $Pattern)
+    $escaped = [regex]::Escape($name)
+    if ((Test-Path (Join-Path $root "packaging/$name")) -or $setup -match "(?m)^Source: .*$escaped" -or
+        $deletes -notmatch "(?s)\{commondesktop\}\\$escaped.*?PreviousUpdaterCopy\('$escaped'\).*?\{app\}\\setup\\$escaped")
     {
-        if ($null -ne $failure)
-        {
-            throw "Updater treated $Case as a failure: $failure"
-        }
-    }
-    elseif ($failure -isnot [string] -or $failure -notmatch $Pattern)
-    {
-        throw "Updater explained $Case as '$failure', expected /$Pattern/."
+        throw "Setup must retire $name from the desktop and setup folder."
     }
 }
-Expect-Result ([pscustomobject]@{ ExitCode = 0 }) $null 'exit 0'
-Expect-Result ([pscustomobject]@{ ExitCode = 3010 }) $null 'exit 3010'
-Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverSetupFailedExitCode }) '^Driver setup failed \(installer code 101\)\. Setup stopped before activation or verified the previous driver registration' 'exit 101'
-Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverRollbackFailedExitCode }) '^Driver setup could not verify rollback \(installer code 105\)\. Do not restart\. .*Recover-Registration\.ps1' 'exit 105'
-Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverSetupUnknownExitCode }) '^Driver setup could not start or ended unexpectedly \(installer code 109\).*Do not restart' 'exit 109'
-foreach ($code in @(1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 1641, -1, -196608))
-{
-    Expect-Result ([pscustomobject]@{ ExitCode = $code }) "^Installer exited with code $code\.$" "exit $code"
-}
-# A missing exit code is never success.
-Expect-Result ([pscustomobject]@{ ExitCode = $null }) '^The installer did not report an exit code\. Do not restart' 'a missing exit code'
-Expect-Result ([pscustomobject]@{}) '^The installer did not report an exit code\.' 'a result without ExitCode'
-Expect-Result ([pscustomobject]@{ ExitCode = '0' }) '^The installer did not report an exit code\.' 'a text exit code'
-Write-Host "Setup outcome contract passed on PowerShell $($PSVersionTable.PSVersion). No installer, updater or driver setup ran."
+Write-Host "Setup outcome contract passed on PowerShell $($PSVersionTable.PSVersion). No installer or driver setup ran."

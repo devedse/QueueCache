@@ -131,27 +131,25 @@ On these builds, Windows may ask you to confirm installation of the RAM disk dri
   <img src="docs/images/new-disk.png" width="48%" alt="New disk: RAM disk, image in RAM or disk image with RAM cache">
 </p>
 
-To update, stop any running virtual disks, then run **Update QueueCache** on the
-desktop. When both drivers are unchanged and verified, setup updates the applications
-without asking for a restart. The updater asks which builds to install: **Stable** (recommended, drivers signed by
-Microsoft), **Also beta builds** (test builds of the main branch) or **Also alpha builds**
-(test builds of development branches). Beta and alpha builds are test-signed and install
-only with Windows test mode on; without it, the updater offers Stable only. It shows the
-version it picked and never replaces the installed version with an older one. To skip the
-channel question in an interactive console, give the choice as an argument:
+### Updates
 
-```bat
-"%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel Stable
-"%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel Beta
-"%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel Alpha
-```
+Open **Settings → Updates** and choose **Check for updates**. **Automatic update
+checks** is off by default. Turn it on to check at app startup, including when
+QueueCache starts in the notification area, and hourly while running. Leave it off
+to check only when you click the button. Updates appear in Settings and the tray menu.
 
-For unattended checks, add `-NonInteractive`. The default is Stable. If setup is
-needed, the updater exits 1 before downloading or requesting elevation. Run it
-interactively to install. Use `-Reinstall` to repeat setup for the current version,
-for example after a failed driver setup.
+**Stable** uses Microsoft-signed drivers and is the default. **Beta** adds test
+builds from master. **Alpha** also includes development branches. These test builds
+are for lab machines only. Settings shows the current boot state and enables both
+test channels only with test signing on and Secure Boot off.
 
-Everything in the app is also available from an administrator terminal:
+Stop any running virtual disks, select **Download and install**, then follow setup.
+QueueCache never downloads an installer automatically or downgrades your version.
+When both drivers are unchanged and verified, setup updates the applications
+without asking for a restart. In-app updates replace the old desktop scripts and
+their unattended checks.
+
+You can also manage caches and disks from an administrator terminal:
 
 ```powershell
 qcache volume list

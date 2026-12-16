@@ -44,11 +44,6 @@ Source: "{#PackageDir}\controller\*"; DestDir: "{tmp}\QueueCachePreflight"; Flag
 Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "Registration.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "Recover-Registration.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
-Source: "Update-QueueCache.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
-Source: "Update QueueCache.cmd"; DestDir: "{app}\setup"; Flags: ignoreversion
-; Desktop copies only when missing or changed: replacing an identical file moves its icon.
-Source: "Update-QueueCache.ps1"; DestDir: "{commondesktop}"; Flags: ignoreversion; Check: DesktopFileStale('Update-QueueCache.ps1')
-Source: "Update QueueCache.cmd"; DestDir: "{commondesktop}"; Flags: ignoreversion; Check: DesktopFileStale('Update QueueCache.cmd')
 ; Last, so driver setup runs with every other file, including the recovery tool, in place.
 Source: "Install-Driver.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion; AfterInstall: SetUpDriver
 
@@ -60,12 +55,15 @@ Name: "{commondesktop}\QueueCache"; Filename: "{app}\desktop\QueueCache.Desktop.
 Filename: "{app}\desktop\QueueCache.Desktop.exe"; Flags: nowait skipifsilent; Check: DriverSetupSucceeded and ReopenDesktop
 
 [UninstallDelete]
-; A later install that skipped an unchanged desktop file did not log it.
-Type: files; Name: "{commondesktop}\Update-QueueCache.ps1"
-Type: files; Name: "{commondesktop}\Update QueueCache.cmd"
+Type: files; Name: "{app}\desktop\QueueCache-update.exe"
 Type: files; Name: "{commondesktop}\QueueCache.lnk"
 
 [InstallDelete]
+; Check against the previous setup folder before [Files] replaces it. Preserve edited copies.
+Type: files; Name: "{commondesktop}\Update-QueueCache.ps1"; Check: PreviousUpdaterCopy('Update-QueueCache.ps1')
+Type: files; Name: "{commondesktop}\Update QueueCache.cmd"; Check: PreviousUpdaterCopy('Update QueueCache.cmd')
+Type: files; Name: "{app}\setup\Update-QueueCache.ps1"
+Type: files; Name: "{app}\setup\Update QueueCache.cmd"
 Type: files; Name: "{app}\tests\*.exe"
 Type: files; Name: "{app}\tests\*.dll"
 Type: files; Name: "{app}\tests\*.pdb"
@@ -93,8 +91,7 @@ Type: files; Name: "{app}\setup\Install-Interactive.ps1"
 
 [Code]
 // Setup's exit code when driver setup failed. Inno Setup itself returns 0 when it finished (also
-// when a restart is due) and 1-8 when it stopped; docs/DEVELOPMENT.md lists them, and
-// Update-QueueCache.ps1 explains each of these.
+// when a restart is due) and 1-8 when it stopped. See docs/DEVELOPMENT.md.
 const
   DriverSetupFailedExitCode = 101;    // Install-Driver.ps1 exit 41: before activation or verified rollback
   DriverRollbackFailedExitCode = 105; // Install-Driver.ps1 exit 5: rollback unverified
@@ -178,14 +175,13 @@ begin
     CloseDesktopApp();
 end;
 
-// The bundled copy in {app}\setup is installed by an earlier [Files] entry of this run.
-function DesktopFileStale(Name: String): Boolean;
+function PreviousUpdaterCopy(Name: String): Boolean;
 var Desktop, Bundled: String;
 begin
   Desktop := ExpandConstant('{commondesktop}\' + Name);
   Bundled := ExpandConstant('{app}\setup\' + Name);
-  Result := (not FileExists(Desktop)) or (not FileExists(Bundled)) or
-    (GetSHA256OfFile(Desktop) <> GetSHA256OfFile(Bundled));
+  Result := FileExists(Desktop) and FileExists(Bundled) and
+    (GetSHA256OfFile(Desktop) = GetSHA256OfFile(Bundled));
 end;
 
 // The shortcut's target never moves, so an existing shortcut stays where the user put it.

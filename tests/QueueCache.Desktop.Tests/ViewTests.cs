@@ -185,6 +185,17 @@ internal static class ViewTests
         Save(window, output, $"diagnostics-{theme}");
         Show(window, shell, AppPage.Settings);
         Check(Named<ComboBox>(window, "UpdateBox").SelectedIndex == Array.IndexOf(DesktopSettings.UpdateChoices, 1d), $"{theme}: Settings shows the update interval");
+        Settle(shell.Settings.Updates.EnsurePlatformAsync());
+        var automatic = Named<ToggleSwitch>(window, "AutomaticUpdates");
+        Check(automatic.IsChecked == false && Named<Button>(window, "CheckUpdates").IsEffectivelyEnabled &&
+              Named<RadioButton>(window, "BetaChannel").IsEffectivelyEnabled == shell.Settings.Updates.AllowsLab &&
+              Named<RadioButton>(window, "AlphaChannel").IsEffectivelyEnabled == shell.Settings.Updates.AllowsLab,
+            $"{theme}: update channels follow local boot eligibility and manual checks default on");
+        // This fixture never starts the shell or its timers, so changing preferences cannot query GitHub.
+        automatic.IsChecked = true;
+        Dispatcher.UIThread.RunJobs();
+        Check(shell.Settings.Current.AutomaticUpdateChecks, $"{theme}: automatic check switch changes the saved preference");
+        automatic.IsChecked = false;
         var statusView = window.GetVisualDescendants().OfType<WindowsStatusView>().Single();
         var statusToggle = Named<ToggleSwitch>(window, "WindowsStatusToggle");
         statusToggle.IsChecked = true;
