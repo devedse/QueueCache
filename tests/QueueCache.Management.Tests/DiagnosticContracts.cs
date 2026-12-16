@@ -36,7 +36,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 232, "plan 232 adds executing-worker reset checks");
+        Check(VerificationPlan.Version == 233, "plan 233 isolates Fast shared-block admission");
         RunDisableRetryContracts(Check, Reject);
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);

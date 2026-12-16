@@ -2,12 +2,13 @@ using QueueCache.Developer.Verification;
 using QueueCache.Management;
 using QueueCache.Operations;
 
-/// <summary>R2 (plan 228): the shared-block-writes plan, layouts, byte oracle and counter verdicts, on every host.</summary>
+/// <summary>R2 (plans 228 and 233): the shared-block-writes plan, layouts, byte oracle and counter verdicts, on every host.</summary>
 internal static class SharedBlockWriteContracts
 {
     public static void Run(Action<bool, string> check, Action<Action> reject)
     {
         DelayedWriter(check);
+        Admission(check, reject);
         const string suite = SharedBlockWritePlan.Suite;
         var options = new VerificationOptions("Q:", suite);
         VerificationPlan.Validate(options);
@@ -18,11 +19,13 @@ internal static class SharedBlockWriteContracts
         }
         var cases = VerificationPlan.Integrity(options);
         check(VerificationPlan.Suites.Contains(suite) &&
-            cases.Select(c => c.Id).SequenceEqual(["shared-block-writes-v228-fast", "shared-block-writes-v228-strict", "shared-block-writes-v228-ordered-fast"]) &&
-            cases.Select(c => c.Operation).SequenceEqual(["shared-block-writes-fast", "shared-block-writes-strict", "shared-block-writes-ordered-fast"]) &&
+            cases.Select(c => c.Id).SequenceEqual(["shared-block-writes-v228-fast", "shared-block-writes-v228-strict", "shared-block-writes-v228-ordered-fast",
+                "shared-block-writes-v233-fast-admission"]) &&
+            cases.Select(c => c.Operation).SequenceEqual(["shared-block-writes-fast", "shared-block-writes-strict", "shared-block-writes-ordered-fast",
+                "shared-block-writes-fast-admission"]) &&
             cases.All(c => c.CacheEnabled is null && SharedBlockWritePlan.IsOperation(c.Operation)) &&
             cases.Select(c => SharedBlockWritePlan.ModeOf(c.Operation)).SequenceEqual(SharedBlockWritePlan.Modes),
-            "plan 228: one immutable shared-block case per mode, Fast, Strict and ordered Fast, in that order");
+            "plan 233 appends isolated Fast admission to the three immutable plan 228 races");
         check(VerificationPlan.Integrity(options with { Suite = "cache-concurrency" }).Single().Id == "concurrent-neighbor-sectors" &&
             !new[] { "quick", "full", "policies", "cache-concurrency" }.Any(other =>
                 VerificationPlan.Integrity(options with { Suite = other }).Any(c => SharedBlockWritePlan.IsOperation(c.Operation))) &&
@@ -113,7 +116,7 @@ internal static class SharedBlockWriteContracts
             return new(mode, pattern, iterations, 100, 2.5, offloaded, 7, 0, mode == SharedBlockMode.OrderedFast ? (ulong)iterations : null,
                 (ulong)iterations * (ulong)(layout.LargeLength + sector + (layout.SeedOffset is null ? 0 : sector)), true);
         }
-        foreach (var mode in SharedBlockWritePlan.Modes)
+        foreach (var mode in SharedBlockWritePlan.RaceModes)
         {
             var control = Phase(mode, SharedBlockPattern.AlignedControl, 300);
             SharedBlockWritePlan.Validate(control);
@@ -149,7 +152,7 @@ internal static class SharedBlockWriteContracts
         foreach (var mode in SharedBlockWritePlan.Modes)
         {
             var prefix = SharedBlockWritePlan.CheckPrefix(mode);
-            CheckResult[] complete = [.. SharedBlockWritePlan.Layouts.Select(l => new CheckResult($"{prefix}/{l.Name}", "PASS", "fixture")),
+            CheckResult[] complete = [.. SharedBlockWritePlan.LayoutsFor(mode).Select(l => new CheckResult($"{prefix}/{l.Name}", "PASS", "fixture")),
                 new($"{prefix}/after-flush", "PASS", "fixture"), new($"{prefix}/after-disable", "PASS", "fixture")];
             SharedBlockWritePlan.ValidateChecks(mode, complete);
             SharedBlockWritePlan.ValidateChecks(mode, [new($"{prefix}/not-applicable", "SKIP", "4Kn")]);
@@ -171,7 +174,7 @@ internal static class SharedBlockWriteContracts
             "a 4Kn NTFS volume is not applicable; 512-byte NTFS runs; other file systems are left to the target check");
 
         // Configuration and patterns.
-        foreach (var mode in SharedBlockWritePlan.Modes)
+        foreach (var mode in SharedBlockWritePlan.RaceModes)
         {
             var configuration = SharedBlockWritePlan.Configuration(mode);
             configuration.Validate(acceptVolatileFlush: true);
@@ -186,6 +189,66 @@ internal static class SharedBlockWriteContracts
         var delays = Enumerable.Range(1, 64).Select(SharedBlockWritePlan.SmallDelayMicroseconds).ToArray();
         check(seeds.Distinct().Count() == seeds.Length && delays.Min() == 0 && delays.Max() == 90 && delays.Distinct().Count() == 16,
             "patterns differ per mode, pattern and role; the 512-byte write's start spreads over 0..90 us");
+    }
+
+    private static void Admission(Action<bool, string> check, Action<Action> reject)
+    {
+        const SharedBlockMode mode = SharedBlockMode.FastAdmission;
+        var config = SharedBlockWritePlan.Configuration(mode);
+        config.Validate(acceptVolatileFlush: true);
+        check(config.Enabled && config.Preset == CachePreset.Fast && config.WriteOrdering == false &&
+            config.Options == new CacheOptions(Drain: DrainAlgorithm.Deferred, MaxDirtyAgeMs: 3_600_000) &&
+            SharedBlockWritePlan.LayoutsFor(mode) is [{ Pattern: SharedBlockPattern.TrailingEdge }] &&
+            !SharedBlockWritePlan.LargeWriteThrough(mode), "one fitting trailing-edge write with deferred draining and ordering off");
+
+        const ulong budget = 256UL << 20;
+        var start = new WriteCacheState(1 | 32 | 256 | 512 | 4096, 0, 1UL << 30, budget, budget, 0, 0,
+            budget / 2, 0, 4096, 4096, 0, 0, 0, 0, 4096)
+        {
+            Instance = 7, Generation = 3, Options = config.Options, ExtendedCountersAvailable = true
+        };
+        var end = start with { AcceptedBytes = start.AcceptedBytes + SharedBlockWritePlan.LargeBytes,
+            DirtyBytes = SharedBlockWritePlan.LargeBytes, OccupiedSlots = 65, PeakDirtyBytes = SharedBlockWritePlan.LargeBytes };
+        var totals = new CacheAttribution(5, 9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        var sources = new CacheLowerSources(4, 3, 2, 1, 4);
+        var diagnostics = new CacheDiagnostics(0, 0, 0, 0, 0, 0, 0, 0, 0)
+        {
+            Attribution = totals, LowerSources = sources, LowerAllocationRetries = 1, CopyOffloadWrites = 2,
+            FlushOrder = new(0, 0, 0, 0, 0, 0, 0, 0, 0), OrderedTrims = new(2, 2, 0, 0, 0, 0)
+        };
+        SharedBlockWritePlan.ValidateAdmission(start, diagnostics, end, diagnostics);
+        // Change just one field, on either side: no missing group, increase or regression may look like zero.
+        foreach (var changed in new[]
+        {
+            diagnostics with { Attribution = null }, diagnostics with { LowerSources = null },
+            diagnostics with { LowerAllocationRetries = null }, diagnostics with { OrderedTrims = null },
+            diagnostics with { FlushOrder = null }, diagnostics with { CopyOffloadWrites = null },
+            diagnostics with { Attribution = totals with { LowerReadAttempts = 6 } },
+            diagnostics with { Attribution = totals with { LowerWriteAttempts = 10 } },
+            diagnostics with { Attribution = totals with { LowerFlushAttempts = 3 } },
+            diagnostics with { LowerSources = sources with { GeneratedWrites = 5 } },
+            diagnostics with { LowerSources = sources with { ForwardedWrites = 4 } },
+            diagnostics with { LowerSources = sources with { PagingForwardedWrites = 3 } },
+            diagnostics with { LowerSources = sources with { PagingForwardedReads = 2 } },
+            diagnostics with { LowerSources = sources with { OtherReads = 5 } },
+            diagnostics with { LowerAllocationRetries = 2 }, diagnostics with { CopyOffloadWrites = 3 },
+            diagnostics with { OrderedTrims = diagnostics.OrderedTrims with { Sent = 1 } }
+        })
+        {
+            reject(() => SharedBlockWritePlan.ValidateAdmission(start, diagnostics, end, changed));
+            reject(() => SharedBlockWritePlan.ValidateAdmission(start, changed, end, diagnostics));
+        }
+        foreach (var changed in new[]
+        {
+            end with { Flags = end.Flags & ~512u }, end with { Flags = end.Flags & ~32u },
+            end with { Options = new() }, end with { Instance = 8 }, end with { Generation = 4 }, end with { Errors = 1 },
+            end with { AcceptedBytes = start.AcceptedBytes - 1 }, end with { AcceptedBytes = end.AcceptedBytes - 1 },
+            end with { AcceptedBytes = end.AcceptedBytes + 1 }, end with { DirtyBytes = 0 }, end with { InFlightBytes = 512 },
+            end with { DrainedBytes = 0 }, end with { LowerWrites = 1 }, end with { ThrottleWaits = 1 },
+            end with { TrimRequests = 1 }, end with { ExtendedCountersAvailable = false }
+        })
+            reject(() => SharedBlockWritePlan.ValidateAdmission(start, diagnostics, changed, diagnostics));
+        reject(() => SharedBlockWritePlan.ValidateAdmission(start with { OccupiedSlots = 1 }, diagnostics, end, diagnostics));
     }
 
     private static void DelayedWriter(Action<bool, string> check)

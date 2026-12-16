@@ -99,7 +99,7 @@ public static class ConcurrentSectorOracle
 
     private sealed record SharedBlockFile(SharedBlockLayout Layout, string Path, long VolumeOffset, byte[] Expected);
 
-    /// <summary>R2 (plan 228), one cache mode: <see cref="SharedBlockWritePlan"/>. Owns new files in the run's work
+    /// <summary>R2 (plans 228 and 233), one cache mode: <see cref="SharedBlockWritePlan"/>. Owns new files in the run's work
     /// directory; the runner restores the original cache afterwards.</summary>
     public static async Task<CheckResult[]> RunSharedBlock(DiskTarget target, CacheDevice device, string work, string evidence,
         SharedBlockMode mode)
@@ -117,11 +117,13 @@ public static class ConcurrentSectorOracle
         if (!directory.StartsWith(target.Root, StringComparison.OrdinalIgnoreCase) || Directory.Exists(directory))
             throw new IOException("The shared-block oracle requires a new owned directory on the selected volume.");
         Directory.CreateDirectory(directory);
-        var files = SharedBlockWritePlan.Layouts.Select(layout => CreateSharedBlockFile(directory, target.Root, layout, mode)).ToArray();
+        var files = SharedBlockWritePlan.LayoutsFor(mode).Select(layout => CreateSharedBlockFile(directory, target.Root, layout, mode)).ToArray();
         ConfigurationManager.Apply(target, SharedBlockWritePlan.Configuration(mode), true);
         var checks = new List<CheckResult>();
         foreach (var file in files)
-            checks.Add(await RaceSharedBlock(device, file, mode, evidence));
+            checks.Add(mode == SharedBlockMode.FastAdmission
+                ? MeasureAdmission(device, file, evidence)
+                : await RaceSharedBlock(device, file, mode, evidence));
 
         // An explicit cache flush, then drop-clean: the reads below come from the disk. A dirty count that no
         // block holds any more (the pre-plan-228 failure) keeps the flush waiting, so it is bounded here and the
@@ -145,7 +147,7 @@ public static class ConcurrentSectorOracle
         foreach (var file in files)
             CompareSharedBlockFile(file, mode, evidence, "after-flush", keep: false);
         checks.Add(new(prefix + "/after-flush", "PASS",
-            "After an explicit cache flush and drop-clean, every byte of the four files read back from the disk as last written: " +
+            "After an explicit cache flush and drop-clean, all file bytes read back from the disk as last written: " +
             string.Join(", ", files.Select(file => $"{file.Layout.Name} SHA256={Convert.ToHexString(SHA256.HashData(file.Expected))}")) + "."));
 
         var active = device.GetWriteCacheState();
@@ -156,7 +158,7 @@ public static class ConcurrentSectorOracle
         foreach (var file in files)
             CompareSharedBlockFile(file, mode, evidence, "after-disable", keep: true);
         checks.Add(new(prefix + "/after-disable", "PASS",
-            $"Disable drained and cleared the same allocation with one generation advance; every byte of the four files read back from " +
+            $"Disable drained and cleared the same allocation with one generation advance; all file bytes read back from " +
             $"the disk. NTFS, logical sector {sector} bytes, cluster {(ulong)sector * sectorsPerCluster} bytes; files " +
             string.Join(", ", files.Select(file => $"{file.Path} at volume offset {file.VolumeOffset}")) + "."));
         return [.. checks];
@@ -186,6 +188,35 @@ public static class ConcurrentSectorOracle
             if (attempt == 3)
                 throw new IOException($"The volume is too fragmented: {layout.Name} had more than one extent in 3 attempts. Free space on it first.");
         }
+    }
+
+    private static CheckResult MeasureAdmission(CacheDevice device, SharedBlockFile file, string evidence)
+    {
+        const SharedBlockMode mode = SharedBlockMode.FastAdmission;
+        var layout = file.Layout;
+        var bytes = ConcurrentCacheOracle.Pattern(SharedBlockWritePlan.Seed(mode, layout.Pattern, 0), 1, layout.LargeLength);
+        bytes.CopyTo(file.Expected, checked((int)layout.LargeOffset));
+        using var writer = new AlignedFile(file.Path, SharedBlockWritePlan.FileBytes, create: false,
+            alignment: SharedBlockWritePlan.Sector, shareRead: true);
+        writer.Prepare(bytes);
+        device.Control(WriteCacheAction.DropClean);
+
+        // Keep file opens, evidence I/O, guard reads and explicit durability outside this window.
+        var start = device.GetWriteCacheState();
+        var before = device.GetDiagnostics();
+        writer.WritePrepared(layout.LargeOffset, layout.LargeLength);
+        var after = device.GetDiagnostics();
+        var end = device.GetWriteCacheState();
+        RunStorage.AtomicJson(evidence + ".fast-admission.before-readback.json", new
+        {
+            Layout = layout, file.Path, file.VolumeOffset, StateBefore = start, StateAfter = end,
+            DiagnosticsBefore = before, DiagnosticsAfter = after
+        });
+        SharedBlockWritePlan.ValidateAdmission(start, before, end, after);
+        CompareSharedBlockFile(file, mode, evidence, "cached", keep: false);
+        return new($"{SharedBlockWritePlan.CheckPrefix(mode)}/{layout.Name}", "PASS",
+            $"Deferred Fast accepted and held {end.DirtyBytes} bytes in RAM with zero lower read, original or generated write, " +
+            "flush or TRIM attempts before readback. Every byte matched through the cache.");
     }
 
     private static async Task<CheckResult> RaceSharedBlock(CacheDevice device, SharedBlockFile file, SharedBlockMode mode, string evidence)

@@ -127,7 +127,8 @@ internal static class VerificationCommands
               shared-block-writes 256 KiB + 512 B writes sharing their first or last 4 KiB cache block with a concurrent
                                  512-byte write, a partly valid block and a whole-block control; Fast, Strict, ordered Fast.
                                  Bytes through the cache, after flush + drop-clean and after disable; write-copy offload
-                                 counters (partial edges never offloaded). NTFS 512-byte sectors (4Kn: SKIP); no DiskSpd.
+                                 counters (partial edges never offloaded). A separate Deferred Fast case checks for zero
+                                 lower attempts before readback. NTFS 512-byte sectors (4Kn: SKIP). No DiskSpd.
               cache-sustained    Six mixed read/write episodes with concurrent byte oracles and idle rereads, never clearing.
                                  --repeats 1, --soak-seconds 1800 (default); minimum 120 is a smoke test.
               cache-map-cost     Resident 4K reads with map polling off, every 2 s, and every 250 ms.

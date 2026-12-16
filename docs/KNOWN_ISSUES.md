@@ -1014,6 +1014,12 @@ flight together in 504 to 512 pairs; every final disk image equalled the expecte
 offloaded copy, so a pass cannot prove the interleaving. On an older driver the counter
 check fails at the first offloaded partial-edge pair; that negative control has not run.
 
+**RAM-first evidence (R2d).** The three Eager races include verification reads
+and background drains. Their passes cannot establish zero lower I/O during
+admission. Plan 233 adds a separate fitting Fast trailing-edge write with
+Deferred draining and checks RAM admission and lower attempts before readback.
+VM verification of this case is pending.
+
 **Verification fix (R2c):** The old 30 s pair timeout could free native buffers
 while a shared-block write was still running. The worker now waits for both
 writers before cleanup. Recovery from a stuck native write remains unverified.

@@ -3,7 +3,7 @@ using QueueCache.Operations;
 
 namespace QueueCache.Developer.Verification;
 
-public enum SharedBlockMode { Fast, Strict, OrderedFast }
+public enum SharedBlockMode { Fast, Strict, OrderedFast, FastAdmission }
 
 /// <summary>AlignedControl: a whole-block large write beside a 512-byte write in the next block (no shared block).
 /// TrailingEdge/LeadingEdge: the large write covers its last/first 4 KiB block partly and the 512-byte write takes
@@ -46,7 +46,8 @@ public static class SharedBlockWritePlan
     public const int LargeBytes = CopyOffloadMinBytes + Sector;
     public const int MaxIterations = 512, MinIterations = 128;
     public static readonly TimeSpan PhaseLimit = TimeSpan.FromSeconds(60), FlushLimit = TimeSpan.FromSeconds(120);
-    public static readonly SharedBlockMode[] Modes = [SharedBlockMode.Fast, SharedBlockMode.Strict, SharedBlockMode.OrderedFast];
+    public static readonly SharedBlockMode[] RaceModes = [SharedBlockMode.Fast, SharedBlockMode.Strict, SharedBlockMode.OrderedFast];
+    public static readonly SharedBlockMode[] Modes = [.. RaceModes, SharedBlockMode.FastAdmission];
     /// <summary>The aligned control first: it shows the offload path is live before the partial-edge phases.</summary>
     public static readonly IReadOnlyList<SharedBlockLayout> Layouts =
     [
@@ -62,6 +63,7 @@ public static class SharedBlockWritePlan
         SharedBlockMode.Fast => "fast",
         SharedBlockMode.Strict => "strict",
         SharedBlockMode.OrderedFast => "ordered-fast",
+        SharedBlockMode.FastAdmission => "fast-admission",
         _ => throw new ArgumentOutOfRangeException(nameof(mode))
     };
     public static string PatternName(SharedBlockPattern pattern) => pattern switch
@@ -77,17 +79,22 @@ public static class SharedBlockWritePlan
     public static SharedBlockMode ModeOf(string operation) =>
         Modes.Single(mode => Operation(mode) == operation);
     public static bool IsOperation(string operation) => Modes.Any(mode => Operation(mode) == operation);
-    /// <summary>Plan 228: one immutable case per mode, in this order.</summary>
+    /// <summary>Keep the three plan 228 races intact. Plan 233 measures a single cold partial-edge write.</summary>
     public static IReadOnlyList<IntegrityCase> Cases() =>
-        [.. Modes.Select(mode => new IntegrityCase($"{Suite}-v228-{ModeName(mode)}", Operation(mode)))];
+        [.. RaceModes.Select(mode => new IntegrityCase($"{Suite}-v228-{ModeName(mode)}", Operation(mode))),
+            new($"{Suite}-v233-fast-admission", Operation(SharedBlockMode.FastAdmission))];
+    public static IReadOnlyList<SharedBlockLayout> LayoutsFor(SharedBlockMode mode) =>
+        mode == SharedBlockMode.FastAdmission ? [Layout(SharedBlockPattern.TrailingEdge)] : Layouts;
     public static SharedBlockLayout Layout(SharedBlockPattern pattern) => Layouts.Single(layout => layout.Pattern == pattern);
 
-    /// <summary>Product-default policies (Eager 2048 KiB x 8, retained writes), so drainers pick up the shared block at once.</summary>
+    /// <summary>Only the isolated admission case defers draining. Races keep product-default Eager policies.</summary>
     public static CacheConfiguration Configuration(SharedBlockMode mode) =>
         new(BudgetMiB, mode == SharedBlockMode.Strict ? CachePreset.Strict : CachePreset.Fast)
         {
             WriteOrdering = mode == SharedBlockMode.OrderedFast,
-            Options = new CacheOptions()
+            Options = mode == SharedBlockMode.FastAdmission
+                ? new CacheOptions(Drain: DrainAlgorithm.Deferred, MaxDirtyAgeMs: 3_600_000)
+                : new CacheOptions()
         };
     /// <summary>Ordered Fast issues the large write as write-through, which seals its group at admission: a later
     /// write to its blocks then needs a new version while its copy may still run.</summary>
@@ -139,6 +146,33 @@ public static class SharedBlockWritePlan
                $"{differing} differing bytes";
     }
 
+    /// <summary>Both snapshots bracket only the prepared write. Equality rejects resets as well as extra attempts.</summary>
+    public static void ValidateAdmission(WriteCacheState start, CacheDiagnostics before, WriteCacheState end, CacheDiagnostics after)
+    {
+        const int blocks = (LargeBytes + Block - 1) / Block;
+        var options = Configuration(SharedBlockMode.FastAdmission).Options;
+        bool Ready(WriteCacheState state) => state.Operational && state.RoutingConfirmed && state.UnsafeDefer &&
+            state.Options == options && state.BudgetBytes == (ulong)BudgetMiB << 20 && state.PayloadCapacity >= blocks * Block &&
+            state.InFlightBytes == 0 && state.ExtendedCountersAvailable;
+        if (!Ready(start) || !Ready(end) || start.Instance == 0 || start.Instance != end.Instance ||
+            start.Generation != end.Generation || start.Errors != end.Errors || start.PayloadCapacity != end.PayloadCapacity ||
+            before.FlushOrder?.Mode != 0 || after.FlushOrder?.Mode != 0)
+            throw new InvalidDataException("Fast admission requires the same healthy, routed Deferred cache with ordering off.");
+        if (start.OccupiedSlots != 0 || start.DirtyBytes != 0 || end.OccupiedSlots != blocks || end.DirtyBytes != LargeBytes ||
+            end.AcceptedBytes < start.AcceptedBytes || end.AcceptedBytes - start.AcceptedBytes != LargeBytes ||
+            end.DrainedBytes != start.DrainedBytes || end.LowerWrites != start.LowerWrites || end.ThrottleWaits != start.ThrottleWaits ||
+            end.TrimRequests != start.TrimRequests || end.DiscardedBytes != start.DiscardedBytes)
+            throw new InvalidDataException($"Fast admission did not leave exactly {LargeBytes} new bytes pending in {blocks} initially empty slots without pressure or other traffic.");
+        if (before.Attribution is not { } a || after.Attribution is not { } b ||
+            a.LowerReadAttempts != b.LowerReadAttempts || a.LowerWriteAttempts != b.LowerWriteAttempts ||
+            a.LowerFlushAttempts != b.LowerFlushAttempts || before.LowerSources is null || before.LowerSources != after.LowerSources ||
+            before.LowerAllocationRetries is null || before.LowerAllocationRetries != after.LowerAllocationRetries ||
+            before.OrderedTrims is null || before.OrderedTrims.Sent != after.OrderedTrims?.Sent)
+            throw new InvalidDataException("Fast admission lower attempt totals, sources, allocation retries or TRIM submissions changed or were missing before readback.");
+        if (before.CopyOffloadWrites is null || before.CopyOffloadWrites != after.CopyOffloadWrites)
+            throw new InvalidDataException("Fast admission partial-edge write copy was offloaded or its counter was unavailable.");
+    }
+
     public static void Validate(SharedBlockPhase phase)
     {
         var layout = Layout(phase.Pattern);
@@ -181,7 +215,7 @@ public static class SharedBlockWritePlan
         var prefix = CheckPrefix(mode);
         if (checks is [{ Result: "SKIP" } skipped] && skipped.Name == prefix + "/not-applicable")
             return;
-        var expected = Layouts.Select(layout => $"{prefix}/{layout.Name}").Append(prefix + "/after-flush").Append(prefix + "/after-disable");
+        var expected = LayoutsFor(mode).Select(layout => $"{prefix}/{layout.Name}").Append(prefix + "/after-flush").Append(prefix + "/after-disable");
         if (!checks.Select(check => check.Name).SequenceEqual(expected) || checks.Any(check => check.Result != "PASS"))
             throw new InvalidDataException($"The {prefix} checks are incomplete, duplicated, out of order or failed.");
     }
