@@ -114,14 +114,14 @@ and RAM caches, including where it is slower: [comparison](docs/COMPARISON.md).
 QueueCache needs Windows 11, version 24H2 or later, on an x64 PC. Setup stops on older
 Windows and on Arm PCs before it changes anything. Windows Server is not supported.
 
-The driver is test-signed for now, so Windows must first allow test-signed drivers:
-turn off Secure Boot in the PC's firmware settings, run `bcdedit /set testsigning on`
-in an administrator terminal and restart. Windows then shows "Test Mode" on the desktop.
+Stable releases use Microsoft-signed drivers. Leave Secure Boot on and test mode off.
+Beta and Alpha use test-signed drivers. They require Secure Boot off and Windows test
+signing on (`bcdedit /set testsigning on` from an administrator terminal, then restart).
+On these builds, Windows may ask you to confirm installation of the RAM disk driver.
 
-1. Download the installer from the [latest release](https://github.com/devedse/QueueCache/releases)
-   and run it. Windows asks once whether to install the RAM disk driver ("Windows can't
-   verify the publisher of this driver software"): choose **Install this driver software anyway**.
-2. Restart Windows.
+1. Download the installer from the [latest Stable release](https://github.com/devedse/QueueCache/releases/latest)
+   and run it.
+2. Restart Windows when prompted.
 3. QueueCache starts in the notification area. Open it, then:
    - **Caches** → choose a drive → **Add cache**, or
    - **Virtual disks** → **New disk**.
@@ -132,7 +132,8 @@ in an administrator terminal and restart. Windows then shows "Test Mode" on the 
 </p>
 
 To update, stop any running virtual disks, then run **Update QueueCache** on the
-desktop. It asks which builds to install: **Stable** (recommended, drivers signed by
+desktop. When both drivers are unchanged and verified, setup updates the applications
+without asking for a restart. The updater asks which builds to install: **Stable** (recommended, drivers signed by
 Microsoft), **Also beta builds** (test builds of the main branch) or **Also alpha builds**
 (test builds of development branches). Beta and alpha builds are test-signed and install
 only with Windows test mode on; without it, the updater offers Stable only. It shows the

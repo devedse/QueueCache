@@ -61,7 +61,7 @@ if ($cancel -lt 0 -or $cancel -gt $driverSetup.IndexOf('RunDriverSetup(False, Co
 # One outcome drives the restart, the exit code and the last page; it starts unknown (fails closed).
 if ((Get-Routine 'function InitializeSetup(): Boolean;') -notmatch 'DriverSetupExitCode := DriverSetupUnknownExitCode;' -or
     (Get-Routine 'function DriverSetupSucceeded(): Boolean;') -notmatch '(?m)^  Result := DriverSetupExitCode = 0;$' -or
-    (Get-Routine 'function NeedRestart(): Boolean;') -notmatch '(?m)^begin\n  Result := DriverSetupSucceeded\(\);\n$' -or
+    (Get-Routine 'function NeedRestart(): Boolean;') -notmatch '(?m)^begin\n  Result := DriverSetupSucceeded\(\) and DriverRestartRequired;\n$' -or
     (Get-Routine 'function GetCustomSetupExitCode(): Integer;') -notmatch '(?m)^begin\n  Result := DriverSetupExitCode;\n$' -or
     (Get-Routine 'procedure CurPageChanged(CurPageID: Integer);') -notmatch '\(CurPageID = wpFinished\) and not DriverSetupSucceeded\(\)')
 {
@@ -77,13 +77,13 @@ if ($errors.Count)
 }
 $exits = @($installerAst.FindAll({ param($node) $node -is [Management.Automation.Language.ExitStatementAst] }, $true) |
         ForEach-Object { "$($_.Pipeline)" } | Sort-Object -Unique)
-if (($exits -join ',') -cne '1,3010,41,5')
+if (($exits -join ',') -cne '0,1,3010,41,5')
 {
     throw "Install-Driver.ps1 exit codes changed ($($exits -join ', ')); map each in SetUpDriver and Update-QueueCache.ps1."
 }
 $branches = [ordered]@{
     Started = '(?s)if not RunDriverSetup\(False, Code\) then\n  begin\n(.*?)\n  end\n  else\n'
-    Succeeded = '(?s)if \(Code = 0\) or \(Code = 3010\) then\n      DriverSetupExitCode := 0\n    else if Code = 41 then'
+    Succeeded = '(?s)if \(Code = 0\) or \(Code = 3010\) then\n    begin\n      DriverRestartRequired := Code = 3010;\n      DriverSetupExitCode := 0;\n    end\n    else if Code = 41 then'
     Kept = '(?s)else if Code = 41 then\n    begin\n      DriverSetupExitCode := DriverSetupFailedExitCode;\n(.*?)\n    end'
     RollbackFailed = '(?s)else if Code = 5 then\n    begin\n      DriverSetupExitCode := DriverRollbackFailedExitCode;\n(.*?)\n    end'
     Unknown = '(?s)\n    else\n    begin\n(?:      //[^\n]*\n)?      DriverSetupExitCode := DriverSetupUnknownExitCode;\n(.*?)\n    end;\n  end;'
@@ -130,10 +130,11 @@ if ($setup -match '\bMsgBox\(' -or $setup -notmatch '(?m)^RestartApplications=no
 {
     throw 'Setup must use SuppressibleMsgBox and must not restart closed applications after a failed driver setup.'
 }
-# [Run] entries run whatever the outcome, postinstall ones only when no restart is due, which is after
-# a failure: nothing may launch QueueCache as if driver setup had succeeded.
+# Only interactive app-only updates may reopen a previously running desktop.
 $run = [regex]::Match($setup, '(?ms)^\[Run\]\n(.*?)(?=^\[|\z)')
-if ($run.Success -and @($run.Groups[1].Value -split "`n" | Where-Object { $_ -match '^Filename:' -and $_ -notmatch 'Check: DriverSetupSucceeded' }).Count)
+if ((Get-Routine 'function ReopenDesktop(): Boolean;') -notmatch 'Result := DesktopWasRunning and not DriverRestartRequired;' -or
+    $run.Groups[1].Value -notmatch 'Flags: nowait skipifsilent; Check: DriverSetupSucceeded and ReopenDesktop' -or
+    @($run.Groups[1].Value -split "`n" | Where-Object { $_ -match '^Filename:' -and $_ -notmatch 'Check: DriverSetupSucceeded' }).Count)
 {
     throw 'Every [Run] entry must have Check: DriverSetupSucceeded, so nothing launches as if driver setup succeeded.'
 }

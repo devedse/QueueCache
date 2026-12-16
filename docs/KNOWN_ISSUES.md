@@ -24,7 +24,7 @@ still to do. Open items link to their details.
 | [Standalone verification could leave a broker-managed cache paused](#standalone-verification-can-leave-a-broker-managed-cache-paused) | ✅ | Observed on 0.4.959.1 Lab. The build after 0.4.962.1 refuses such a volume at preflight, before it records or changes anything. |
 | [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
 | [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | File-object lifetime and unflagged splits remain open. The 0.4.947.1 VM sample had zero reference misses. Plan 234 separates dispatch from actual paging write admission and records settlement timeouts. |
-| [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | A maintainer-started CI run builds and publishes a Stable release from the newest Microsoft-signed set under `signed-drivers/`. The current stage 2 drivers (0.4.968.1) are signed and committed; their installer still has to be qualified (R13a). The first returned set (0.4.949.1) is stage 1 code and is not used |
+| [Beta and Alpha drivers are test-signed, installer signing is open](#the-driver-is-test-signed) | ❌ | A maintainer-started CI run builds and publishes a Stable release from the newest Microsoft-signed set under `signed-drivers/`. The current stage 2 drivers (0.4.968.1) are signed and committed; their installer still has to be qualified (R13a). The first returned set (0.4.949.1) is stage 1 code and is not used |
 | [Raw disk reads and writes bypass the cache](#raw-disk-reads-and-writes-bypass-the-cache-by-design) | ❌ | By design |
 | [Strict: scattered writes run at the disk's speed](#strict-scattered-writes-run-at-the-disks-speed-by-design) | ❌ | By design since 0.4.825.1 ([#16](https://github.com/devedse/QueueCache/issues/16): a flush no longer stops writing for minutes) |
 | [Low-priority programs read cached data up to 30% slower](#low-priority-programs-read-cached-data-slower-performance) | ❌ | Not planned (Windows scheduling) |
@@ -700,9 +700,8 @@ decoder and both checks.
 
 ### The driver is test-signed
 
-The driver and installer are test-signed development builds; production signing
-and certification are not done. Windows loads the driver only with test signing on
-and Secure Boot off ([getting started](../README.md#getting-started)).
+Stable releases use Microsoft-signed drivers. The installer itself is unsigned.
+Beta and Alpha use test-signed drivers and need test signing on and Secure Boot off ([getting started](../README.md#getting-started)).
 Release CI prepares a separate unsigned Windows 11 x64 attestation CAB for
 external signing, from [Distribution drivers](#distribution-builds-leave-out-the-lab-controls)
 without the lab controls; every build attaches it to its release. The publisher commits
@@ -1121,6 +1120,14 @@ on the old driver the released slot is rarely reused before the read copies, so 
 would not tell the builds apart.
 
 ### Setup no longer restarts or reports success after driver setup fails
+
+**Application-only updates.** Setup used to request a restart even when both drivers
+were unchanged. It now reuses a verified matching pair, keeps ordinary volume caches
+active and waits for the updated managed service. Managed disks must still be stopped.
+An unverified match or a pending driver restart keeps the full installation path.
+See [setup results](DEVELOPMENT.md)
+and the [installer checks](TESTING.md#1-host-tests). Interactive reopening and
+Stable-to-Stable upgrades still need a Windows check.
 
 Found by review (stabilization R8). Up to 0.4.932.1, Setup ran driver setup at
 `ssPostInstall` and showed a message,

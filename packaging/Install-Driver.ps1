@@ -564,6 +564,110 @@ function Remove-QueueCacheClassFilter($Before, $Service)
     Assert-FilterService $controlSet $Service
     Assert-FilterList (Get-ClassFilters $controlSet) $remaining
 }
+# A repair can register the very same file for the next boot. Paths and hashes alone
+# would then hide a pending restart on a second install. This key lasts for this boot.
+$restartKey = 'SOFTWARE\QueueCacheDriverRestartPending'
+function Test-DriverRestartPending
+{
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($restartKey)
+    if ($null -eq $key) { return $false }
+    $key.Dispose()
+    return $true
+}
+function Set-DriverRestartPending
+{
+    $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($restartKey,
+        [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile)
+    $key.Dispose()
+}
+function Get-RamProviderPath
+{
+    $adapters = @(Get-CimInstance Win32_PnPEntity -Filter "Service='qcramdisk'")
+    if ($adapters.Count -ne 1 -or $adapters[0].HardwareID -notcontains 'ROOT\QueueCacheRamDisk' -or
+        $adapters[0].Present -ne $true -or $adapters[0].Status -ne 'OK' -or $adapters[0].ConfigManagerErrorCode -ne 0)
+    {
+        throw 'Cannot confirm one healthy RAM disk adapter.'
+    }
+    $key = Open-RegistrationKey "$controlSet\Services\qcramdisk"
+    try
+    {
+        if ((Read-RegistrationValue $key Type DWord) -ne 1 -or (Read-RegistrationValue $key Start DWord) -ne 3 -or
+            (Read-RegistrationValue $key Group String) -ne 'SCSI Miniport' -or
+            (Read-RegistrationValue $key DependOnService MultiString) -notcontains 'qcachelab')
+        {
+            throw 'Unexpected RAM provider registration.'
+        }
+        $path = Read-RegistrationValue $key ImagePath ExpandString
+        if ($path -notmatch '^(\\SystemRoot\\)?System32\\DriverStore\\FileRepository\\qcramdisk\.inf_amd64_[0-9a-f]+\\qcramdisk\.sys\z')
+        {
+            throw 'Unexpected RAM provider path.'
+        }
+        return $path -replace '^\\SystemRoot\\', ''
+    }
+    finally { $key.Dispose() }
+}
+function Test-CurrentDrivers($Service, $Filters, [string]$FilterHash)
+{
+    if ($null -eq $Service) { return $false }
+    try
+    {
+        if (Test-DriverRestartPending) { throw 'A previous installation still requires a restart.' }
+        Assert-FilterList $Filters ([string[]](Get-QueueCacheClassFilters $Filters))
+        if ($Service.Start -ne 0 -or $Service.Group -ne 'Filter' -or $Service.ClassCoverage -ne 1 -or
+            $Service.ImagePath -notmatch ('\\QueueCache-\d+\.\d+\.\d+\.\d+-' + $FilterHash.Substring(0,12) + '\.sys\z'))
+        {
+            throw 'The boot filter registration or image differs.'
+        }
+        # The controller checks disk-class leftovers and diagnostic overrides as well.
+        $null = & $controller developer driver registration
+        if ($LASTEXITCODE -ne 0) { throw 'Filter registration check failed.' }
+        $filter = "$env:windir\$($Service.ImagePath -replace '^\\SystemRoot\\', '')"
+        $provider = "$env:windir\$(Get-RamProviderPath)"
+        $json = & $controller developer driver loaded
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect loaded drivers.' }
+        $loaded = ($json -join [Environment]::NewLine) | ConvertFrom-Json
+        if ($loaded.Available -isnot [bool] -or -not $loaded.Available -or $loaded.Modules.Count -ne 2) { throw 'Expected both loaded drivers.' }
+        $providerHash = (Get-FileHash -LiteralPath "$package\ramdisk\qcramdisk.sys").Hash
+        foreach ($path in $filter, $provider)
+        {
+            $expected = if ($path -eq $filter) { $FilterHash } else { $providerHash }
+            $found = @($loaded.Modules | Where-Object { [string]::Equals($_.FilePath, $path, [StringComparison]::OrdinalIgnoreCase) })
+            if ($found.Count -ne 1 -or $found[0].FileError -or $expected -notmatch '^[0-9a-f]{64}\z' -or
+                $found[0].FileSha256 -ne $expected -or $found[0].Variant -cne $metadata.variant)
+            {
+                throw "Loaded driver does not match the package and registration: $path"
+            }
+        }
+        foreach ($suffix in 'inf', 'cat')
+        {
+            $installed = [IO.Path]::ChangeExtension($provider, $suffix)
+            if ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$package\ramdisk\qcramdisk.$suffix").Hash)
+            {
+                throw "RAM provider package differs: $installed"
+            }
+        }
+        if ($null -eq (Get-SetupCacheState $env:SystemDrive)) { throw 'No system volume filter.' }
+        return $true
+    }
+    catch
+    {
+        Write-Host "Using full driver setup: $($_.Exception.Message)"
+        return $false
+    }
+}
+function Update-ApplicationRegistration
+{
+    Native $controller @('--managed-service-install')
+    Unregister-ScheduledTask -TaskName 'QueueCache-Restore' -Confirm:$false -ErrorAction SilentlyContinue
+    Register-SignInTask
+}
+function Resume-ManagedService
+{
+    Native $controller @('--managed-service-start')
+    $broker = Get-Service -Name 'QueueCache.ManagedDisks'
+    try { $broker.WaitForStatus('Running', [TimeSpan]::FromMinutes(3)) }
+    finally { $broker.Dispose() }
+}
 $activating = $false
 try
 {
@@ -688,11 +792,27 @@ try
         Assert-ProductionDrivers $package | Out-Null
         Write-Output 'Production drivers verified: Microsoft driver signatures, catalogs and chain.'
     }
-    # Capture recovery data BEFORE changing the service or any registration.
-    # Keep it outside the installation directory so uninstall cannot remove it.
     $volumeFilters = Get-ClassFilters $controlSet
     $previousService = Get-FilterService $controlSet
     Assert-RegistrationTarget $volumeFilters $previousService
+    $hash = (Get-FileHash -LiteralPath $source).Hash
+    if (Test-CurrentDrivers $previousService $volumeFilters $hash)
+    {
+        # The preflight stopped the broker. Keep both drivers running, including
+        # the RAM provider's startup session, and restore the updated broker now.
+        UpdatePath $false
+        Update-ApplicationRegistration
+        $setupVolumes = @{}
+        Sync-SetupVolume (Get-SetupDrive $controller)
+        if ((Get-FileHash -LiteralPath $controller).Hash -ne $controllerHash) { throw 'Controller verification failed.' }
+        Assert-FilterList (Get-ClassFilters $controlSet) $volumeFilters
+        Assert-FilterService $controlSet $previousService
+        if (-not (Test-CurrentDrivers $previousService $volumeFilters $hash)) { throw 'Driver state changed during setup.' }
+        Resume-ManagedService
+        Write-Output 'Both drivers and registration unchanged. Managed service running. No restart required.'
+        exit 0
+    }
+    # Capture recovery data outside the installation directory before changing boot registration.
     $backup = "$stateRoot\Registration-before-$([guid]::NewGuid().ToString('N')).json"
     $registration = [pscustomobject]@{ Version = 3; CreatedUtc = [DateTime]::UtcNow.ToString('O'); Service = $previousService
         VolumeClassUpperFilters = [string[]]@($volumeFilters | Where-Object { $_ })
@@ -702,7 +822,6 @@ try
     Write-Output "Original registration saved to $backup"
     # An immutable version/hash filename can be staged while the old driver is
     # loaded. SCM uses the new ImagePath on the next boot; no live replacement.
-    $hash = (Get-FileHash -LiteralPath $source).Hash
     $relative = "System32\drivers\QueueCache-$($metadata.version)-$($hash.Substring(0,12)).sys"
     $destination = Join-Path $env:windir $relative
     if (-not (Test-Path -LiteralPath $destination))
@@ -732,13 +851,12 @@ try
         Write-Output 'Test certificate trusted (/TRUSTTESTCERTIFICATE).'
     }
     UpdatePath $false
+    Set-DriverRestartPending
     & $controller --managed-provider-install "$package\ramdisk\qcramdisk.inf"
     if ($LASTEXITCODE -notin @(0, 3010)) { throw "RAM provider installation failed: $LASTEXITCODE" }
     # One startup coordinator owns managed resources before regular saved profiles.
     # Start at the required reboot, after the intended native modules are loaded.
-    Native $controller @('--managed-service-install')
-    Unregister-ScheduledTask -TaskName 'QueueCache-Restore' -Confirm:$false -ErrorAction SilentlyContinue
-    Register-SignInTask
+    Update-ApplicationRegistration
     # Persist all staging volumes before changing either boot reference.
     $setupVolumes = @{}
     $systemDrive = Get-SetupDrive "$env:windir\System32\config\SYSTEM"

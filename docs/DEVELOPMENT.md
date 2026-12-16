@@ -356,7 +356,22 @@ driver nor CLI. Use `-BackupFile <path> -ConfirmRestore` with the driver stopped
 or add `-OfflineSystemHive <path>` for an offline SYSTEM hive. One confirmation
 covers both changes. `-WhatIf` skips even mounting the hive. Recovery never reboots.
 
-Setup saves the Volume class filter list and seven service values in a v3 backup.
+**Application-only upgrades.** After the usual managed disk preflight, checksums and signing
+checks, setup can keep the running drivers. It requires the expected boot service and class
+registration, a responding system volume filter, one healthy RAM adapter, both registered
+paths matching the loaded module paths, the same variants and full SHA-256 file hashes,
+and matching RAM provider INF and catalog in the Driver Store. These are hashes of the files
+at the loaded paths. The old filter filename may contain an earlier application version.
+A volatile HKLM\SOFTWARE\QueueCacheDriverRestartPending key created before provider
+installation preserves the restart requirement across repeated installs until Windows restarts.
+
+If the initial comparison fails or is inconclusive, setup follows the full driver path.
+On a match, it leaves boot registration and the provider untouched, refreshes the service
+and sign-in task, flushes the controller volume, checks the controller and driver state
+again and waits for the broker to report Running. A failure during this sequence stops setup
+before activation (101). Interactive setup reopens the desktop if it was running in this session.
+
+Before driver changes, setup saves the Volume class filter list and seven service values in a v3 backup.
 New backups distinguish an empty list from an absent value. Older v3 backups with
 an empty list mean absent. Rollback and recovery refuse changes to other filters,
 check registry types and verify the full list and service, including absent values.
@@ -367,14 +382,15 @@ Check the boot control set and referenced file on the target system before booti
 **Setup results.** Setup runs `setup\Install-Driver.ps1` as soon as every file is
 copied (from the last `[Files]` entry), because Inno Setup decides whether to restart
 (`NeedRestart`) during installation, before `ssPostInstall`. When driver setup
-succeeds (script exit 0 or 3010), Setup exits 0 and offers a restart. When it fails,
+succeeds, Setup exits 0. Script exit 3010 requests a restart. Exit 0 means the running
+drivers were reused and no driver restart is due. When it fails,
 Setup shows why in a message box (suppressed by `/SUPPRESSMSGBOXES`) and on its last
 page, neither offers nor performs a restart (also under `/VERYSILENT` without
 `/NORESTART`), launches nothing, and exits with its own code:
 
 | Code | Meaning |
 |---|---|
-| 0 | Installed. Restart to load the driver; `/NORESTART` only skips the restart |
+| 0 | Installed. Restart if requested to load the drivers. `/NORESTART` suppresses a requested restart |
 | 1–8 | Inno Setup's own codes: Setup stopped (1: also an [unsupported platform](#supported-platforms), refused before anything is copied; 2 and 5: cancelled; 7: the update preflight refused) |
 | 101 | Driver setup stopped before boot filter activation or verified rollback (script exit 41) |
 | 105 | Rollback could not be verified (script exit 5). Do not restart. Inspect the log and matching backup before recovery |

@@ -92,13 +92,24 @@ controller and backup after each interruption. Mock calls cannot prove recovery
 after power loss.
 
 For compiled Setup, use an isolated installer fixture with a stub driver script.
-Check script exits 3010, 41, 5 and 1 map to Setup 0, 101, 105 and 109. Also check
+Check script exits 0, 3010, 41, 5 and 1 map to Setup 0, 0, 101, 105 and 109. Only
+3010 should request a restart. Also check
 a launch failure gives 109. Repeat interactively and with `/SILENT` and
 `/VERYSILENT`, using `/SUPPRESSMSGBOXES` unattended. Check failures both with
 and without `/NORESTART` for no restart, no prompt unattended and the correct
 log and final page. Use `/NORESTART` for success. Rehearse recovery on a disposable
 SYSTEM hive copy and check the complete typed registration after remounting.
 Keep a real failed rollback and uninstall as separate Windows checks.
+
+For application-only upgrades, install a different Lab build on the VM with the flags
+in section 2. Expect script exit 3010. Reinstall before restarting and check it still
+requests a restart. After the planned restart verify both loaded hashes. Reinstall
+that same build and check script exit 0, no restart request in the Inno log, unchanged
+loaded paths, hashes and class registration, and the managed service back in Running.
+For an interactive upgrade, check the desktop only reopens if running beforehand.
+Repeat with two Stable builds sharing signed drivers on a client with test signing off.
+The memory fixture covers changed hashes, paths, variants, INF or catalog, incomplete
+observations, pending restarts, registration changes and service startup failure.
 
 Run `pwsh -NoProfile -NonInteractive -File build/Test-Updater.ps1` for R14a.
 Windows packaging runs it in Windows PowerShell 5.1 and PowerShell 7. The test

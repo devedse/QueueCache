@@ -249,6 +249,113 @@ function Assert-Trace($Expected)
     Assert-That (($trace -join ' ') -ceq $Expected) "Expected '$Expected', got '$trace'."
 }
 
+# Exercise the app-only branch with the real matching logic. Reaching the
+# registration backup instead means the normal restart path was selected.
+function Test-ApplicationUpdate([string]$Failure, [string]$Expected)
+{
+    Reset-Fixture
+    $trace = [Collections.Generic.List[string]]::new()
+    $controller = 'Invoke-UpdateProbe'
+    $controllerHash = 'controller'
+    $source = 'filter.sys'
+    $package = 'fixture'
+    $metadata = @{ version = '2.0.0.0'; variant = 'Distribution' }
+    $filterHash = 'A' * 64
+    $providerHash = 'B' * 64
+    $fixtureProvider = 'System32\DriverStore\FileRepository\qcramdisk.inf_amd64_0123456789abcdef\qcramdisk.sys'
+    $relative = 'System32\drivers\QueueCache-1.0.0.0-AAAAAAAAAAAA.sys'
+    $previousService = [pscustomobject]@{ Type = 1; Start = 0; ClassCoverage = 1; Group = 'Filter'
+        ImagePath = "\SystemRoot\$relative"; ErrorControl = 1; LabAllowedDriverKey = 'unconfigured' }
+    if ($Failure -eq 'fresh') { $previousService = $null }
+    if ($Failure -eq 'coverage') { $previousService.ClassCoverage = 0 }
+    $volumeFilters = @('volsnap', 'qcachelab')
+    if ($Failure -eq 'alone') { $volumeFilters = @('qcachelab') }
+    if ($Failure -eq 'order') { $volumeFilters = @('qcachelab', 'volsnap') }
+    if ($Failure -eq 'duplicate') { $volumeFilters += 'qcachelab' }
+    $filterModule = @{ FilePath = "$env:windir\$relative"; FileSha256 = $filterHash; Variant = 'Distribution' }
+    $ramModule = @{ FilePath = "$env:windir\$fixtureProvider"; FileSha256 = $providerHash; Variant = 'Distribution' }
+    if ($Failure -eq 'filter') { $filterModule.FileSha256 = 'A' * 63 + 'B' }
+    if ($Failure -eq 'provider') { $ramModule.FileSha256 = 'C' * 64 }
+    if ($Failure -eq 'lab') { $filterModule.Variant = 'Lab' }
+    if ($Failure -eq 'staged') { $filterModule.FilePath = $filterModule.FilePath.Replace('1.0.', '0.9.') }
+    if ($Failure -eq 'binding') { $ramModule.FilePath = 'elsewhere\qcramdisk.sys' }
+    $modules = @($filterModule, $ramModule)
+    if ($Failure -eq 'multiple') { $modules += $filterModule }
+    if ($Failure -eq 'missing') { $modules = @($filterModule) }
+    function Get-FileHash($LiteralPath)
+    {
+        if ($LiteralPath -eq $source) { return @{ Hash = $filterHash } }
+        if ($LiteralPath -eq $controller) { return @{ Hash = $controllerHash } }
+        if ($LiteralPath -eq "$package\ramdisk\qcramdisk.sys") { return @{ Hash = $providerHash } }
+        if ($Failure -in 'inf','cat' -and $LiteralPath -eq [IO.Path]::ChangeExtension("$env:windir\$fixtureProvider", $Failure))
+        {
+            return @{ Hash = 'D' * 64 }
+        }
+        if ($LiteralPath -match '\.(inf|cat)$') { return @{ Hash = 'E' * 64 } }
+        throw "Unexpected hash request: $LiteralPath"
+    }
+    function Test-DriverRestartPending { return $Failure -eq 'pending' }
+    function Get-RamProviderPath { return $fixtureProvider }
+    function Invoke-UpdateProbe
+    {
+        $script:LASTEXITCODE = 0
+        if (($args -join ' ') -eq 'developer driver registration')
+        {
+            if ($Failure -eq 'diagnostic') { $script:LASTEXITCODE = 1 }
+            return
+        }
+        if (($args -join ' ') -ne 'developer driver loaded') { throw 'Unexpected probe.' }
+        if ($Failure -eq 'race' -and $trace.Count) { throw 'Drivers changed.' }
+        return (@{ Available = $Failure -ne 'unknown'; Modules = $modules } | ConvertTo-Json -Depth 4)
+    }
+    function Get-SetupCacheState { if ($Failure -ne 'detached') { return @{ Instance = 1 } } }
+    function Get-FilterService { return $previousService }
+    function Get-ClassFilters { return ,$volumeFilters }
+    function UpdatePath { $trace.Add('path') }
+    function Update-ApplicationRegistration { $trace.Add('register') }
+    function Sync-SetupVolume { $trace.Add('sync') }
+    function Get-SetupDrive { return 'X:' }
+    function Native($Program, $Arguments)
+    {
+        if ($Program -ne $controller -or $Arguments[0] -ne '--managed-service-start') { throw 'Unexpected command.' }
+        $trace.Add('start')
+    }
+    function Get-Service($Name)
+    {
+        if ($Name -ne 'QueueCache.ManagedDisks') { throw 'Unexpected service.' }
+        $broker = [pscustomobject]@{}
+        $broker | Add-Member ScriptMethod WaitForStatus {
+            param($Status, $Timeout)
+            if ($Status -ne 'Running' -or $Timeout.TotalSeconds -le 0) { throw 'Bad wait.' }
+            $trace.Add('wait')
+            if ($Failure -eq 'broker') { throw 'Service timeout.' }
+        }
+        $broker | Add-Member ScriptMethod Dispose {}
+        return $broker
+    }
+    if ($Expected -eq 'failed')
+    {
+        Expect-Failure $updatePathTest 'Service timeout|Driver state changed'
+        return
+    }
+    $result = @(& $updatePathTest)
+    Assert-That ($result[-1] -eq $Expected) "Unexpected application update outcome ($Failure): $result"
+    if ($Expected -eq 'full') { Assert-That ($trace.Count -eq 0) "Reused drivers for $Failure." }
+    else { Assert-That (($trace -join ' ') -eq 'path register sync start wait') 'Application update did not restore the broker.' }
+}
+$start = $installer.IndexOf('    $hash = (Get-FileHash -LiteralPath $source).Hash')
+$end = $installer.IndexOf('    $backup = "$stateRoot')
+$updatePathTest = [scriptblock]::Create($installer.Substring($start, $end - $start).Replace('exit 0', 'return 0') + "return 'full'")
+Test-ApplicationUpdate 'current' '0'
+Test-ApplicationUpdate 'alone' '0'
+foreach ($case in 'fresh','coverage','order','duplicate','filter','provider','lab','staged','binding','multiple','missing',
+    'inf','cat','pending','diagnostic','unknown','detached')
+{
+    Test-ApplicationUpdate $case 'full'
+}
+Test-ApplicationUpdate 'race' 'failed'
+Test-ApplicationUpdate 'broker' 'failed'
+
 # R17. Only the no-filter result with an independently stopped driver skips
 # QueueCache. Each loaded volume needs a completed flush after the filesystem.
 Reset-Fixture

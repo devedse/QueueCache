@@ -36,8 +36,7 @@ SolidCompression=yes
 LicenseFile=..\LICENSE
 UninstallDisplayIcon={app}\desktop\QueueCache.Desktop.exe
 SetupIconFile=..\assets\branding\queuecache.ico
-; Setup restarts applications it closed only when no Windows restart is due, which here means only
-; after driver setup failed (see NeedRestart). Leave them closed then.
+; Only reopen our desktop after a verified application-only update.
 RestartApplications=no
 
 [Files]
@@ -56,6 +55,9 @@ Source: "Install-Driver.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion; Afte
 [Icons]
 Name: "{group}\QueueCache"; Filename: "{app}\desktop\QueueCache.Desktop.exe"
 Name: "{commondesktop}\QueueCache"; Filename: "{app}\desktop\QueueCache.Desktop.exe"; Check: DesktopShortcutMissing
+
+[Run]
+Filename: "{app}\desktop\QueueCache.Desktop.exe"; Flags: nowait skipifsilent; Check: DriverSetupSucceeded and ReopenDesktop
 
 [UninstallDelete]
 ; A later install that skipped an unchanged desktop file did not log it.
@@ -102,6 +104,7 @@ var
   // The outcome of driver setup as Setup's exit code, 0 once it succeeded. It starts as unknown, so
   // a run that never reached driver setup offers no restart and reports failure.
   DriverSetupExitCode: Integer;
+  DriverRestartRequired, DesktopWasRunning: Boolean;
   // Why driver setup failed, for its message box and the last wizard page.
   DriverSetupFailure: String;
 
@@ -140,6 +143,7 @@ end;
 function InitializeSetup(): Boolean;
 var Refusal: String;
 begin
+  DesktopWasRunning := CheckForMutexes('Local\QueueCache.Desktop');
   DriverSetupExitCode := DriverSetupUnknownExitCode;
   DriverSetupFailure := 'Driver setup did not run. Check the driver registration before restarting. Run setup again before enabling caching.';
   // Before anything is copied; returning False exits Setup with code 1.
@@ -153,7 +157,7 @@ begin
 end;
 
 // The desktop app runs in the notification area from sign-in. It holds no cache or disk
-// state (the driver and the service do), so closing it is safe; it returns at the next sign-in.
+// state (the driver and the service do), so closing it is safe.
 procedure CloseDesktopApp();
 var Code: Integer;
 begin
@@ -226,7 +230,10 @@ begin
   begin
     Log('Install-Driver.ps1 exited with code ' + IntToStr(Code) + '.');
     if (Code = 0) or (Code = 3010) then
-      DriverSetupExitCode := 0
+    begin
+      DriverRestartRequired := Code = 3010;
+      DriverSetupExitCode := 0;
+    end
     else if Code = 41 then
     begin
       DriverSetupExitCode := DriverSetupFailedExitCode;
@@ -264,10 +271,15 @@ begin
 end;
 
 // Called after SetUpDriver (see there): Setup offers a restart (performs it under /VERYSILENT
-// without /NORESTART) only after driver setup succeeded.
+// without /NORESTART) only when successful driver setup explicitly requested it.
 function NeedRestart(): Boolean;
 begin
-  Result := DriverSetupSucceeded();
+  Result := DriverSetupSucceeded() and DriverRestartRequired;
+end;
+
+function ReopenDesktop(): Boolean;
+begin
+  Result := DesktopWasRunning and not DriverRestartRequired;
 end;
 
 // Called only when Setup would exit 0; returning 0 keeps that.

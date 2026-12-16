@@ -10,15 +10,15 @@ if ($errors.Count)
     throw ($errors | Out-String)
 }
 $definitions = @($ast.FindAll({ param($node)
-            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-QueueCacheClassFilters'
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Get-QueueCacheClassFilters', 'Test-DriverRestartPending', 'Set-DriverRestartPending')
         }, $false))
-if ($definitions.Count -ne 1)
+if ($definitions.Count -ne 3)
 {
-    throw 'Expected installer filter-order function.'
+    throw 'Expected installer filter-order and pending restart functions.'
 }
 foreach ($definition in $definitions)
 {
-    . ([scriptblock]::Create($definition.Extent.Text))
+    . ([scriptblock]::Create($definition.Extent.Text.Replace('::LocalMachine', '::CurrentUser')))
 }
 
 $testName = 'Software\QueueCache-RegistryTest-' + [guid]::NewGuid().ToString('N')
@@ -46,6 +46,15 @@ function Expect-Rejection([scriptblock]$Check)
 }
 try
 {
+    $restartKey = "$testName\Pending"
+    try
+    {
+        if (Test-DriverRestartPending) { throw 'Unexpected restart marker before driver setup.' }
+        Set-DriverRestartPending
+        Set-DriverRestartPending
+        if (-not (Test-DriverRestartPending)) { throw 'Missing restart marker on repeat install.' }
+    }
+    finally { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($restartKey, $false) }
     foreach ($case in @(
             @{ Before = @(); After = @('qcachelab') },
             @{ Before = @('volsnap'); After = @('volsnap', 'qcachelab') },
