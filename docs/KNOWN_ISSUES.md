@@ -1014,6 +1014,10 @@ flight together in 504 to 512 pairs; every final disk image equalled the expecte
 offloaded copy, so a pass cannot prove the interleaving. On an older driver the counter
 check fails at the first offloaded partial-edge pair; that negative control has not run.
 
+**Verification fix (R2c):** The old 30 s pair timeout could free native buffers
+while a shared-block write was still running. The worker now waits for both
+writers before cleanup. Recovery from a stuck native write remains unverified.
+
 ### A direct write no longer releases a cached block that a read of its other sectors still uses
 
 Found by code review while tracing stabilization item R2 on the build after 0.4.932.1;

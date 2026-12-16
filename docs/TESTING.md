@@ -584,6 +584,12 @@ ones in use:
 | `compare-drain-sustained` | Plan 158: one new 8 GiB file (four times the cache) through explicit product drain; three repeats | Same options as `compare-drain`; at least 12 GiB free |
 | `compare-drain-read` | Plan 161: a 4 KiB random Q1 reader on an uncached 8 GiB file, alone and 12 s after a sequential 1 MiB Q8 writer began keeping the product's 2 GiB cache full; three alternating alone/loaded pairs | Same provider options as `compare-drain` plus `--diskspd`; at least 20 GiB free. Loaded windows need pending data at both reader boundaries and ≥64 MiB written to the disk; alone windows ≤16 MiB |
 
+In `shared-block-writes`, the 60 s phase limit stops new pairs. Each started
+pair joins both writers before releasing the barrier or native buffers, even
+on failure. A stuck write is bounded by the existing worker process timeout.
+For a timeout, check the recorded worker exit and restoration in the run log
+before accepting recovery.
+
 **Comparisons with other products** (plan 121). The `compare-*` suites measure any RAM
 disk or cached volume the same way, without QueueCache's own controls, hooks or
 telemetry. The opt-in QueueCache-only `--durable-checkpoint` variant additionally

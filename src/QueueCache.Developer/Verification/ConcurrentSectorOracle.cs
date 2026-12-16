@@ -215,10 +215,9 @@ public static class ConcurrentSectorOracle
             large.Prepare(largeBytes);
             small.Prepare(smallBytes);
             var delay = SharedBlockWritePlan.SmallDelayMicroseconds(iteration);
-            var spans = await Task.WhenAll(
-                    Task.Run(() => SubmitTogether(gate, () => large.WritePrepared(layout.LargeOffset, layout.LargeLength), 0)),
-                    Task.Run(() => SubmitTogether(gate, () => small.WritePrepared(layout.SmallOffset, SharedBlockWritePlan.Sector), delay)))
-                .WaitAsync(TimeSpan.FromSeconds(30));
+            var spans = await SharedBlockWriters.RunAsync(gate,
+                () => large.WritePrepared(layout.LargeOffset, layout.LargeLength),
+                () => small.WritePrepared(layout.SmallOffset, SharedBlockWritePlan.Sector), delay);
             if (Math.Max(spans[0].Start, spans[1].Start) < Math.Min(spans[0].End, spans[1].End))
                 overlapped++;
             // A driver that still offloads a partial-edge copy (before plan 228) stops at its first pair, so a
@@ -262,19 +261,6 @@ public static class ConcurrentSectorOracle
         return new(name, "PASS", SharedBlockWritePlan.Describe(phase));
     }
 
-    /// <summary>Both writers leave the barrier together; the 512-byte writer then waits its spread before submitting.</summary>
-    private static (long Start, long End) SubmitTogether(Barrier gate, Action write, int delayMicroseconds)
-    {
-        if (!gate.SignalAndWait(TimeSpan.FromSeconds(10)))
-            throw new TimeoutException("The racing writers did not become ready together.");
-        var until = Stopwatch.GetTimestamp() + delayMicroseconds * Stopwatch.Frequency / 1_000_000;
-        while (Stopwatch.GetTimestamp() < until)
-            Thread.SpinWait(16);
-        var start = Stopwatch.GetTimestamp();
-        write();
-        return (start, Stopwatch.GetTimestamp());
-    }
-
     private static void CompareSharedBlockFile(SharedBlockFile file, SharedBlockMode mode, string evidence, string stage, bool keep)
     {
         var observed = new byte[SharedBlockWritePlan.FileBytes];
@@ -295,4 +281,31 @@ public static class ConcurrentSectorOracle
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetDiskFreeSpaceW(string root, out uint sectorsPerCluster, out uint bytesPerSector,
         out uint freeClusters, out uint clusters);
+}
+
+public static class SharedBlockWriters
+{
+    public static Task<(long Start, long End)[]> RunAsync(Barrier gate, Action large, Action small, int delayMicroseconds)
+    {
+        // Only the worker process timeout can bound a stuck synchronous WriteFile. The caller
+        // owns the barrier and native buffers until both tasks finish, even if one faults.
+        return Task.WhenAll(Start(large, 0), Start(small, delayMicroseconds));
+
+        // Capture even a synchronous scheduling failure as a task so WhenAll still joins its peer.
+        async Task<(long Start, long End)> Start(Action write, int delay) =>
+            await Task.Run(() => SubmitTogether(gate, write, delay));
+    }
+
+    /// <summary>Both writers leave the barrier together; the 512-byte writer then waits its spread before submitting.</summary>
+    private static (long Start, long End) SubmitTogether(Barrier gate, Action write, int delayMicroseconds)
+    {
+        if (!gate.SignalAndWait(TimeSpan.FromSeconds(10)))
+            throw new TimeoutException("The racing writers did not become ready together.");
+        var until = Stopwatch.GetTimestamp() + delayMicroseconds * Stopwatch.Frequency / 1_000_000;
+        while (Stopwatch.GetTimestamp() < until)
+            Thread.SpinWait(16);
+        var start = Stopwatch.GetTimestamp();
+        write();
+        return (start, Stopwatch.GetTimestamp());
+    }
 }

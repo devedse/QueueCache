@@ -7,6 +7,7 @@ internal static class SharedBlockWriteContracts
 {
     public static void Run(Action<bool, string> check, Action<Action> reject)
     {
+        DelayedWriter(check);
         const string suite = SharedBlockWritePlan.Suite;
         var options = new VerificationOptions("Q:", suite);
         VerificationPlan.Validate(options);
@@ -185,5 +186,36 @@ internal static class SharedBlockWriteContracts
         var delays = Enumerable.Range(1, 64).Select(SharedBlockWritePlan.SmallDelayMicroseconds).ToArray();
         check(seeds.Distinct().Count() == seeds.Length && delays.Min() == 0 && delays.Max() == 90 && delays.Distinct().Count() == 16,
             "patterns differ per mode, pattern and role; the 512-byte write's start spreads over 0..90 us");
+    }
+
+    private static void DelayedWriter(Action<bool, string> check)
+    {
+        using var gate = new Barrier(2);
+        using var release = new ManualResetEventSlim();
+        using var entered = new CountdownEvent(2);
+        var limit = TimeSpan.FromSeconds(10);
+        var failure = new IOException("Simulated writer failure");
+        var finished = false;
+        var pair = SharedBlockWriters.RunAsync(gate, () =>
+        {
+            entered.Signal();
+            throw failure;
+        }, () =>
+        {
+            entered.Signal();
+            if (!release.Wait(limit)) throw new TimeoutException("Delayed writer was never released.");
+            finished = true;
+        }, 0);
+
+        var pending = entered.Wait(limit) && !pair.IsCompleted;
+        release.Set();
+        try
+        {
+            pair.GetAwaiter().GetResult();
+            throw new Exception("Lost the first writer's failure.");
+        }
+        catch (IOException error) when (error == failure) { }
+        check(pending, "the pair stays pending while one writer is held");
+        check(finished, "the delayed writer finished before the pair propagated its peer's failure");
     }
 }
