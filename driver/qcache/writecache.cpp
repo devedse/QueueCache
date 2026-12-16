@@ -181,7 +181,9 @@ static void Publish(QC_CACHE* c)
     c->Diagnostics.OrderedFlushesPending = c->OrderedFlushes;
     c->Diagnostics.PagingLearnPending = c->PagingLearners;
     c->Diagnostics.SnapshotPreparationsPending = c->SnapshotPreparations;
-    // V35 is sampled live in QcCacheDiagnostics. Keep it out of the per-I/O snapshot copy.
+    // V35 is sampled live. Publish V36 only when its V29 count changes, under the same snapshot lock.
+    if (c->Diagnostics.OrderedTrimFailures != c->DiagnosticsSnapshot.OrderedTrimFailures)
+        c->DiagnosticsSnapshot.LastOrderedTrimFailure = c->Diagnostics.LastOrderedTrimFailure;
     RtlCopyMemory(&c->DiagnosticsSnapshot, &c->Diagnostics, QcDiagnosticsV34Size);
     c->Performance.Version = 5;
     c->Performance.Size = sizeof(QC_PERFORMANCE);
@@ -4557,7 +4559,11 @@ static void FinishAsyncTrim(QC_CACHE* c, ULONG fence, NTSTATUS status, bool sent
         {
             ++c->Diagnostics.OrderedTrimsSent;
             if (!NT_SUCCESS(status))
+            {
                 ++c->Diagnostics.OrderedTrimFailures;
+                c->Diagnostics.LastOrderedTrimFailure = { static_cast<ULONG>(status), entry.Flags,
+                    entry.Count, entry.Ranges[0].LengthInBytes };
+            }
         }
         entry.Queued = entry.Sending = FALSE;
     }

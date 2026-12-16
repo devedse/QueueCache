@@ -966,11 +966,12 @@ occurred. With write ordering on, the group frontier itself keeps newer versions
 behind a queued TRIM; its fence is a second guard there.
 [Evidence](PERFORMANCE.md#prio-162).
 
-The test VM's disk now accepts TRIM. On 2026-10-18 the hypervisor counted about
-891,000 successful unmap operations on it, none failed, and QueueCache's TRIM
-counter rose in 32 of 132 cases. That counter only counts TRIMs the lower disk
-accepted. The earlier VirtIO rejection (virtio-win issue #1574) therefore no
-longer applies to this VM; when that changed was not recorded. TRIM correctness
+The test VM's disk accepts some kinds of TRIM. On 2026-10-18 the hypervisor
+counted about 891,000 successful unmap operations on it, none failed, and
+QueueCache's TRIM counter rose in 32 of 132 cases. That counter only counts
+TRIMs the lower disk accepted. This did not establish support for TRIM within
+a file that is still allocated. [R18](#file-level-trim-on-the-test-disk-r18)
+covers that distinction. TRIM correctness
 is verified on a VHDX (`trim-cache`): trimmed pending data is dropped, not
 written, and everything else reads back exactly.
 
@@ -1944,22 +1945,34 @@ reported 0.4.953.1 and required an interactive session (exit 1). Neither check
 downloaded the installer. Prompts, UAC, real downloads and reinstall through
 the updater remain unverified.
 
-## Ordered TRIM failed on one test disk (R18, open)
+## File-level TRIM on the test disk (R18)
 
 On 0.4.954.1 under Driver Verifier, `flush-order` on the Q: test disk stopped
 at the held-group TRIM check. The provider reported TRIM support. The queued
 count stayed at two, sent advanced from one to two, pending fell from one
 to zero, and failures rose from zero to one. No request was dropped. The
 draining epoch advanced beyond the held group. This records a failed lower
-completion. The counters do not include its status code. The runner originally
+completion. That driver did not retain the status code. The runner originally
 reported that the request was never sent. It now distinguishes these failures
 and reports both counter samples. The pass conditions are unchanged.
 
 On the same build the lab VHDX volume W: passed 28/28 ordering checks,
 including the shadow copy and TRIM checks. Both runs restored the test setup.
-The cause on Q: is unresolved. Capture the lower completion status and device
-capabilities on that path before attributing the difference to the device or
-the driver.
+
+On 2026-12-16 both volumes reported TRIM support to Windows. With caching
+disabled on 0.4.955.1 and Verifier off, `trim-file` issued a file-relative
+TRIM of the middle 1 MiB of a new 3 MiB file. Q: returned Win32 326
+(`ERROR_FILE_LEVEL_TRIM_NOT_SUPPORTED`), so the guard and rewrite checks were
+skipped. W: accepted the request and both checks passed. The
+[September detached comparison](history/RAM_FIRST_IMPLEMENTATION_TRACKER.md#authorized-detached-comparison-2026-09-19)
+also recorded 326 with the filter absent from Q:.
+
+Plan 236 first probes the actual 4 KiB file range with caching and ordering
+disabled. A refusal stops the suite as incomplete before any ordering checks.
+Use the lab NTFS VHDX for `flush-order`. The driver still queues ordered TRIM
+the same way. Diagnostics V36 now retain the last failed lower completion
+status, flags, range count and first range length. Unsent requests have no
+lower completion and do not replace that record.
 
 ## Verification record
 

@@ -38,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 235, "plan 235 warms the Fast admission handle before measurement");
+        Check(VerificationPlan.Version == 236, "plan 236 records lower ordered TRIM failure details");
         RunDisableRetryContracts(Check, Reject);
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
@@ -316,7 +316,7 @@ internal static class DiagnosticContracts
             classification.PowerRequests == new CachePowerRequests(2, 5, 4, 0, 1_234_567) &&
             classification.PagingClassification.Writes.Total == 80 && classification.PagingClassification.Writes.Reserved == 67 &&
             classification.PagingAdmissionSources is null && classificationWire.Length == 1704, "V34 paging classification field offsets");
-        var admissionWire = new byte[CacheDiagnostics.CurrentWireSize];
+        var admissionWire = new byte[CacheDiagnostics.PagingAdmissionSourcesWireSize];
         classificationWire.CopyTo(admissionWire, 0);
         BinaryPrimitives.WriteUInt32LittleEndian(admissionWire, 35);
         BinaryPrimitives.WriteUInt32LittleEndian(admissionWire.AsSpan(4), 1736);
@@ -325,6 +325,48 @@ internal static class DiagnosticContracts
         var v35 = CacheDiagnostics.Decode(admissionWire);
         Check(v35.PagingAdmissionSources == new CachePagingSources(11, 12, 13, 14) &&
             (v35 with { PagingAdmissionSources = null }) == classification, "V35 appends four admission sources after unchanged V34");
+        // The V35 fixture has one sent failure and one dropped request, but no lower status.
+        Check(v35.OrderedTrims is { Failures: 1, Dropped: 1 } && v35.LastOrderedTrimFailure is null,
+            "V35 has no failure detail even when the counter is nonzero");
+        var failureWire = new byte[CacheDiagnostics.CurrentWireSize];
+        admissionWire.CopyTo(failureWire, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(failureWire, 36);
+        BinaryPrimitives.WriteUInt32LittleEndian(failureWire.AsSpan(4), 1768);
+        void TrimFailure(ulong status, ulong flags, ulong count, ulong firstBytes)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(failureWire.AsSpan(1736), status);
+            BinaryPrimitives.WriteUInt64LittleEndian(failureWire.AsSpan(1744), flags);
+            BinaryPrimitives.WriteUInt64LittleEndian(failureWire.AsSpan(1752), count);
+            BinaryPrimitives.WriteUInt64LittleEndian(failureWire.AsSpan(1760), firstBytes);
+        }
+        TrimFailure(0xC0000185, 8, 3, 1UL << 33);
+        var v36 = CacheDiagnostics.Decode(failureWire);
+        Check(v36.LastOrderedTrimFailure == new CacheOrderedTrimFailure(0xC0000185, 8, 3, 1UL << 33) &&
+            (v36 with { LastOrderedTrimFailure = null }) == v35, "V36 preserves V35 and the full first range length");
+        var rawFailure = JsonSerializer.SerializeToElement(v36, RunStorage.Json).GetProperty("LastOrderedTrimFailure");
+        Check(rawFailure.EnumerateObject().Count() == 4 && rawFailure.GetProperty("NtStatus").GetUInt32() == 0xC0000185 &&
+            rawFailure.GetProperty("Flags").GetUInt32() == 8 && rawFailure.GetProperty("RangeCount").GetUInt32() == 3 &&
+            rawFailure.GetProperty("FirstRangeBytes").GetUInt64() == 1UL << 33, "raw V36 failure evidence excludes offsets");
+        Reject(() => CacheDiagnostics.Decode(failureWire[..^1]));
+        Reject(() => CacheDiagnostics.Decode(failureWire[..1736]));
+        BinaryPrimitives.WriteUInt32LittleEndian(failureWire, 35);
+        Reject(() => CacheDiagnostics.Decode(failureWire));
+        BinaryPrimitives.WriteUInt32LittleEndian(failureWire, 36);
+        TrimFailure(0x80000005, 0, 1, 4096);
+        Check(CacheDiagnostics.Decode(failureWire).LastOrderedTrimFailure?.NtStatus == 0x80000005,
+            "V36 preserves NTSTATUS warnings and permits zero flags");
+        foreach (var (status, flags, count, bytes) in new (ulong, ulong, ulong, ulong)[]
+            { (0, 0, 1, 4096), (0xFFFFFFFFC0000185, 0, 1, 4096), (0xC0000185, 1UL << 32, 1, 4096),
+              (0xC0000185, 0, 0, 4096), (0xC0000185, 0, 1UL << 32, 4096), (0xC0000185, 0, 1, 0) })
+        {
+            TrimFailure(status, flags, count, bytes);
+            Reject(() => CacheDiagnostics.Decode(failureWire));
+        }
+        BinaryPrimitives.WriteUInt64LittleEndian(failureWire.AsSpan(CacheDiagnostics.PagingOrderWireSize + 16), 0);
+        TrimFailure(0xC0000185, 8, 3, 4096);
+        Reject(() => CacheDiagnostics.Decode(failureWire));
+        TrimFailure(0, 0, 0, 0);
+        Check(CacheDiagnostics.Decode(failureWire).LastOrderedTrimFailure is null, "a drop alone supplies no lower status");
         Reject(() => CacheDiagnostics.Decode(admissionWire[..^1]));
         Reject(() => CacheDiagnostics.Decode(admissionWire[..1704]));
         BinaryPrimitives.WriteUInt32LittleEndian(admissionWire, 34);
@@ -668,11 +710,11 @@ internal static class DiagnosticContracts
             drainStart.AddMilliseconds(250), drainStart.AddSeconds(140)));
         Reject(() => TelemetryCoverage.Validate(completeDrain.Where((_, i) => i is < 60 or > 63).ToArray(),
             drainStart.AddMilliseconds(250), drainStart.AddSeconds(140)));
-        Check(VerificationPlan.Integrity(new("Q:", "flush-order")).SequenceEqual([new IntegrityCase("flush-order-v224", "flush-order")]) &&
+        Check(VerificationPlan.Integrity(new("Q:", "flush-order")).SequenceEqual([new IntegrityCase("flush-order-v236", "flush-order")]) &&
             VerificationPlan.InjectsLabFaults("flush-order"), "ordering suite runs only its owned checks and records deliberate fault recovery");
         var orderCampaign = VerificationCampaignPlan.Create(new(new("Q:", "quick", Repeats: 1), "experiment", "W:", FocusSuite: "flush-order", PauseBackingCache: true));
         Check(orderCampaign.Count == 1 && orderCampaign[0].Role == CampaignTargetRole.NtfsLab &&
-            orderCampaign[0].ExpectedCases.SequenceEqual(["flush-order-v224"]), "ordering experiment pauses the backing cache and targets only the disposable lab role");
+            orderCampaign[0].ExpectedCases.SequenceEqual(["flush-order-v236"]), "ordering experiment pauses the backing cache and targets only the disposable lab role");
         var orderRecovery = new RecoverySnapshot(1, new DiskTarget('Q', 99990, 8L << 30, "fixture"),
             new(0, 0, 8UL << 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), false, "[]", DateTimeOffset.UnixEpoch, "fixture", FlushOrderMode: 0);
         Check(VerificationWorker.RestorationMismatches(orderRecovery, orderRecovery.State, orderRecovery.State, "[]", 0,
@@ -687,6 +729,25 @@ internal static class DiagnosticContracts
         var orderAfter = orderBefore with { FlushOrder = new(1, 2, 1, 1, 0, 1, 0, 0, 0) };
         FlushOrderScenario.ValidateRamAdmission(orderBefore, orderAfter);
         // Plan 216: the TRIM returns queued while the earlier group's write is still held.
+        var probes = 0;
+        FlushOrderScenario.RequireFileTrim(() => probes++);
+        Check(probes == 1, "file TRIM probe runs exactly once");
+        foreach (var code in new[] { 1, 50, 326, 5 })
+        {
+            var refusal = new System.ComponentModel.Win32Exception(code);
+            try
+            {
+                FlushOrderScenario.RequireFileTrim(() => throw refusal);
+                throw new Exception("File TRIM rejection must stop the ordering checks.");
+            }
+            catch (IOException error) when (code != 5)
+            {
+                Check(error.InnerException == refusal && error.Message.Contains($"Win32 {code}") &&
+                    error.Message.Contains("lab VHDX") && error.Message.Contains("No ordering checks ran"),
+                    "an unsupported file TRIM requires a different test volume");
+            }
+            catch (System.ComponentModel.Win32Exception error) when (code == 5 && error == refusal) { }
+        }
         var trimBefore = orderBefore with { FlushOrder = new(1, 2, 1, 1, 0, 0, 0, 0, 1), OrderedTrims = new(3, 3, 0, 0, 0, 0),
             LabGate = new(2, 1, 1, 2, 0, 0, 0, 0) };
         var trimQueued = trimBefore with { FlushOrder = new(1, 3, 1, 1, 0, 0, 1, 0, 1), OrderedTrims = new(4, 3, 0, 0, 0, 1) };
@@ -695,22 +756,32 @@ internal static class DiagnosticContracts
         FlushOrderScenario.ValidateQueuedTrim(trimBefore, trimQueued, .002, held: true);
         FlushOrderScenario.ValidateQueuedTrim(trimBefore, trimQueued with { LabGate = null }, .002, held: false);
         FlushOrderScenario.ValidateTrimSent(trimQueued, trimSent);
-        try
+        static string TrimError(CacheDiagnostics queued, CacheDiagnostics after)
         {
-            FlushOrderScenario.ValidateTrimSent(trimQueued with { OrderedTrims = new(2, 1, 0, 0, 0, 1) },
-                trimSent with { OrderedTrims = new(2, 2, 1, 0, 0, 0) });
-            throw new Exception("Accepted a rise in lower TRIM failures.");
+            try { FlushOrderScenario.ValidateTrimSent(queued, after); }
+            catch (InvalidDataException error) { return error.Message; }
+            throw new Exception("Accepted a failed lower TRIM check.");
         }
-        catch (InvalidDataException error)
+        foreach (var sample in new[] { v35, v36 })
         {
-            var message = error.Message;
+            var message = TrimError(trimQueued with { OrderedTrims = new(2, 1, 0, 0, 0, 1) },
+                trimSent with { OrderedTrims = new(2, 2, 1, 0, 0, 0), LastOrderedTrimFailure = sample.LastOrderedTrimFailure });
             Check(message.Contains("TRIM failure count changed") && !message.Contains("did not send") &&
                 !message.Contains("unsent") && !message.Contains("Sent did not increase") &&
                 message.Contains("Queued=2->2") && message.Contains("Sent=1->2") && message.Contains("Failures=0->1") &&
                 message.Contains("Dropped=0->0") && message.Contains("Pending=1->0") &&
                 message.Contains("CurrentEpoch=3->4") && message.Contains("DrainingEpoch=1->4"),
                 "lower TRIM failure reports the counter and epoch changes without claiming the TRIM was unsent");
+            Check(sample == v36
+                ? message.Contains("NTSTATUS=0xC0000185, Flags=0x00000008, RangeCount=3, FirstRangeBytes=8589934592")
+                : message.Contains("NTSTATUS unavailable") && !message.Contains("0x"),
+                "lower TRIM failure includes only observed status and range evidence");
         }
+        var priorFailure = trimQueued with { OrderedTrims = new(4, 3, 1, 0, 0, 1), LastOrderedTrimFailure = v36.LastOrderedTrimFailure };
+        FlushOrderScenario.ValidateTrimSent(priorFailure, trimSent with
+            { OrderedTrims = new(4, 4, 1, 0, 0, 0), LastOrderedTrimFailure = v36.LastOrderedTrimFailure });
+        Check(!TrimError(priorFailure, priorFailure with { OrderedTrims = new(4, 3, 1, 1, 0, 0) }).Contains("NTSTATUS"),
+            "a dropped TRIM does not inherit an earlier lower failure");
         // Plan 218 (first plan-217 run on 0.4.908.1): NTFS queued another TRIM in a later group while the flush waited.
         FlushOrderScenario.ValidateTrimSent(trimQueued, trimSent with { OrderedTrims = new(5, 4, 0, 0, 0, 1) });
         // The 0.4.906.1 shape: the TRIM returned only after the hold released and its lower TRIM was done.

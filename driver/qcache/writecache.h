@@ -104,6 +104,10 @@ enum : ULONG
     QcPagingSourceMasterStack,    // a split request's master: its current, the file system's, stack location
     QcPagingSources
 };
+struct QC_ORDERED_TRIM_FAILURE
+{
+    ULONGLONG NtStatus, Flags, RangeCount, FirstRangeBytes;
+};
 struct QC_DIAGNOSTICS
 {
     ULONG Version, Size;
@@ -240,6 +244,8 @@ struct QC_DIAGNOSTICS
     ULONGLONG PagingFileOutsideReference;
     // V35: the source used by ApplicationPaging for each write admitted by FinishWrite.
     ULONGLONG PagingAdmissionSources[QcPagingSources];
+    // V36 (R18): last failed lower ordered TRIM, zero until OrderedTrimFailures advances.
+    QC_ORDERED_TRIM_FAILURE LastOrderedTrimFailure;
 };
 static constexpr ULONG QcDiagnosticsV1Size = 80;
 static constexpr ULONG QcDiagnosticsV2Size = 216;
@@ -275,7 +281,9 @@ static constexpr ULONG QcDiagnosticsV31Size = 1536;
 static constexpr ULONG QcDiagnosticsV32Size = 1560;
 static constexpr ULONG QcDiagnosticsV33Size = 1600;
 static constexpr ULONG QcDiagnosticsV34Size = 1704;
-static_assert(sizeof(QC_DIAGNOSTICS) == 1736);
+static constexpr ULONG QcDiagnosticsV35Size = 1736;
+static_assert(sizeof(QC_DIAGNOSTICS) == 1768);
+static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, LastOrderedTrimFailure) == QcDiagnosticsV35Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingAdmissionSources) == QcDiagnosticsV34Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingReadSources) == QcDiagnosticsV33Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingNotFileObjects) == QcDiagnosticsV33Size + 64);

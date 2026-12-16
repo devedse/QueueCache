@@ -1020,7 +1020,7 @@ static __declspec(noinline) NTSTATUS RamDirectControl(QC_EXTENSION* ext, PIRP ir
 // QcDispatch's single frame, and that frame is on the stack for every request the filter passes down, also while a
 // volume stack nested below it (a VHDX on a cached volume) runs. Inlined, the reply structures put QcDispatch's frame
 // at 3,248 bytes per pass on 0.4.947.1 (Driver Verifier stack overflow in the volumes suite, two passes on one stack);
-// QC_DIAGNOSTICS alone is 1,736 bytes. Each completes the request exactly as the inline branch did.
+// QC_DIAGNOSTICS alone is 1,768 bytes. Each completes the request exactly as the inline branch did.
 // IOCTL_QCACHE_DIAGNOSTICS_V1.
 static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP irp, ULONG outputLength)
 {
@@ -1032,6 +1032,7 @@ static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP ir
     QC_DIAGNOSTICS diagnostics;
     QcCacheDiagnostics(&ext->Cache, &diagnostics);
     auto returned = outputLength >= sizeof(diagnostics) ? sizeof(diagnostics) :
+        outputLength >= QcDiagnosticsV35Size ? QcDiagnosticsV35Size :
         outputLength >= QcDiagnosticsV34Size ? QcDiagnosticsV34Size :
         outputLength >= QcDiagnosticsV33Size ? QcDiagnosticsV33Size :
         outputLength >= QcDiagnosticsV32Size ? QcDiagnosticsV32Size :
@@ -1081,7 +1082,7 @@ static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP ir
         returned == QcDiagnosticsV28Size ? 28 : returned == QcDiagnosticsV29Size ? 29 :
         returned == QcDiagnosticsV30Size ? 30 : returned == QcDiagnosticsV31Size ? 31 :
         returned == QcDiagnosticsV32Size ? 32 : returned == QcDiagnosticsV33Size ? 33 :
-        returned == QcDiagnosticsV34Size ? 34 : 35;
+        returned == QcDiagnosticsV34Size ? 34 : returned == QcDiagnosticsV35Size ? 35 : 36;
     diagnostics.Size = static_cast<ULONG>(returned);
     RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &diagnostics, returned);
     IoReleaseRemoveLock(&ext->RemoveLock, irp);

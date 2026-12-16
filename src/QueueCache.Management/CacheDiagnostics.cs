@@ -84,8 +84,9 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     public const int PowerRequestWireSize = 1600;
     public const int PagingClassificationWireSize = 1704;
     public const int PagingAdmissionSourcesWireSize = 1736;
+    public const int OrderedTrimFailureWireSize = 1768;
     /// <summary>The newest version: the buffer callers offer, so the driver returns every known field.</summary>
-    public const int CurrentWireSize = PagingAdmissionSourcesWireSize;
+    public const int CurrentWireSize = OrderedTrimFailureWireSize;
     public CacheAttribution? Attribution { get; init; }
     public CacheUsagePaths? UsagePaths { get; init; }
     public CacheUsageActivities? UsageActivity { get; init; }
@@ -156,6 +157,8 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     public CachePagingClassification? PagingClassification { get; init; }
     /// <summary>V35: file-object sources at paging write admission. Null through V34.</summary>
     public CachePagingSources? PagingAdmissionSources { get; init; }
+    /// <summary>V36: last failed lower ordered TRIM. Null through V35 or before the first failure.</summary>
+    public CacheOrderedTrimFailure? LastOrderedTrimFailure { get; init; }
     public static CacheDiagnostics Decode(ReadOnlySpan<byte> bytes)
     {
         var expectedVersion = bytes.Length switch
@@ -195,6 +198,7 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             PowerRequestWireSize => 33u,
             PagingClassificationWireSize => 34u,
             PagingAdmissionSourcesWireSize => 35u,
+            OrderedTrimFailureWireSize => 36u,
             _ => 0u
         };
         if (expectedVersion == 0 || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != expectedVersion ||
@@ -490,6 +494,24 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
                 BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingClassificationWireSize + 16)..]),
                 BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingClassificationWireSize + 24)..]))
             : null;
+        CacheOrderedTrimFailure? lastOrderedTrimFailure = null;
+        if (bytes.Length >= OrderedTrimFailureWireSize)
+        {
+            var status = BinaryPrimitives.ReadUInt64LittleEndian(bytes[PagingAdmissionSourcesWireSize..]);
+            var flags = BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingAdmissionSourcesWireSize + 8)..]);
+            var count = BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingAdmissionSourcesWireSize + 16)..]);
+            var firstBytes = BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingAdmissionSourcesWireSize + 24)..]);
+            if (orderedTrims!.Failures != 0)
+            {
+                // !NT_SUCCESS also includes warning statuses. The driver zero-extends the original 32 bits.
+                if (status is < 0x80000000 or > uint.MaxValue || flags > uint.MaxValue ||
+                    count is 0 or > uint.MaxValue || firstBytes == 0)
+                    throw new InvalidDataException("Invalid lower ordered TRIM failure.");
+                lastOrderedTrimFailure = new(status, flags, count, firstBytes);
+            }
+            else if (status != 0 || flags != 0 || count != 0 || firstBytes != 0)
+                throw new InvalidDataException("Lower ordered TRIM failure details without a failure.");
+        }
         if (writeThroughGroups is { Available: > 1 })
             throw new InvalidDataException("Invalid write-through availability.");
         if (flushOrder is { Mode: > 2 } || flushOrder is { CurrentEpoch: 0 } or { DrainingEpoch: 0 } ||
@@ -533,7 +555,8 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             SnapshotPreparations = snapshotPreparations,
             PowerRequests = powerRequests,
             PagingClassification = pagingClassification,
-            PagingAdmissionSources = pagingAdmissionSources
+            PagingAdmissionSources = pagingAdmissionSources,
+            LastOrderedTrimFailure = lastOrderedTrimFailure
         };
     }
 }
@@ -617,6 +640,8 @@ public sealed record CacheCallerPath(ulong Reads, ulong Writes, ulong Declined);
 /// ones never sent because no request could be built at their turn; TRIMs completed without any lower TRIM because no
 /// fence slot or memory was free; and those queued now, including one being sent. Lifetime counts except Pending.</summary>
 public sealed record CacheOrderedTrims(ulong Queued, ulong Sent, ulong Failures, ulong Dropped, ulong Skipped, ulong Pending);
+/// <summary>Lower NTSTATUS and DSM flags, range count and first range length after merging.</summary>
+public sealed record CacheOrderedTrimFailure(ulong NtStatus, ulong Flags, ulong RangeCount, ulong FirstRangeBytes);
 /// <summary>V30 (plan 217), ordered Fast only: explicit flushes that waited for the groups sealed before them on an
 /// offload thread, leaving the request worker free; those that used the barrier because no offload entry was free; and
 /// those waiting now. Lifetime counts except Pending.</summary>

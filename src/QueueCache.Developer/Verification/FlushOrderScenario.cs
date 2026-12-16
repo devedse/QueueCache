@@ -15,6 +15,7 @@ namespace QueueCache.Developer.Verification;
 public static class FlushOrderScenario
 {
     private const int Block = 4096, MiB = 1 << 20, Offset = 4 * MiB;
+    private const long HeldTrimOffset = Offset + 2 * Block;
     public const int CheckCount = 19 + PagingOrderScenario.CheckCount, WriteThroughCheckCount = 11;
     public const ulong On = 1, WriteThrough = 2;
 
@@ -69,7 +70,19 @@ public static class FlushOrderScenario
             throw new InvalidDataException("The older completed-but-held write did not fence all later groups.");
     }
 
-    // Mode 1 fails the group's lower flush; mode 2 fails its forced write, which leaves the flush count alone.
+    // A drive can advertise discard for free space but reject NTFS file-level TRIM. Probe before
+    // enabling ordered Fast, whose early acknowledgement would otherwise hide that rejection.
+    public static void RequireFileTrim(Action trim)
+    {
+        try { trim(); }
+        catch (Win32Exception error) when (error.NativeErrorCode is 1 or 50 or 326)
+        {
+            throw new IOException("flush-order requires file-level TRIM. Windows rejected the 4 KiB probe " +
+                $"with caching disabled (Win32 {error.NativeErrorCode}). Use a disposable NTFS volume that " +
+                "accepts file-level TRIM, such as the lab VHDX. No ordering checks ran.", error);
+        }
+    }
+
     private static CacheOrderedTrims Trims(CacheDiagnostics d) =>
         d.OrderedTrims ?? throw new InvalidDataException("Missing V29 ordered-TRIM evidence.");
 
@@ -107,10 +120,18 @@ public static class FlushOrderScenario
             ob.Flushes <= oa.Flushes ? "Flushes did not increase" :
             ob.DrainingEpoch <= oa.CurrentEpoch ? "DrainingEpoch did not pass the pre-flush CurrentEpoch" : null;
         if (reason != null)
+        {
+            var detail = "";
+            if (b.Failures > a.Failures)
+                detail = after.LastOrderedTrimFailure is { } failure
+                    ? $" Last failed lower ordered TRIM NTSTATUS=0x{failure.NtStatus:X8}, Flags=0x{failure.Flags:X8}, " +
+                      $"RangeCount={failure.RangeCount}, FirstRangeBytes={failure.FirstRangeBytes}."
+                    : " Last failed lower ordered TRIM NTSTATUS unavailable (requires Diagnostics V36).";
             throw new InvalidDataException($"Lower TRIM check after explicit flush failed: {reason}. " +
                 $"Before -> after: Queued={a.Queued}->{b.Queued}, Sent={a.Sent}->{b.Sent}, Failures={a.Failures}->{b.Failures}, " +
                 $"Dropped={a.Dropped}->{b.Dropped}, Pending={a.Pending}->{b.Pending}, Flushes={oa.Flushes}->{ob.Flushes}, " +
-                $"CurrentEpoch={oa.CurrentEpoch}->{ob.CurrentEpoch}, DrainingEpoch={oa.DrainingEpoch}->{ob.DrainingEpoch}.");
+                $"CurrentEpoch={oa.CurrentEpoch}->{ob.CurrentEpoch}, DrainingEpoch={oa.DrainingEpoch}->{ob.DrainingEpoch}.{detail}");
+        }
     }
 
     private static CacheOrderedFlushes Flushes(CacheDiagnostics d) =>
@@ -146,6 +167,7 @@ public static class FlushOrderScenario
             throw new InvalidDataException("The offloaded flush did not finish after its earlier group's lower flush.");
     }
 
+    // Mode 1 fails the group's lower flush; mode 2 fails its forced write, which leaves the flush count alone.
     public static void ValidateFailed(CacheDiagnostics before, CacheDiagnostics after, WriteCacheState state, bool flushFailed, ulong mode = On)
     {
         var a = before.FlushOrder ?? throw new InvalidDataException("Missing pre-failure ordering evidence.");
@@ -206,6 +228,14 @@ public static class FlushOrderScenario
             // Keep this handle open so last-close metadata is outside the measured admission window.
             using (var file = new AlignedFile(path, Block, create: false, shareAll: true))
             {
+                if (mode == On)
+                {
+                    device.Control(WriteCacheAction.FlushOrder, value: 0);
+                    RequireFileTrim(() => file.Trim(HeldTrimOffset, Block));
+                    // Restore the initialized block. Reads of trimmed data need not return zeros.
+                    file.Write(HeldTrimOffset, new byte[Block]);
+                    file.Flush();
+                }
                 Apply(target, device, mode);
                 var before = device.GetDiagnostics();
                 file.Write(Offset, Pattern(1));
@@ -591,7 +621,6 @@ public static class FlushOrderScenario
     // complete meanwhile, queued, and reach the disk only after that group.
     private static async Task<CheckResult> CheckTrimWhileGroupHeld(DiskTarget target, CacheDevice device, string path, string evidence)
     {
-        const long trimOffset = Offset + 2 * Block;
         Reset(device);
         device.Control(WriteCacheAction.FlushOrder, value: On);
         ConfigurationManager.Apply(target, new CacheConfiguration(64, CachePreset.Fast)
@@ -617,13 +646,13 @@ public static class FlushOrderScenario
                 }
                 var before = device.GetDiagnostics();
                 var clock = System.Diagnostics.Stopwatch.StartNew();
-                file.Trim(trimOffset, Block);
+                file.Trim(HeldTrimOffset, Block);
                 seconds = clock.Elapsed.TotalSeconds;
                 var queued = device.GetDiagnostics();
                 RunStorage.AtomicJson(evidence + ".trim-held-before.json", before);
                 RunStorage.AtomicJson(evidence + ".trim-held-queued.json", new { Diagnostics = queued, Seconds = seconds });
                 ValidateQueuedTrim(before, queued, seconds, held: true);
-                file.Write(trimOffset, Pattern(17));
+                file.Write(HeldTrimOffset, Pattern(17));
                 device.Control(WriteCacheAction.Flush); // Waits for the hold, then the group, the TRIM and the rewrite.
                 var after = device.GetDiagnostics();
                 RunStorage.AtomicJson(evidence + ".trim-held-after.json", after);
@@ -635,7 +664,7 @@ public static class FlushOrderScenario
         using (var file = new AlignedFile(path, Block, create: false, shareAll: true))
         {
             AssertRead(file, Offset, Pattern(16));
-            AssertRead(file, trimOffset, Pattern(17));
+            AssertRead(file, HeldTrimOffset, Pattern(17));
             AssertRead(file, Offset + Block, Pattern(3));
         }
         return new("flush-order/trim-completes-while-group-held", "PASS",
