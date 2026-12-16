@@ -20,6 +20,7 @@ still to do. Open items link to their details.
 |---|:-:|---|
 | [Fast mode without write ordering: a crash can damage the file system](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash) | ❌ | By design: write ordering stays off by default because programs that flush very often slow down. Qualified for NTFS data drives; the C: results are in the next row. See the fixed #13 row |
 | [Write ordering on C:](https://github.com/devedse/QueueCache/issues/32) | ❌ | Qualification tests done; all seven ordered C: cut kinds have passed; the scope decision is open. Bounded live correctness passed on 0.4.897.1 to 0.4.909.1. The cost comparison found that a TRIM waiting behind a large save-point backlog held C: for 262 s (fixed in plan 216, validated), then that an explicit cache flush behind the same backlog held every C: request for 386 s; plan 217 lets that flush wait without holding other requests (validated on 0.4.909.1). The fresh cost comparison then passed: normal use 1.3% slower, memory pressure no slower, longest pause 0.32 s. Power cuts with ordering on (0.4.910.1/0.4.912.1): 6 of 7 passed with NTFS clean and untouched files exact; the page-file growth cut was not made in five attempts, because Windows did not grow the page file while the slowed write-out was behind. Plans 219/220 (0.4.917.1) let page-file growth and its first writes proceed without holding C:; then the growth cut and the page-file cut passed and the cost comparison passed again (normal use and pressure no slower, longest pause 0.56 s). The same early-churn cut with ordering off damaged NTFS on C:. Plans 221–224 let a copy and a shadow copy (restore points, backups, `chkdsk /scan`) go ahead without holding C: behind the backlog (before, a shadow copy failed after about 6 minutes with C: held); `chkdsk /f`, defragmentation and a restart still wait for it ([probes](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash)). The release regression passed on 0.4.912.1, 0.4.917.1 and the final build 0.4.923.1. The [final off-versus-on comparison](PERFORMANCE.md#c-ordering-final-32) found CrystalDiskMark writes 27% to 98% lower and flushed data taking 7× to 57× as long to reach the disk. Earlier coverage failures are retained. The app offers it only with a matching V28 driver. |
+| [The ordering test started on a disk that rejects file-level TRIM (R18)](#file-level-trim-on-the-test-disk-r18) | ✅ | 0.4.958.1 checks file-level TRIM before running and captures the lower error for queued requests. The VM's Q: disk still rejects this operation. Use the NTFS lab VHDX. |
 | [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
 | [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | File-object lifetime and unflagged splits remain open. The 0.4.947.1 VM sample had zero reference misses. Plan 234 separates dispatch from actual paging write admission and records settlement timeouts. |
 | [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | Production signing and qualification of the returned package remain open (R13a) |
@@ -1973,6 +1974,30 @@ Use the lab NTFS VHDX for `flush-order`. The driver still queues ordered TRIM
 the same way. Diagnostics V36 now retain the last failed lower completion
 status, flags, range count and first range length. Unsent requests have no
 lower completion and do not replace that record.
+
+**Reproduction and fix verified on 0.4.958.1** (`4ad5a23`, 2026-12-16).
+Both loaded Lab driver hashes matched the CI package. Driver Verifier
+`0x209bb` covered both drivers. These were separate runs on the same boot.
+
+- On Q: the earlier plan 234 runner reproduced the held-group failure. In
+  the measured interval one request was sent and failed. A later one was
+  still pending. After restoration the totals were two sent, one failed,
+  none dropped and none pending. The V36 record from this boot identified
+  the sole failure as one 4,096-byte range with flags 0 and
+  [`STATUS_TRIM_READ_ZERO_NOT_SUPPORTED` (0xC0000472)](https://github.com/microsoft/win32metadata/blob/c10005dc7454743f0e66fc79ef6be7f511e36c4f/generation/WinSDK/RecompiledIdlHeaders/shared/ntstatus.h#L9679-L9686).
+  This storage path cannot guarantee zero-filled reads after TRIM. The
+  [request flags](https://github.com/microsoft/win32metadata/blob/c10005dc7454743f0e66fc79ef6be7f511e36c4f/generation/WinSDK/RecompiledIdlHeaders/shared/ntddstor.h#L3639-L3652)
+  neither marked the range as free space nor waived that check. QueueCache
+  preserves those flags.
+- On Q: the packaged plan 236 runner stopped at the uncached 4 KiB probe
+  with [Win32 326](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-).
+  No ordering check ran. The run remained incomplete and the ordered TRIM
+  counters were unchanged.
+- On W: the same runner passed all 28 checks. The held-group TRIM returned
+  while queued. The driver sent it after the earlier write. No lower TRIM failed
+  or was dropped. The rewrite and untouched neighbor matched. This checks
+  ordering and preserved bytes, without assuming the trimmed bytes read as
+  zeros. All three runs restored the original cache settings.
 
 ## Verification record
 
