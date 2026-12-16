@@ -27,12 +27,13 @@ mode; Strict is supported for correctness but not tuned for speed. C: is a norma
 target with the same activation path as other disks. Fast mode's volatility
 (loss of acknowledged writes still in RAM) is accepted and must be explained.
 With write ordering off (the default), filesystem damage after a crash remains
-a risk. Write ordering keeps NTFS healthy instead: it passed power-cut tests on
+a risk. With ordering on, the VM passed the power-cut tests on
 NTFS data volumes, which closed [#13](https://github.com/devedse/QueueCache/issues/13)
 ([scope](PERFORMANCE.md#release-206)). Windows-volume ordering requires a matching
-V28 driver; in [#32](https://github.com/devedse/QueueCache/issues/32) it passed six of
-seven C: power cuts on the VM, where the same cut with ordering off damaged C:. The
-scope decision is open ([results](KNOWN_ISSUES.md#correctness-qualification)).
+V28 driver. All seven planned C: reset scenarios passed across several builds
+in [#32](https://github.com/devedse/QueueCache/issues/32), including page-file
+growth on 0.4.917.1. The early-churn control with ordering off damaged NTFS.
+Whether to recommend ordering on C: remains open ([results](KNOWN_ISSUES.md#correctness-qualification)).
 Silent corruption, stale reads and wrong
 write ordering during normal operation are defects.
 
@@ -492,8 +493,8 @@ message; a production build's `InitializeSetup` also refuses Windows Server and
 repeats every check first (before the update preflight and before anything it changes),
 from Windows itself: `RtlGetVersion` for the build and product type, `IsWow64Process2` for the
 native machine. A refusal there exits 41 (Setup 101) before registration. The platform
-check does not apply to removal. The platform does not restrict features: which features a first production
-release includes is an [open decision](#maintainer-decisions-before-a-production-release).
+check does not apply to removal. Stable offers the same cache and RAM disk features as Lab.
+[Qualification and policy decisions](#maintainer-decisions-before-a-production-release) are tracked separately.
 
 ### Production packages and the publisher handoff
 
@@ -611,27 +612,30 @@ returned them, with the submitted PDBs; `LICENSE`, `THIRD_PARTY_NOTICES.md`, `RE
 the source tree; `build-info.json` (`signing: production`, `variant: Distribution`, the
 version, commit and submission CAB); `SHA256SUMS.txt`. No test certificate.
 
-#### Maintainer decisions before a production release
+<a id="maintainer-decisions-before-a-production-release"></a>
 
-Nothing in the code decides these:
+#### Release policy and remaining maintainer decisions
+
+The first Stable packages shipped with the following scope. Publication alone does
+not establish full client qualification.
 
 - **Feature scope.** Every feature ships in both variants: caching C: (the Windows volume,
   paging, write ordering on C: in [#32](https://github.com/devedse/QueueCache/issues/32)),
   write ordering, Fast mode's defaults (stabilization R1 keeps them) and the RAM disk, which
-  depends on the filter. A narrower first release needs the same rule in the driver controls
+  depends on the filter. Any narrower scope needs the same rule in the driver controls
   where appropriate, the service, the CLI, the app and saved-profile restore, with the
   Windows, boot, paging, dump and hibernation volumes recognised by identity.
 - **Observation access.** The volume filter's observation IOCTLs use `FILE_ANY_ACCESS`: any
   local user who can open a volume can read its cache state, diagnostics, performance
   counters and layout map. Requiring read access changes the IOCTL codes, so old and new
   clients and drivers no longer match.
-- **Signing route and editions.** Attestation signing (client editions, testing scenarios)
-  or HLK testing and dashboard signing (needed for Windows Server and Windows Update). Windows
-  Server stays unsupported until then.
+- **Signing route and editions.** Stable uses attestation-signed drivers for Windows 11
+  client editions. Windows Server remains unsupported. Supporting Server or retail
+  Windows Update delivery would require HLK testing and dashboard signing.
 - **Service names** `qcachelab` and `qcramdisk` (kept for upgrades; the RAM disk INF depends
   on `qcachelab`).
-- **Installer signing and updates:** signing the installer, verifying its publisher before
-  an update runs it, and which channel offers a production build.
+- **Installer signing and updates.** Stable is the default channel. Installer signing and
+  verifying its publisher before launch are still open.
 
 ## Desktop app
 

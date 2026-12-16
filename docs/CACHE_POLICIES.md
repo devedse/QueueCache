@@ -304,9 +304,9 @@ or non-NTFS volume shows why it cannot get a cache. Each card shows **Readable f
 
 The occupancy bar shows resident RAM: blue for clean read data, teal for retained clean writes, purple for pending writes, pale for the unused budget. Both the bar and the throughput chart carry a colour key drawn from the same palette constants. Draining changes pending writes into retained writes when retention is enabled; it does not empty the read cache. The history chart separately shows read, incoming-write and drain throughput.
 
-One header selector sets the live update interval (0.5/1/2/5/10 s) for every value on every card: metrics, residency line and the history chart, which keeps one point per sample, so its window is 60 x the interval. Staleness marking and inventory rediscovery scale with the same interval.
+Settings → Live values sets the update interval (0.1/0.5/1/2/5/10 s) for every value on every card: metrics, residency line and the history chart, which keeps one point per sample, so its window is 60 x the interval. Staleness marking and inventory rediscovery scale with the same interval.
 
-Each volume has one independent in-flight telemetry request. Slow inventory discovery or another volume cannot hold up healthy volumes. Samples older than three seconds are shown as unavailable, never as a live Active state.
+Each volume has one independent in-flight telemetry request. Slow inventory discovery or another volume cannot hold up healthy volumes. After three update intervals without a fresh sample (at least three seconds), the volume shows **State unavailable** and hides its memory map.
 
 Uncached/partial writes invalidate only intersecting clean blocks. Known geometry and descriptor queries preserve cached payload; unknown media-changing operations still drain and invalidate conservatively. Descriptor query semantics follow [Microsoft's storage-property contract](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-storage_property_query).
 

@@ -35,8 +35,9 @@ dirty writes remain. These cases use a fake driver.
 second drainer failing before the first sparse submission and between runs,
 pending epoch and ordered flushes, a sending TRIM and snapshot preparation.
 A forwarded original control may still be pending. These are bounded policy
-checks. The runner has no device-power trigger and the existing Lab range gate
-holds a batch *after* lower completion.
+checks. Plan 237 adds `qcache developer verify --suite device-power --output <folder>`
+for live D3/D0 requests on the Lab RAM device. It holds a write before lower completion.
+A successful Lab run does not establish that a real volume receives device power requests.
 
 On a device-power-capable fixture follow the [R3 cases](KNOWN_ISSUES.md#a-failed-drain-no-longer-fails-a-device-power-request)
 after the section 2 checks. Retain a lower-stack trace of healthy, failed-write
@@ -113,7 +114,7 @@ observations, pending restarts, registration changes and service startup failure
 
 Run `pwsh -NoProfile -NonInteractive -File build/Test-Updater.ps1` for R14a.
 Windows packaging runs it in Windows PowerShell 5.1 and PowerShell 7. The test
-mocks HTTP, uninstall entries, console input and setup. It checks both channels,
+mocks HTTP, uninstall entries, console input and setup. It checks all three channels,
 later higher versions and stable ties, short pages with next links, full pages
 without links, broken responses and the 20-page limit. Unknown installed versions
 must fail. Unattended runs must never prompt, download an installer or elevate.

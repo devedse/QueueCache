@@ -1,61 +1,81 @@
 # Known issues and stability
 
-What is known to be limited, not yet proven, or fixed in QueueCache, and the
-correctness checks behind it. The overview lists every issue; then come the open
-issues, what is not yet proven, a fix with a remaining gap, the verification record
-and the fixed issues. Verification
-happens on one recoverable 4-vCPU Windows 11 VM on Ceph-backed storage, including
-under Driver Verifier; that is not production qualification. Each result names the
-build it ran on; everything else describes the latest build. Do not report a fixed
-issue as a bug again without a reproduction on the latest build. Performance results and
-decisions are in [performance](PERFORMANCE.md); how things are
-tested is in [testing](TESTING.md).
+The overview separates work still to do from design limits, missing tests and fixes.
+A fix can have a remaining verification gap. The [verification record](#verification-record)
+names the builds tested. Most results are from one recoverable 4-vCPU Windows 11 VM on
+Ceph-backed storage. Physical PC results are identified separately. See also
+[testing](TESTING.md) and [performance](PERFORMANCE.md).
 
 ## Overview
 
-✅ fixed, with the first build that has the fix. ❌ open: by design, not planned, or
-still to do. Open items link to their details.
+### GitHub issues reviewed on 16 December 2026
 
-| Issue | Fixed | Build or status |
+| Issue | Status | Remaining work |
+|---|---|---|
+| [#32 · Write ordering on C:](https://github.com/devedse/QueueCache/issues/32) | Implemented, planned VM qualification complete | Decide when to recommend it. All seven ordered NTFS reset scenarios passed across several builds. The unordered early-churn control damaged NTFS. Ordering stays off by default. [Scope and caveats](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash) · [Measured cost](PERFORMANCE.md#c-ordering-final-32) |
+| [#30 · High-watermark check](https://github.com/devedse/QueueCache/issues/30) | [Closed as not reproduced](https://github.com/devedse/QueueCache/issues/30#issuecomment-7783344896) | Keep the strict counters. Reopen the investigation if it recurs. The [plan-189 failure](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) remains unexplained. |
+| [#29 · Background saves for images in RAM](https://github.com/devedse/QueueCache/issues/29) | Optional feature, low priority | Full residency with continuous write-back is still a proposal. [#28](https://github.com/devedse/QueueCache/issues/28) optimized explicit saves. A cached VHDX does not guarantee full residency. |
+
+### Open work
+
+| Area | Status |
+|---|---|
+| [Paging recognition](#paging-recognition-reads-a-field-windows-reserves) | File-object lifetime and unflagged splits remain open. No reference misses in the guarded 0.4.955.1 sample. |
+| [Installer trust](#the-driver-is-test-signed) | Stable drivers are Microsoft-signed. Installer signing, publisher verification and full client qualification remain open. |
+| [Desktop telemetry](#desktop-telemetry-is-partial) | Stale volume state and lifetime counters are labelled. Detailed trigger and wait reasons remain in diagnostics. |
+
+### Known limits and trade-offs
+
+| Behavior | Reason |
+|---|---|
+| [Fast mode without write ordering: a crash can damage the file system](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash) | Ordering stays off by default because of the cost for flush-heavy workloads. See #13 for NTFS data drives and #32 for C:. |
+| [Raw disk reads and writes bypass the cache](#raw-disk-reads-and-writes-bypass-the-cache-by-design) | By design |
+| [Strict: scattered writes run at the disk's speed](#strict-scattered-writes-run-at-the-disks-speed-by-design) | By design since 0.4.825.1 ([#16](https://github.com/devedse/QueueCache/issues/16): a flush no longer stops writing for minutes) |
+| [Low-priority programs read cached data up to 30% slower](#low-priority-programs-read-cached-data-slower-performance) | Not planned (Windows scheduling) |
+| [ReFS: fewer requests take the fast caller-thread path](#refs-fewer-requests-take-the-fast-caller-thread-path-performance) | Not planned (measured trade-off) |
+| [A re-read file briefly takes space from a random workload](#a-re-read-file-briefly-takes-space-from-a-random-workload-performance) | By design (most recent read wins) |
+| [A request only partly in RAM is read entirely from disk](#a-request-only-partly-in-ram-is-read-entirely-from-disk-performance) | Not planned (under 1% of disk traffic) |
+| [An older build cannot be installed over a newer one](#an-older-build-cannot-be-installed-over-a-newer-one) | By design (no migration) |
+
+### Verification gaps
+
+| Area | Scope still to cover |
+|---|---|
+| [Hibernate, Fast Startup and surprise removal](#not-yet-proven) | Not in the maintained matrix; sleep (S3) passed on one real PC; the test VM's firmware offers no hibernation |
+| [Cached system disk (C:): full boot, paging and hibernation acceptance](#not-yet-proven) | Restart soaks and a crash dump on the VM (0.4.810.1); restart, sleep and start-with-Windows checks on one real PC |
+| [Strict and foreground cost of the drain default](#not-yet-proven) | Not measured in isolation |
+| [Asynchronous TRIM: the fence's holding path is unexercised](#trim-no-longer-waits-for-unrelated-drain-writes) | NTFS serialized the tested writes behind file-level TRIM |
+| [Faults during the busy window, every fault point at every parallelism, Windows memory pressure](#not-yet-proven) | Open |
+| [Recovery of interrupted suites beyond `read-tail-decision`](#not-yet-proven) | Shared restore path, host-tested |
+| [Hard disks, SATA and NVMe SSDs](#not-yet-proven) | One Ceph-backed VM measured; one iSCSI-booted PC ran functional checks |
+| [Test-VM fixture margins (RAM-disk headroom, fragmented lab volume)](#not-yet-proven) | Test harness only |
+
+### Implemented fixes
+
+The linked sections give test results and remaining gaps. Historical failures stay in
+the record even when a later run passed.
+
+| Issue | Fixed | Change and evidence |
 |---|:-:|---|
-| [Fast mode without write ordering: a crash can damage the file system](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash) | ❌ | By design: write ordering stays off by default because programs that flush very often slow down. Qualified for NTFS data drives; the C: results are in the next row. See the fixed #13 row |
-| [Write ordering on C:](https://github.com/devedse/QueueCache/issues/32) | ❌ | Qualification tests done; all seven ordered C: cut kinds have passed; the scope decision is open. Bounded live correctness passed on 0.4.897.1 to 0.4.909.1. The cost comparison found that a TRIM waiting behind a large save-point backlog held C: for 262 s (fixed in plan 216, validated), then that an explicit cache flush behind the same backlog held every C: request for 386 s; plan 217 lets that flush wait without holding other requests (validated on 0.4.909.1). The fresh cost comparison then passed: normal use 1.3% slower, memory pressure no slower, longest pause 0.32 s. Power cuts with ordering on (0.4.910.1/0.4.912.1): 6 of 7 passed with NTFS clean and untouched files exact; the page-file growth cut was not made in five attempts, because Windows did not grow the page file while the slowed write-out was behind. Plans 219/220 (0.4.917.1) let page-file growth and its first writes proceed without holding C:; then the growth cut and the page-file cut passed and the cost comparison passed again (normal use and pressure no slower, longest pause 0.56 s). The same early-churn cut with ordering off damaged NTFS on C:. Plans 221–224 let a copy and a shadow copy (restore points, backups, `chkdsk /scan`) go ahead without holding C: behind the backlog (before, a shadow copy failed after about 6 minutes with C: held); `chkdsk /f`, defragmentation and a restart still wait for it ([probes](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash)). The release regression passed on 0.4.912.1, 0.4.917.1 and the final build 0.4.923.1. The [final off-versus-on comparison](PERFORMANCE.md#c-ordering-final-32) found CrystalDiskMark writes 27% to 98% lower and flushed data taking 7× to 57× as long to reach the disk. Earlier coverage failures are retained. The app offers it only with a matching V28 driver. |
+| [Setup always requested a restart](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | 0.4.973.1 Lab reuses matching drivers and restarts the managed service. The VM requested a restart for changed or pending drivers and skipped it for unchanged drivers. |
+| Activity chart only showed values on the lines | ✅ | 0.4.971.1 Beta and 0.4.972.1 Stable. A headless test checks a pointer between gridlines. |
 | [The ordering test started on a disk that rejects file-level TRIM (R18)](#file-level-trim-on-the-test-disk-r18) | ✅ | 0.4.958.1 checks file-level TRIM before running and captures the lower error for queued requests. The VM's Q: disk still rejects this operation. Use the NTFS lab VHDX. |
-| [Standalone verification could leave a broker-managed cache paused](#standalone-verification-can-leave-a-broker-managed-cache-paused) | ✅ | Observed on 0.4.959.1 Lab. The build after 0.4.962.1 refuses such a volume at preflight, before it records or changes anything. |
-| [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
-| [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | File-object lifetime and unflagged splits remain open. The 0.4.947.1 VM sample had zero reference misses. Plan 234 separates dispatch from actual paging write admission and records settlement timeouts. |
-| [Beta and Alpha drivers are test-signed, installer signing is open](#the-driver-is-test-signed) | ❌ | A maintainer-started CI run builds and publishes a Stable release from the newest Microsoft-signed set under `signed-drivers/`. The current stage 2 drivers (0.4.968.1) are signed and committed; their installer still has to be qualified (R13a). The first returned set (0.4.949.1) is stage 1 code and is not used |
-| [Raw disk reads and writes bypass the cache](#raw-disk-reads-and-writes-bypass-the-cache-by-design) | ❌ | By design |
-| [Strict: scattered writes run at the disk's speed](#strict-scattered-writes-run-at-the-disks-speed-by-design) | ❌ | By design since 0.4.825.1 ([#16](https://github.com/devedse/QueueCache/issues/16): a flush no longer stops writing for minutes) |
-| [Low-priority programs read cached data up to 30% slower](#low-priority-programs-read-cached-data-slower-performance) | ❌ | Not planned (Windows scheduling) |
-| [ReFS: fewer requests take the fast caller-thread path](#refs-fewer-requests-take-the-fast-caller-thread-path-performance) | ❌ | Not planned (measured trade-off) |
-| [A re-read file briefly takes space from a random workload](#a-re-read-file-briefly-takes-space-from-a-random-workload-performance) | ❌ | By design (most recent read wins) |
-| [A request only partly in RAM is read entirely from disk](#a-request-only-partly-in-ram-is-read-entirely-from-disk-performance) | ❌ | Not planned (under 1% of disk traffic) |
-| [An older build cannot be installed over a newer one](#an-older-build-cannot-be-installed-over-a-newer-one) | ❌ | By design (no migration) |
-| [Desktop telemetry is partial](#desktop-telemetry-is-partial) | ❌ | Open |
-| [Hibernate, Fast Startup and surprise removal](#not-yet-proven) | ❌ | Not in the maintained matrix; sleep (S3) passed on one real PC; the test VM's firmware offers no hibernation |
-| [Cached system disk (C:): full boot, paging and hibernation acceptance](#not-yet-proven) | ❌ | Restart soaks and a crash dump on the VM (0.4.810.1); restart, sleep and start-with-Windows checks on one real PC |
-| [Strict and foreground cost of the new drain default](#not-yet-proven) | ❌ | Not measured in isolation |
-| [Asynchronous TRIM: the fence's holding path is unexercised](#trim-no-longer-waits-for-unrelated-drain-writes) | ❌ | NTFS never reaches it |
-| [Faults during the busy window, every fault point at every parallelism, Windows memory pressure](#not-yet-proven) | ❌ | Open |
-| [Recovery of interrupted suites beyond `read-tail-decision`](#not-yet-proven) | ❌ | Shared restore path, host-tested |
-| [Hard disks, SATA and NVMe SSDs](#not-yet-proven) | ❌ | One Ceph-backed VM measured; one iSCSI-booted PC ran functional checks |
-| [Test-VM fixture margins (RAM-disk headroom, fragmented lab volume)](#not-yet-proven) | ❌ | Test harness only |
-| Found by code review, never observed: when a volume's first length query failed, a request that had found the query in progress but had not yet started waiting could wait until a later query succeeded, possibly forever (the driver signalled a failed query's outcome and then withdrew the signal, which could also erase a later success's signal). If that request was the volume's request worker, the volume's queued I/O and its removal waited with it | ✅ | The build after 0.4.932.1: the query's state and its completion signal change together under one lock, so every request that joined a query returns when that query ends, successful or not, without repeating it; a later request retries a failed query, and the length, sector size and RAM-disk identity are stored before the volume is marked ready. The VM suites on 0.4.947.1 and 0.4.948.1 ran with it (`volumes` 6/6 on 0.4.948.1), but a failed first query was not forced: no lab hook forces the interleaving |
-| [Found by code review, never observed: on a volume with 512-byte sectors, an unbuffered write of 256 KiB or more that covered its first or last 4 KiB cache block only partly could lose its sectors in that block, leave a cache flush waiting for good, or write them into a reused block of other data, when a write to another sector of that block completed during its copy](#large-writes-no-longer-share-a-partly-covered-cache-block-with-an-offloaded-copy) | ✅ | The build after 0.4.932.1: only a write covering whole 4 KiB blocks copies on an offloaded thread; one with a partly covered edge block copies on the request worker, like every smaller write (stabilization R2). `shared-block-writes` passed 3/3 on the VM under Driver Verifier on 0.4.947.1 and 0.4.948.1: no partial-edge copy offloaded, every disk image exact; the race itself is not forced |
-| [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) released the cached clean copy of each 4 KiB block it touched, even while an offloaded read of other sectors of that block still used the copy; and a clean copy that such a read used when a newer write replaced it stayed findable, so older sectors could come back once the newer copy was released](#a-direct-write-no-longer-releases-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ✅ | The build after 0.4.932.1: a clean copy dropped or replaced while a read uses it leaves the block index at once and is released when the last such read finishes (stabilization R2b). Host model checks; the VM suites on 0.4.947.1 and 0.4.948.1 passed with it, but no test forces the timing |
-| [Found by review: when driver setup failed, even when it could not restore the previous driver registration, Setup still offered a restart (an unattended `/VERYSILENT` install without `/NORESTART` restarted at once) and exited 0, so the updater and unattended installs reported success; its message boxes ignored `/SUPPRESSMSGBOXES`, so an unattended install could wait for a click](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | The build after 0.4.932.1: driver setup runs before Setup decides on a restart; after a failure Setup neither offers nor performs one and exits 101, 105 or 109 (stabilization R8). The success path passed on the VM: the 0.4.947.1 lab installer, unattended with `/NORESTART`, exited 0 without restarting; R8a adds verified rollback and distinct failure exits, still untested in compiled Setup |
-| [Found by review: when a settings change (Apply, Pause, Resume, the app's Cache settings, a saved profile at startup) could not empty the cache first, the error said its settings were unchanged without asking the driver, although the driver disables the cache before it drains: a failed drain write left it disabled and faulted with writes still in RAM, and a failed disk flush left it disabled and faulted](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | The build after 0.4.932.1: after any failure the same cache is read back under the same configuration lock and the error says whether it is confirmed unchanged, confirmed restored, changed (with its state, the bytes still in RAM and how to recover) or unknown; the app shows the same and never a paused cache with writes in RAM as idle (stabilization R6). On the VM with 0.4.947.1, a forced drain-write fault reported the changed outcome with the driver's state and the bytes kept, Retry wrote them back exactly, and forced rollback faults reported restored; the app's volume card was not checked |
-| [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Counted on the VM with 0.4.947.1: one thread per attached volume, 24 more per configured cache and 24 fewer per removal, no growth over 10 cycles, none left after lab faults 12 to 14 |
-| [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). On the VM with 0.4.947.1, Windows started with `LabAllowedDriverKey` deleted (filter on every volume), and with `DiagnosticMode` 32 configuring was refused with that message; malformed selectors, class coverage off, modes 16 and 64 and the low-resources attach loop have not run |
-| [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Verified on the VM on 0.4.962.1 under Driver Verifier with real device power requests to a Lab device (plan 237 `device-power`): a healthy drain, and a failed drain while another drain write was still held (R3a). A volume's own device power requests remain unobserved: S3 on a PC sent none (R10) |
-| Found by review (R16): a failed thread reference could leave a RAM disk worker using a freed adapter. A worker entering sleep could also miss the shutdown signal and hang removal. | ✅ | Stabilization branch: the adapter keeps each kernel handle through join and signals under the worker lock. Partial startup and adapter removal await VM verification. |
-| [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | 0.4.948.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, for possible resubmission; a write a worker is already copying completes normally (stabilization R4). 0.4.947.1 bugchecked under Driver Verifier on the first `IOCTL_STORAGE_RESET_BUS` of `ram-reset`: Storport called the reset routine at PASSIVE_LEVEL, which it assumed was DISPATCH_LEVEL. 0.4.948.1 raises the IRQL itself and passed `ram-reset` 5/5 under Driver Verifier: all 32 resets under load accepted, 14 resubmissions inferred from counters, every byte read back equal |
-| [Found on the VM under Driver Verifier: the volume filter's dispatch routine reserved 3.2 KiB of kernel stack on every request, also one it only passes down, most of it for management replies; on 0.4.947.1 a request through two cached volume stacks (a VHDX on a lab VHDX) overflowed the stack in `volumes/volume-detach`](#the-filter-no-longer-reserves-its-management-replies-on-every-requests-stack) | ✅ | 0.4.948.1: every management reply the filter completes itself (the diagnostics reply alone is 1,704 bytes, 144 more than in 0.4.932.1) is reserved only while that request runs; the dispatch frame is 304 bytes per pass, and `volumes` passed 6/6 under Driver Verifier, `volume-detach` included. No check measures stack depth through nested volume stacks |
-| [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). On the VM the 0.4.947.1 lab package reports Lab for both drivers and its suites with lab faults passed; no Distribution driver has been installed anywhere |
-| [Found by review: setup accepted any 64-bit-capable Windows, including Arm64 Windows, which runs x64 programs in emulation but cannot load x64 drivers, and any version and edition; it could install only test-signed lab drivers in test mode, and no build step could turn Microsoft-signed drivers into a package; the packages carried no check of their license notices](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | The build after 0.4.932.1: setup stops before it copies or changes anything unless Windows is native x64 Windows 11 24H2 (build 26100) or later; a production package also needs a client edition and never trusts a certificate. A package records its trust path (lab or production) and setup verifies Microsoft's driver signatures, chain and catalogs for production without test mode; `build/Assemble-ProductionPackage.ps1` builds that package from the drivers Partner Center returns, and every package must carry the license notices unchanged (stabilization R13). The 0.4.947.1 lab installer passed its platform check on the VM (native x64, build 28000) and logged the lab package; the refusals (Arm64, before 24H2, Windows Server) are untested, and no Microsoft-signed payload exists yet |
-| [Found by review: Update QueueCache installed the highest-numbered build, test builds from any development branch included, with no way to stay on regular releases; it read only the newest 100 releases](#update-queuecache-asks-whether-to-include-beta-builds) | ✅ | Stable by default, beta by choice (R14). R14a checks all pages, rejects unknown installed versions and prevents unattended setup. Mocked host tests passed. Windows verification is pending |
-| Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | Fixed | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
+| [Standalone verification could leave a broker-managed cache paused](#standalone-verification-can-leave-a-broker-managed-cache-paused) | ✅ | Observed on 0.4.959.1 Lab. 0.4.964.1 refused the managed volume before recording recovery data or changing the cache. An ordinary volume still passed. |
+| A failed first length query could leave the volume worker or removal waiting forever | ✅ | Query state and completion now change under the same lock. Waiters see the outcome and a later request can retry. The exact race has no forced test. |
+| [Large writes could lose sectors at a partial edge (R2)](#large-writes-no-longer-share-a-partly-covered-cache-block-with-an-offloaded-copy) | ✅ | Only whole cache blocks qualify for copy offload. Four shared-block checks passed on 0.4.959.1, including Deferred Fast admission (R2d). |
+| [A direct write could release a block still in use by a reader (R2b)](#a-direct-write-no-longer-releases-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ✅ | Readers keep their reference. Host model covered, exact VM interleaving unforced. |
+| [Setup could restart or report success after driver failure (R8, R8a, R17)](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | Failure suppresses the restart. Setup checks staging and rollback, with separate failure codes. Real rollback and offline recovery still need testing. |
+| [Settings rollback and retry after failed Disable (R6, R6a, R6b)](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | Reports the observed state. Both Retry cases passed on 0.4.954.1. Exact mode 2 rollback has host coverage only. |
+| [Inactive volumes started 25 threads (R5)](#inactive-volumes-no-longer-start-cache-threads) | ✅ | One worker per inactive volume on 0.4.947.1. Ten configure and remove cycles showed no growth. |
+| [Optional setup failures could prevent volume startup (R9)](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The selector and optional devices no longer gate startup. Some failure modes remain untested. |
+| [A power request could fail or overtake a drain (R3, R3a)](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | Lab device passed healthy and failed-drain ordering under Verifier on 0.4.962.1. Real volume power delivery is still open (R10). |
+| Found by review (R16): a failed thread reference could leave a RAM disk worker using a freed adapter. A worker entering sleep could also miss the shutdown signal and hang removal. | ✅ | Included in stage 2 (`6a1f7b0`). The adapter keeps each kernel handle through join and signals under the worker lock. Partial startup and adapter removal await VM verification. |
+| [RAM disk reset left queued writes outstanding (R4, R4a, R4b)](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | Fixed the Verifier crash in 0.4.948.1. All six reset cases passed on 0.4.954.1, including an interrupted write and retry on an isolated adapter. |
+| [Nested volume requests could exhaust the kernel stack](#the-filter-no-longer-reserves-its-management-replies-on-every-requests-stack) | ✅ | 0.4.948.1 reduced the dispatch frame from 3.2 KiB to 304 bytes. All six volume cases passed under Verifier. |
+| [Distribution drivers included Lab controls (R12, R12a)](#distribution-builds-leave-out-the-lab-controls) | ✅ | Distribution excludes injection. CI verified both signed drivers as Distribution. Installed control refusals still need testing. |
+| [Platform and package trust checks were missing (R13, R13a)](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | CI verified the signed 0.4.968.1 drivers and assembled two Stable releases. Platform refusals and end-to-end client qualification remain open. |
+| [The updater could install test builds without asking (R14, R14a)](#update-queuecache-asks-whether-to-include-beta-builds) | ✅ | Stable is the default. Beta and Alpha are opt-in. Mock checks cover all channels. Windows interactive installation through the updater remains unverified. |
+| Opening QueueCache early after sign-in showed “No cache” and offered Add cache while Windows was still starting the service | ✅ | Saved volumes show Waiting, then Starting, until the driver or service reports the outcome. Windows chooses when to start the service. Add and startup retries recheck the cache under the same configuration lock. Tested with simulated service transitions and headless views in both themes. A live early sign-in is still unverified. |
 | The memory-map pop-out belonged to the main window: it always stayed in front of it, and Windows hid it whenever the main window was minimized, so OBS could neither list nor capture it then | ✅ | The build after 0.4.926.1: the pop-out is a window of its own with a taskbar button; it opens on the main window's screen and stays open while the main window is minimized or hidden in the notification area. In OBS, choose the "Windows 10 (1903 and up)" capture method: QueueCache windows have no image for the older BitBlt method, which gives a black capture. Checked in the headless UI tests, not yet on Windows |
 | Builds up to 0.4.925.1 shipped .NET runtime 10.0.15, without the .NET security fixes of 8 December 2026. Most are in parts QueueCache does not use (ASP.NET Core, HTTP/3, sockets, TLS on Linux, ZIP, COSE, WinHttpHandler); two limit the cost of untrusted JSON, and the only JSON QueueCache receives from another process comes through a pipe that only administrators can open | ✅ | The build after 0.4.925.1: .NET 11.0.1 (SDK 11.0.101), with System.CommandLine 3.0.1, Avalonia 12.2.1, System.Management 11.0.1, WDK/SDK packages 10.0.28000.3231 and nuget.exe 8.0.1 for the driver toolchain. CLI help and errors and the desktop views are unchanged; the driver built with the newer WDK first ran on the VM as 0.4.947.1 (stabilization verification) |
 | Driver setup failed with "A required privilege is not held by the client" on one PC (Windows 11 build 26300, built-in Administrator), only when the installer ran it: compiling setup's C# helper with `Add-Type` failed (Windows error 1314); the same script run from an elevated window worked. Nothing was changed on that PC | ✅ | The build after 0.4.924.1: setup declares its Windows calls in memory instead of compiling them, and its log records the failing statement, the Windows error code and the full exception. CI checks those calls in Windows PowerShell 5.1. Why the installer's process could not compile is unproven |
@@ -92,7 +112,9 @@ still to do. Open items link to their details.
 | SMART and pass-through commands were refused or drained the cache | ✅ | Volume filter (commands no longer reach the cache) |
 | One failed lower allocation during a drain faulted the cache | ✅ | Plan 48 (retried for about 5 s) |
 
-## Open issues
+<a id="open-issues"></a>
+
+## Issues and limitations
 
 ### Fast mode without write ordering can damage the file system in a crash
 
@@ -223,9 +245,8 @@ and no service read completed before the five-second hold ended. Published final
 timing recorded 49 fence rejections with the last selection an application flush.
 Restoration succeeded. The candidate allows independent reads across those
 queued flushes in a healthy enabled Fast drain; it retains older-write overlap,
-control/TRIM and Strict/lifecycle fences. Native validation and a fresh complete
-cost window are required before calling the original pause resolved. Cost, C:
-cuts and release qualification remain pending; no reset or repair has been used.
+control/TRIM and Strict/lifecycle fences. At that point native validation, a fresh cost window, C: cuts and
+release qualification were still pending. Later results follow.
 
 On 0.4.906.1 under Driver Verifier that regression passed (the page-in completed
 in 0.0009 s with both flushes held), and all 22 ordering checks, the bounded C:
@@ -527,15 +548,9 @@ paging coherence and policies completed; deferred-age and idle triggers passed
 inside pressure. The campaign completed 3/11 phases, and restoration succeeded.
 It is not a release pass. No automatic retry, repair or rollback was used.
 
-The assertion combines an already-crossed dirty-byte threshold, changed drained
-bytes and changed lower drain attempts. It does not record which condition fired;
-its restoration telemetry starts after the worker restores its state. Additional
-NTFS metadata crossing the fixture's narrow margin is plausible but unproven;
-a driver trigger problem remains possible. Capture the exact before/after state
-and attempts in the maintained standalone `pressure` suite before changing either
-the fixture or policy. Keep the acceptance conditions strict. A changed workload
-requires a new plan/immutable case contract. Track diagnosis and a complete final
-release run in [#30](https://github.com/devedse/QueueCache/issues/30).
+The old assertion combined three failures and did not record which one occurred.
+The restoration trace starts too late to reconstruct the live state. Extra NTFS
+metadata crossing the narrow margin and a driver trigger problem were both possible.
 
 Plan 190 retains these exact checkpoint counters before restoration and reports
 the three conditions separately without changing the workload or guard. Two
@@ -560,10 +575,12 @@ attempts. Crossing it produced one drain-write attempt and 262,144 drained bytes
 persisted bytes matched after Disable. Speed results are in
 [performance](PERFORMANCE.md#release-192).
 
-The plan-189 failure has not recurred in three runs that record the separate
-conditions. Its cause stays unproven because that run did not record which
-condition fired; no driver, fixture or threshold change is claimed to fix it, and
-the strict conditions are unchanged. #30 stays open for that cause.
+**[Closed as not reproduced](https://github.com/devedse/QueueCache/issues/30#issuecomment-7783344896) on 16 December 2026.** Later release regressions on 0.4.912.1, 0.4.917.1 and
+0.4.923.1 also completed all 11 phases and 106 cases with restoration. The 0.4.947.1
+focused campaign passed all 13 pressure checks. Those results meet the issue's
+follow-up criterion. The cause of the original failure remains unknown. Keep
+`PressureScenarios.RunWatermarkTrigger` and its separate checkpoint counters.
+If it recurs, preserve the pre-restoration counters and reopen the investigation.
 
 Campaign `QueueCache-Campaign-20261025-134513-8fabb9dbe61e44cbac42f6b0f6092ffe`,
 pressure child `20261025-134703-32780205d17844d3b2acd79793fae664`;
@@ -642,7 +659,7 @@ origin keeps the safe direction: never admitted to RAM, ordered direct path.
 | Paging request another driver built | Its own, or empty | Zero | — | Unknown origin: direct path |
 | Request without the paging flag, not split | Not examined | | | Ordinary I/O |
 
-The build after 0.4.932.1 changes no decision. It reads the sources in that order, checks
+The build after 0.4.932.1 keeps the paging classification rules. It reads the sources in that order, checks
 the master's stack position at both ends and states the ownership argument at
 `RequestFileObject`. Diagnostics V34 (`PagingClassification` in `qcache policy
 diagnostics`) counts at dispatch, for every paging read and write, which field supplied
@@ -698,7 +715,9 @@ Still open:
 The Windows build (warnings as errors) compiled it in 0.4.947.1; host tests cover the V34
 decoder and both checks.
 
-### The driver is test-signed
+<a id="the-driver-is-test-signed"></a>
+
+### Driver signing and installer qualification
 
 Stable releases use Microsoft-signed drivers. The installer itself is unsigned.
 Beta and Alpha use test-signed drivers and need test signing on and Secure Boot off ([getting started](../README.md#getting-started)).
@@ -796,10 +815,11 @@ for upgrades and do not mean a separate driver edition.
 
 ### Desktop telemetry is partial
 
-The app shows live state and bounded history, but interval versus lifetime labels,
-stale-sample marking and every trigger/wait reason are not all shown. Unavailable
-values stay unavailable rather than showing zero. Closing the app never stops a
-cache or a disk.
+The volume card labels lifetime counters **since start** and the chart gives its
+time window. A volume without a fresh answer for three update intervals (at least
+three seconds) shows **State unavailable** and hides its memory map. The chart
+now accepts the pointer between gridlines. Detailed drain triggers and wait reasons
+still require diagnostics. Closing the app leaves caches and disks running.
 
 ## Not yet proven
 
@@ -813,13 +833,14 @@ cache or a disk.
   large seed after the default dirty-age trigger; the removed Strict fixture saw
   unattributed application/write-through barriers drain its seed. The driver
   refuses option changes while enabled or dirty, so seeding under held-off
-  settings and switching afterwards is not supported. This leaves the known
-  whole-cache Strict barrier cost (#16) open, rather than proving a regression of
-  the new defaults. Failed runs and counters remain in [findings](PERFORMANCE.md).
+  settings and switching afterwards is not supported. The long Strict flush stall
+  ([#16](https://github.com/devedse/QueueCache/issues/16)) was fixed in 0.4.825.1.
+  Failed runs and counters remain in [findings](PERFORMANCE.md).
 - **Power-loss evidence:** six cuts on 0.4.810.1 (three bursts, three churn cuts at
-  and during the write-out) on one Ceph-backed VM, with the default drain only. Other
-  drain settings, Strict, other file systems, a cached C: during writes and real
-  hardware were not cut ([results](COMPARISON.md#power-cut-while-the-cache-is-writing)).
+  and during the write-out) on one Ceph-backed VM, with the default drain only.
+  [That series](COMPARISON.md#power-cut-while-the-cache-is-writing) excluded Strict,
+  other drain settings, other file systems, cached C: writes and physical power loss.
+  The later [C: tests](#correctness-qualification) have separate evidence.
 - **Removal and power:** Windows eject with pending writes passes, and so does
   detaching a virtual disk since 0.4.803.1 (`volumes/volume-detach`); live reconnect
   failed in Proxmox hotplug and stays unqualified. Surprise removal under load,
@@ -839,8 +860,9 @@ cache or a disk.
   (0.4.810.1, raised from user mode) wrote its kernel dump (3.9 GiB, through a
   dedicated dump file), restarted on its own with the profile restored, and kept 2,000
   files flushed beforehand; `chkdsk /scan C:` found no problems. Nothing unwritten was
-  in C:'s cache at that moment. Full boot, paging, hibernation and a crash during
-  writes on C: remain open. A pre-alpha large-image crash on the old engine left no dump
+  in C:'s cache at that moment. The later #32 tests cover seven VM reset
+  scenarios with ordered writes on C:.
+  Broader boot, paging, hibernation and physical power-loss coverage remains open. A pre-alpha large-image crash on the old engine left no dump
   and was never reproduced. On the iSCSI-booted PC above, a 2 GiB Fast cache on C:
   passed normal use (7.4 GB written and drained), a restart, a sleep and a saved
   profile across restarts that included Windows updates, with 2,000 hashed files
@@ -923,7 +945,9 @@ cache or a disk.
 Do not use automatic reboot, driver deletion or discarding dirty data as failure
 recovery: a faulted cache must be inspected and recovered explicitly.
 
-## Fixed, with a remaining verification gap
+<a id="fixed-with-a-remaining-verification-gap"></a>
+
+## Fixes and remaining verification gaps
 
 ### TRIM no longer waits for unrelated drain writes
 
@@ -1126,8 +1150,23 @@ were unchanged. It now reuses a verified matching pair, keeps ordinary volume ca
 active and waits for the updated managed service. Managed disks must still be stopped.
 An unverified match or a pending driver restart keeps the full installation path.
 See [setup results](DEVELOPMENT.md)
-and the [installer checks](TESTING.md#1-host-tests). Interactive reopening and
-Stable-to-Stable upgrades still need a Windows check.
+and the [installer checks](TESTING.md#1-host-tests).
+
+**Windows 11 VM, 0.4.973.1 Lab (`7a09729`, 16 December 2026).** The CI installer
+ran unattended with `/NORESTART`. All three installs exited 0. The Inno log recorded
+the restart decision independently of the flag suppressing the actual restart.
+
+| Install | Driver script exit | Inno requested restart |
+|---|---:|---|
+| Upgrade from 0.4.964.1 | 3010 | Yes |
+| Repeat before restarting | 3010 | Yes, the previous change was pending |
+| Repeat after restarting and verifying both loaded file hashes | 0 | No |
+
+On the last run, both loaded paths and hashes were unchanged. The managed service
+returned to Running, registration passed, and the count of boot registration backups
+stayed the same. Both volume caches were disabled and there were no managed disks.
+Interactive desktop reopening, an active Fast system cache and a Stable-to-Stable
+upgrade with different application versions still need Windows checks.
 
 Found by review (stabilization R8). Up to 0.4.932.1, Setup ran driver setup at
 `ssPostInstall` and showed a message,
@@ -1174,9 +1213,10 @@ setup succeeding: exit code 0; its log records `Install-Driver.ps1` exiting with
 (restart needed), the outcome "Setup exit code 0" and that Setup would not restart
 Windows automatically; the loaded drivers matched the package's hashes.
 
-**Verification gap:** R8a still needs Windows PowerShell 5.1, compiled Setup
-(including silent failures and restart suppression), real rollback and uninstall
-failures, and recovery on an offline SYSTEM hive. The earlier success run did
+**Verification gap.** Windows CI runs the R8a fixture in Windows PowerShell 5.1
+and PowerShell 7. Compiled Setup failures (including silent failures and restart
+suppression), actual rollback and uninstall failures, and offline SYSTEM hive
+recovery remain unverified. The earlier success run did
 not exercise those paths.
 
 ### A failed settings change reports what the driver reads back
@@ -1855,7 +1895,7 @@ a Lab driver refuses for its own reason, and no extra state read otherwise) and 
 in loaded-driver evidence; compile-time asserts in `writecache.h` pin the classification.
 On Linux, `build/Test-BuildVariant.ps1` exercised both projects' validation with stub
 VC imports and rejected contradictory settings, synthetic marker mismatches and invalid
-package and CAB metadata. The Windows and VM results below predate R12a.
+package and CAB metadata. The 0.4.947.1 VM run below predates R12a.
 
 On the VM with 0.4.947.1, installed from its lab package and installer:
 `qcache developer driver loaded` shows `Lab` for both modules with the package's hashes, and
@@ -1872,7 +1912,7 @@ Windows CI (Release) has built the Distribution drivers with warnings as errors 
    free-order handler and no `DiagnosticMode` registry read.
 2. A Distribution build on a test machine. Only a production package installs one, from
    drivers Microsoft signed ([R13](#setup-checks-the-platform-and-has-a-production-trust-path));
-   none exists yet. Then: every refused control
+   Stable packages now exist. Check that every refused control
    returns ERROR_NOT_SUPPORTED with the cache state unchanged, `qcache lab-fault` prints the
    Distribution message, supported settings and their readbacks work, clean install, upgrade
    and removal of both services, an ordinary suite without hooks passes, and an older client
@@ -1904,34 +1944,32 @@ checked them (noted in R15).
   there and refuse anything else. The lab path is unchanged (test signing, the build's test
   certificate, `/TRUSTTESTCERTIFICATE`), and now also checks that both drivers record the Lab
   variant and the package version. The production path requires both drivers to record the
-  Distribution variant and the version, each SYS to carry an embedded signature, each SYS and
+  Distribution variant and the submitted `driverVersion`, each SYS to carry an embedded signature, each SYS and
   CAT to be valid on this PC, issued for Windows hardware drivers and chained to Microsoft
   Root Certificate Authority 2010, and each CAT to list its SYS and INF; it does not need test
   signing, imports no certificate and changes no signed file.
 - `build/Assemble-ProductionPackage.ps1` builds the production package and installer from
   the submission CAB, the drivers Partner Center returned and CI's Release package, in a
-  clean checkout of the submitted commit. It refuses returned drivers that are not exactly
-  the submitted binaries plus an embedded signature (same Authenticode digest, PDB identity,
-  variant and version), an INF or PDB that changed, missing or extra files, and applications
-  from another commit or version, and runs setup's production checks on the result. It
-  writes a build record with the SHA-256 of every file, the signers and the toolchain. It
-  holds no key and signs nothing; CI does not run it.
+  clean checkout of the application commit. It verifies the returned SYS files against
+  the submitted binaries, checks INF and PDB identity and runs setup's production
+  checks. The application commit may be newer if it descends from the submission and
+  the driver inputs are unchanged. The production record identifies both commits and
+  versions, file hashes, signers and toolchain. A manual run on master with
+  `signed_release` checked publishes Stable immediately. Pushes publish Beta or Alpha.
 - `build/Test-PackageLayout.ps1` requires `LICENSE`, `THIRD_PARTY_NOTICES.md`, every file in
   `LICENSES/` and `docs/LICENSING_REVIEW.md`, byte for byte as the source tree has them, in
   every package. The [publisher procedure](DEVELOPMENT.md#production-packages-and-the-publisher-handoff)
   and the [supported platforms](DEVELOPMENT.md#supported-platforms) are in development.
 
-Not decided here, and left to the maintainers: which features a first production release
-includes (C: caching, write ordering, the RAM disk), the observation IOCTLs' access, the
-signing route and Windows Server, service names and installer signing
-([open decisions](DEVELOPMENT.md#maintainer-decisions-before-a-production-release)).
+Remaining decisions include observation IOCTL access, installer signing and
+publisher verification ([open decisions](DEVELOPMENT.md#maintainer-decisions-before-a-production-release)).
 
 **R13a.** Digest bytes in an arbitrary file could pass the old catalog check,
 and a catalog signature could mask a bad embedded signature. Assembly and
 setup now use Windows driver policy for each SYS and CAT signature and each
 explicit SYS and INF membership. They check the verified signer's chain and
 driver usages. The [packaging tests](TESTING.md#1-host-tests) cover synthetic
-refusals. Production use remains blocked pending the actual publisher return.
+refusals.
 
 On the VM, Windows 11 build 10.0.28000: the 0.4.947.1 lab installer, compiled by CI with the
 new directives, installed with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
@@ -1953,20 +1991,28 @@ eight checks in all. Every signer was Microsoft Windows Hardware Compatibility
 Publisher, with the attestation usage `1.3.6.1.4.1.311.10.3.5.1`, chained to
 Microsoft Root Certificate Authority 2010, and setup raised no refusal. So the
 returned layout and signer match what the checks assume. This package is stage 1
-code and is not released ([test-signed](#the-driver-is-test-signed)). The same checks
-on the Windows Server build runner have not run yet.
+code and was excluded from release.
+
+**Verified in CI.** [Run 49877002000](https://github.com/devedse/QueueCache/actions/runs/49877002000)
+checked the returned 0.4.968.1 driver set against the submission. Both SYS files
+matched their original binaries apart from signing, with the expected PDBs, INFs
+and Distribution markers. Windows accepted the signatures and catalog membership
+without test signing. The production records for
+[0.4.969.1](https://github.com/devedse/QueueCache/releases/tag/0.4.969.1) and
+[0.4.972.1](https://github.com/devedse/QueueCache/releases/tag/0.4.972.1) both identify
+the same driver commit `ce57462`. The latter was published by the [manual workflow](https://github.com/devedse/QueueCache/actions/runs/49883349616).
+The Server runner checked package assembly. It did not load the drivers.
 
 **Verification gap:**
 
 1. Refusal before any change on Arm64 Windows 11, Windows 11 23H2 or older, and (production)
-   Windows Server: Setup exit code 1, no files, no registration change.
-2. Publisher-dependent: a Partner Center submission of the CAB, the returned files'
-   layout and signer (the checks assume the attestation key usage and Microsoft Root
-   Certificate Authority 2010), `Assemble-ProductionPackage.ps1` on them, and the resulting
-   installer with test signing off, Secure Boot and Memory Integrity on: clean install,
+   Windows Server. Expect exit code 1 with no files or registration changes.
+2. On a Windows 11 client with test signing off, Secure Boot and Memory Integrity on, check clean install,
    upgrade, failed upgrade, recovery, removal, and the loaded drivers' variant and hashes.
 
-### Update QueueCache asks whether to include beta builds
+<a id="update-queuecache-asks-whether-to-include-beta-builds"></a>
+
+### Update channels and installer verification
 
 Found by review (stabilization R14). Every pushed branch publishes a test-signed
 pre-release with the shared build counter, and **Update QueueCache** installed the highest
@@ -1976,23 +2022,21 @@ with no way to stay on regular releases. Only the first page was read, so a run 
 builds could hide every regular release. It installed whatever was highest, even the
 version already installed.
 
-**R14** added **Stable only** (default), **Include beta builds** and **Cancel**.
-Branch pre-releases remain available. **R14a** fixes early selection from a partial
-list, unsafe handling of unknown installed versions, unattended waits and leftover
-downloads. The highest eligible version wins across pages, with Stable preferred
-on ties. An incomplete search after 20 pages or an unreadable, invalid or conflicting
-installed version stops the update. Unattended runs exit 1 if setup is needed.
+**Current behavior.** Stable is the default and requires the production record.
+Beta includes Stable and master test builds. Alpha also includes branch builds.
+The legacy `IncludeBeta` option maps to Alpha. Without active test signing the updater
+considers Stable only. It checks all pages, prefers Stable on a version tie, stops
+on incomplete results or an unknown installed version and never installs unattended.
 See [updater behavior](DEVELOPMENT.md#updates).
 
-**Deferred to go-live (owner decision):** publishing regular releases only from approved
-revisions, pinning the release workflow's dependencies, reducing its permissions, signing
-the installer and verifying the expected publisher before the updater launches it
+**Remaining release work.** Pin the release workflow's dependencies, reduce its permissions, sign
+the installer and verify the expected publisher before the updater launches it
 (rejecting unsigned, wrong-publisher and altered installers). The SHA-256 digest comes from
 the same release, so it detects a damaged download but does not establish who published
 it. Updaters installed before this change still pick the highest version, beta builds
 included, until an update replaces them; setup refreshes changed desktop copies.
 
-For R14, `build/Test-Updater.ps1` ran on Linux in PowerShell 7.6 (each of 27 mutations of the
+**Historical two-channel checks.** For R14, `build/Test-Updater.ps1` ran on Linux in PowerShell 7.6 (each of 27 mutations of the
 updater and its wrapper made it fail), and the real prompt, Cancel, `-Channel` and
 non-interactive runs were checked there in a pseudo-terminal with the network blocked. On
 the VM with branch build 0.4.947.1 installed, against the real release list:
@@ -2006,7 +2050,8 @@ On Windows PowerShell 5.1, the mock cases passed and the wrapper checked the
 live list unattended. Stable kept 0.4.948.1 over 0.4.932.1 (exit 0). IncludeBeta
 reported 0.4.953.1 and required an interactive session (exit 1). Neither check
 downloaded the installer. Prompts, UAC, real downloads and reinstall through
-the updater remain unverified.
+the updater remain unverified. These checks predate the current three-channel
+classification. The historical 0.4.932.1 release now counts as Beta.
 
 ## File-level TRIM on the test disk (R18)
 
@@ -2065,7 +2110,9 @@ Both loaded Lab driver hashes matched the CI package. Driver Verifier
 
 Correctness checks and their evidence. Performance evidence is in [performance](PERFORMANCE.md).
 
-### Standalone verification can leave a broker-managed cache paused
+<a id="standalone-verification-can-leave-a-broker-managed-cache-paused"></a>
+
+### Standalone verification refuses broker-managed volumes
 
 On 0.4.959.1 Lab, `quick` accepted an NTFS volume whose cache was owned by a
 QueueCache-managed VHDX. Its file-integrity case passed, then restoration flushed
@@ -2077,7 +2124,7 @@ manage the paused cache through the disk broker. In this disposable case the
 broker stopped the clean image and removed its test definition. The same image
 was then attached as an ordinary VHDX and `quick` passed with restoration.
 
-**Fix (the build after 0.4.962.1):** preflight refuses a volume that a managed disk
+**Fix (verified on 0.4.964.1):** preflight refuses a volume that a managed disk
 owns, and names that disk. The check runs in the worker that captures the target,
 which campaigns also use for their targets. It comes before the recovery snapshot and
 before any cache change, so the run fails at preflight with nothing to restore. Use
