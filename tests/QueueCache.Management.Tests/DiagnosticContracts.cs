@@ -695,6 +695,22 @@ internal static class DiagnosticContracts
         FlushOrderScenario.ValidateQueuedTrim(trimBefore, trimQueued, .002, held: true);
         FlushOrderScenario.ValidateQueuedTrim(trimBefore, trimQueued with { LabGate = null }, .002, held: false);
         FlushOrderScenario.ValidateTrimSent(trimQueued, trimSent);
+        try
+        {
+            FlushOrderScenario.ValidateTrimSent(trimQueued with { OrderedTrims = new(2, 1, 0, 0, 0, 1) },
+                trimSent with { OrderedTrims = new(2, 2, 1, 0, 0, 0) });
+            throw new Exception("Accepted a rise in lower TRIM failures.");
+        }
+        catch (InvalidDataException error)
+        {
+            var message = error.Message;
+            Check(message.Contains("TRIM failure count changed") && !message.Contains("did not send") &&
+                !message.Contains("unsent") && !message.Contains("Sent did not increase") &&
+                message.Contains("Queued=2->2") && message.Contains("Sent=1->2") && message.Contains("Failures=0->1") &&
+                message.Contains("Dropped=0->0") && message.Contains("Pending=1->0") &&
+                message.Contains("CurrentEpoch=3->4") && message.Contains("DrainingEpoch=1->4"),
+                "lower TRIM failure reports the counter and epoch changes without claiming the TRIM was unsent");
+        }
         // Plan 218 (first plan-217 run on 0.4.908.1): NTFS queued another TRIM in a later group while the flush waited.
         FlushOrderScenario.ValidateTrimSent(trimQueued, trimSent with { OrderedTrims = new(5, 4, 0, 0, 0, 1) });
         // The 0.4.906.1 shape: the TRIM returned only after the hold released and its lower TRIM was done.

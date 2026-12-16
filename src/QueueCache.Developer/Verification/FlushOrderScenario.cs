@@ -100,9 +100,17 @@ public static class FlushOrderScenario
         var b = Trims(after);
         var oa = queued.FlushOrder ?? throw new InvalidDataException("Missing queued-TRIM ordering evidence.");
         var ob = after.FlushOrder ?? throw new InvalidDataException("Missing post-flush ordering evidence.");
-        if (b.Sent < a.Sent + 1 || b.Failures != a.Failures || b.Dropped != a.Dropped ||
-            b.Sent + b.Dropped + b.Pending != b.Queued || ob.Flushes <= oa.Flushes || ob.DrainingEpoch <= oa.CurrentEpoch)
-            throw new InvalidDataException("The explicit flush did not send the queued lower TRIM after its predecessors.");
+        var reason = b.Sent < a.Sent + 1 ? "Sent did not increase" :
+            b.Failures != a.Failures ? "TRIM failure count changed" :
+            b.Dropped != a.Dropped ? "Dropped count changed" :
+            b.Sent + b.Dropped + b.Pending != b.Queued ? "Sent + Dropped + Pending does not equal Queued" :
+            ob.Flushes <= oa.Flushes ? "Flushes did not increase" :
+            ob.DrainingEpoch <= oa.CurrentEpoch ? "DrainingEpoch did not pass the pre-flush CurrentEpoch" : null;
+        if (reason != null)
+            throw new InvalidDataException($"Lower TRIM check after explicit flush failed: {reason}. " +
+                $"Before -> after: Queued={a.Queued}->{b.Queued}, Sent={a.Sent}->{b.Sent}, Failures={a.Failures}->{b.Failures}, " +
+                $"Dropped={a.Dropped}->{b.Dropped}, Pending={a.Pending}->{b.Pending}, Flushes={oa.Flushes}->{ob.Flushes}, " +
+                $"CurrentEpoch={oa.CurrentEpoch}->{ob.CurrentEpoch}, DrainingEpoch={oa.DrainingEpoch}->{ob.DrainingEpoch}.");
     }
 
     private static CacheOrderedFlushes Flushes(CacheDiagnostics d) =>
