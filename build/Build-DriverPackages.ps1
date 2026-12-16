@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][version]$Version,
     [Parameter(Mandatory)][ValidateSet('Debug', 'Release')][string]$Configuration,
     # Stabilization R12: every driver must be this variant. Only Distribution makes the attestation CAB.
-    [Parameter(Mandatory)][ValidateSet('Lab', 'Distribution')][string]$Variant
+    [Parameter(Mandatory)][ValidateSet('Lab', 'Distribution')][string]$Variant,
+    [System.Collections.IDictionary]$DriverBuild
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -81,6 +82,7 @@ if ($Configuration -eq 'Release' -and $Variant -eq 'Distribution')
         }
         [ordered]@{ cab = $cab; cabSha256 = (Get-FileHash $cab -Algorithm SHA256).Hash; variant = $Variant;
             version = $Version.ToString(); configuration = $Configuration; commit = $commit; files = @($files)
+            driverBuild = $DriverBuild; wdkKit = $kit; infVerifH = 'succeeded'
         } | ConvertTo-Json -Depth 4 | Set-Content ([IO.Path]::ChangeExtension($cab, '.json')) -Encoding utf8
         Write-Host "Unsigned attestation CAB of Distribution drivers for external signing: $work/$cab"
     }

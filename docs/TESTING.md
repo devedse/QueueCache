@@ -123,18 +123,31 @@ with `QueueCacheLabControls=1` and Lab with `0` must both fail. Synthetic PE fil
 exercise missing and contradictory capability markers. Synthetic packages and CAB
 manifests exercise missing, wrong and mixed variants.
 
-`build/Test-ProductionPackage.ps1` (stabilization R13; Windows PowerShell 5.1 and PowerShell 7,
-also on Linux: `pwsh -File build/Test-ProductionPackage.ps1`) checks the installer's platform
-directives and production refusals as text, and that `Install-Driver.ps1` decides the package
-and the platform before anything else and the production checks before the registration
-backup. It runs setup's own checks on synthetic Windows versions, editions and machines,
-package records, PE images (the Authenticode digest against an independent computation,
-signed, padded and altered images), catalogs and signatures, and in PowerShell 7 the
-production assembly's checks on synthetic submissions, returned drivers and application
-packages, and `Test-PackageLayout.ps1` on production packages and license notices. Each of 28
-mutations of those checks made it fail. `build/Test-SetupNative.ps1` also reads this machine's
-Windows version, edition and native machine as setup does, compares them with the registry,
-and reads a real signature (the .NET host's) as the production check does.
+Run `pwsh -File build/Test-ProductionPackage.ps1` on Linux or Windows for R13/R13a.
+It checks platform refusals and setup ordering, PE identity against an independent
+digest, signed and padded images, modified inputs, synthetic submissions and
+returns, application provenance, license notices and missing build evidence.
+With a simulated controller it requires four separate trust results per driver
+and rejects a failure or wrong publisher on any one, even when the certificate
+table and digest bytes are present. Check malformed replies, mismatched paths,
+a changed leaf, missing chains and unapproved roots.
+
+On Windows, `build/Test-Packaging.ps1` passes the published `-Controller` to
+the test in Windows PowerShell 5.1 and PowerShell 7. Both exercise Windows
+rejections of unsigned and fake-signed images, digest-only catalog data,
+explicit members of that catalog and ordinary code signing. Assembly tests need
+PowerShell 7. `build/Test-SetupNative.ps1` separately checks platform queries.
+
+For the actual publisher return, require the [handoff checks](DEVELOPMENT.md#production-packages-and-the-publisher-handoff)
+at assembly and installation. Inspect all eight signer records, including the
+SHA-256 tags for each supplied CAT's SYS and INF. On disposable copies check
+an edited INF, swapped catalog, damaged embedded signature with an unchanged
+image digest, and a catalog-only SYS. Exercise the trust checks directly so
+earlier checksum failures cannot mask them. Require refusal on Windows trust
+errors, including expiry without a valid timestamp, revocation or unavailable
+revocation evidence. Keep untested cases open. Record compiler and static
+analysis results separately from InfVerif and verify the actual loaded hashes.
+
 For each native driver, `build/Build-DriverPackages.ps1` checks the version, the build
 variant against both the version resource and the compiled `.qcbuild` marker,
 native x64 PE headers and CodeView GUID/age against the PDB,
@@ -143,8 +156,9 @@ with Inf2Cat for Windows 11 x64 24H2 and 25H2. Debug and Release CI build both L
 and [Distribution](DEVELOPMENT.md#lab-and-distribution-builds). Only Release makes
 the separate unsigned CAB. CI extracts it with 7-Zip and checks its manifest, both
 drivers' variants and the SHA-256 hashes of all eight files against their validated
-inputs. It checks that swapping PDBs fails and that setup finds each driver and INF
-in Inf2Cat's catalog and rejects the other driver. Lab signing
+inputs. It checks that swapping PDBs fails and looks up each driver and INF in
+the unsigned Inf2Cat catalog by member tag, rejecting the other driver.
+This structural check cannot establish publisher trust. Lab signing
 checks, on SignTool's real output, that each signed driver is its unsigned binary plus a
 signature (the rule production assembly applies to Microsoft's) and that the regenerated RAM
 disk catalog lists the signed driver and its INF. See the

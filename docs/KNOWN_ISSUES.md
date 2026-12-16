@@ -22,7 +22,7 @@ still to do. Open items link to their details.
 | [Write ordering on C:](https://github.com/devedse/QueueCache/issues/32) | ❌ | Qualification tests done; all seven ordered C: cut kinds have passed; the scope decision is open. Bounded live correctness passed on 0.4.897.1 to 0.4.909.1. The cost comparison found that a TRIM waiting behind a large save-point backlog held C: for 262 s (fixed in plan 216, validated), then that an explicit cache flush behind the same backlog held every C: request for 386 s; plan 217 lets that flush wait without holding other requests (validated on 0.4.909.1). The fresh cost comparison then passed: normal use 1.3% slower, memory pressure no slower, longest pause 0.32 s. Power cuts with ordering on (0.4.910.1/0.4.912.1): 6 of 7 passed with NTFS clean and untouched files exact; the page-file growth cut was not made in five attempts, because Windows did not grow the page file while the slowed write-out was behind. Plans 219/220 (0.4.917.1) let page-file growth and its first writes proceed without holding C:; then the growth cut and the page-file cut passed and the cost comparison passed again (normal use and pressure no slower, longest pause 0.56 s). The same early-churn cut with ordering off damaged NTFS on C:. Plans 221–224 let a copy and a shadow copy (restore points, backups, `chkdsk /scan`) go ahead without holding C: behind the backlog (before, a shadow copy failed after about 6 minutes with C: held); `chkdsk /f`, defragmentation and a restart still wait for it ([probes](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash)). The release regression passed on 0.4.912.1, 0.4.917.1 and the final build 0.4.923.1. The [final off-versus-on comparison](PERFORMANCE.md#c-ordering-final-32) found CrystalDiskMark writes 27% to 98% lower and flushed data taking 7× to 57× as long to reach the disk. Earlier coverage failures are retained. The app offers it only with a matching V28 driver. |
 | [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
 | [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | File-object lifetime and unflagged splits remain open. The 0.4.947.1 VM sample had zero reference misses. Plan 234 separates dispatch from actual paging write admission and records settlement timeouts. |
-| [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | Production signing not done; the publisher's packaging path for Microsoft-signed drivers is ready (stabilization R13) |
+| [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | Production signing and qualification of the returned package remain open (R13a) |
 | [Raw disk reads and writes bypass the cache](#raw-disk-reads-and-writes-bypass-the-cache-by-design) | ❌ | By design |
 | [Strict: scattered writes run at the disk's speed](#strict-scattered-writes-run-at-the-disks-speed-by-design) | ❌ | By design since 0.4.825.1 ([#16](https://github.com/devedse/QueueCache/issues/16): a flush no longer stops writing for minutes) |
 | [Low-priority programs read cached data up to 30% slower](#low-priority-programs-read-cached-data-slower-performance) | ❌ | Not planned (Windows scheduling) |
@@ -1842,10 +1842,12 @@ includes (C: caching, write ordering, the RAM disk), the observation IOCTLs' acc
 signing route and Windows Server, service names and installer signing
 ([open decisions](DEVELOPMENT.md#maintainer-decisions-before-a-production-release)).
 
-On the host, `build/Test-ProductionPackage.ps1` ran on Linux in PowerShell 7.6 (each of 28
-mutations of the checks made it fail); its Windows PowerShell 5.1 run,
-`Test-SetupNative.ps1`'s reading of real Windows versions and signatures, and the checks on
-real SignTool and Inf2Cat output in lab signing and the CAB check run first in Windows CI.
+**R13a.** Digest bytes in an arbitrary file could pass the old catalog check,
+and a catalog signature could mask a bad embedded signature. Assembly and
+setup now use Windows driver policy for each SYS and CAT signature and each
+explicit SYS and INF membership. They check the verified signer's chain and
+driver usages. The [packaging tests](TESTING.md#1-host-tests) cover synthetic
+refusals. Production use remains blocked pending the actual publisher return.
 
 On the VM, Windows 11 build 10.0.28000: the 0.4.947.1 lab installer, compiled by CI with the
 new directives, installed with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
@@ -1853,9 +1855,12 @@ new directives, installed with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 native machine 0x8664, product type 1; lab package"), and both loaded drivers match the
 package's hashes and record the Lab variant.
 
-Windows CI passes these checks, including Sign-Lab's and `Test-DriverCab.ps1`'s signed-digest
-and catalog checks on real SignTool and Inf2Cat output, and `Test-Packaging.ps1` under Windows
-PowerShell 5.1 and PowerShell 7.
+On Windows 11 build 28000, the R13a controller verified an existing
+Microsoft-signed storage driver's embedded signature, its catalog, and both
+the SYS and INF against that catalog. Checking a different driver against
+the catalog failed. Requesting an embedded signature for the catalog-only
+INF failed too. This exercised the Windows trust calls and signer data on a
+fixture. The QueueCache production package still needs its own qualification.
 
 **Verification gap:**
 

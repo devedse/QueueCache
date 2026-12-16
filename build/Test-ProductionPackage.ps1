@@ -7,6 +7,7 @@
 # build/Test-PackageLayout.ps1 run on synthetic submissions, returned drivers, application packages and
 # packages. build/Test-Packaging.ps1 runs this in Windows PowerShell 5.1 and PowerShell 7; it also runs on
 # Linux (pwsh -File build/Test-ProductionPackage.ps1). Never builds, signs or installs anything.
+param([string]$Controller)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 function Read-Text([string]$Path)
@@ -92,7 +93,7 @@ for ($index = 1; $index -lt $order.Count; $index++)
 }
 Assert-That (@([regex]::Matches($main, 'TestSigningActive')).Count -eq 1 -and @([regex]::Matches($main, 'Import-Certificate')).Count -eq 2 -and
     @([regex]::Matches($main, 'Assert-ProductionDrivers')).Count -eq 1) 'Install-Driver.ps1 checks test signing once (lab), imports only in the lab block and runs the production checks once'
-Assert-That ($main -match "(?s)if \(\`$signing -ceq 'lab'\)\n    \{\n        \`$signature = Get-AuthenticodeSignature -LiteralPath \`$source\n.*?\n    \}\n    else\n    \{\n[^\n]*\n        Assert-ProductionDrivers \`$package\n") 'Production packages take the production checks instead of the lab thumbprint'
+Assert-That ($main -match "(?s)if \(\`$signing -ceq 'lab'\)\n    \{\n        \`$signature = Get-AuthenticodeSignature -LiteralPath \`$source\n.*?\n    \}\n    else\n    \{\n[^\n]*\n        Assert-ProductionDrivers \`$package \| Out-Null\n") 'Production packages take the production checks instead of the lab thumbprint'
 
 # --- Setup's checks, for real.
 . "$PSScriptRoot/SetupChecks.ps1"
@@ -281,32 +282,52 @@ try
         Assert-Rejected { Get-PeLayout ([byte[]]$bytes) } 'Not a well-formed PE image.' 'A malformed image'
     }
 
-    # Catalog membership: the digest of the driver image (signed or not) and of the INF, SHA-256 or SHA-1.
+    # R13a: noise containing correct digests used to count as a catalog.
     $inf = Write-TestFile 'driver.inf' ([Text.Encoding]::ASCII.GetBytes("[Version]`r`nSignature=`"`$WINDOWS NT`$`"`r`n"))
     $noise = [byte[]]::new(97)
     [Random]::new(7).NextBytes($noise)
     $sha256 = New-DigestAlgorithm 'SHA256'
-    $sha1 = New-DigestAlgorithm 'SHA1'
-    $catalog = [byte[]]($noise + (Get-PeImageDigest $unsigned) + $noise + $sha256.ComputeHash([IO.File]::ReadAllBytes($inf)) + $noise)
-    $olderCatalog = [byte[]]($noise + (Get-PeImageDigest $unsigned 'SHA1') + $noise + $sha1.ComputeHash([IO.File]::ReadAllBytes($inf)))
-    Assert-That ((Test-CatalogLists $catalog $files['signed.sys']) -and (Test-CatalogLists $catalog $files['unsigned.sys']) -and (Test-CatalogLists $catalog $inf)) 'A catalog lists the driver, signed or not, and its INF'
-    Assert-That ((Test-CatalogLists $olderCatalog $files['signed.sys']) -and (Test-CatalogLists $olderCatalog $inf)) 'An older catalog lists them by SHA-1'
-    Assert-That (-not (Test-CatalogLists $catalog $files['other-signed.sys']) -and -not (Test-CatalogLists ([byte[]]($noise + $noise)) $inf)) 'A catalog does not list another driver or a missing INF'
-    $inf2 = Write-TestFile 'changed.inf' ([Text.Encoding]::ASCII.GetBytes("[Version]`r`nSignature=`"`$WINDOWS NT`$`"`r`n; changed`r`n"))
-    Assert-That (-not (Test-CatalogLists $catalog $inf2)) 'A catalog does not list a changed INF'
+    $catalog = Write-TestFile 'fake.cat' ([byte[]]($noise + (Get-PeImageDigest $unsigned) + $noise + $sha256.ComputeHash([IO.File]::ReadAllBytes($inf)) + $noise))
+    $sha256.Dispose()
+    if ($Controller)
+    {
+        # Run against the actual Windows provider. A missing command or broken
+        # P/Invoke must not count as a trust rejection.
+        function Assert-WindowsRejection([string[]]$Arguments)
+        {
+            $ErrorActionPreference = 'Continue'
+            $reply = & $Controller --verify-driver-signature @Arguments 2>&1
+            Assert-That ($LASTEXITCODE -eq 1 -and ($reply -join ' ') -match 'Driver trust failed for .*0x[0-9A-F]{8}') "Expected Windows trust rejection of $Arguments, got $reply"
+        }
+        Assert-WindowsRejection @($files['unsigned.sys'])
+        Assert-WindowsRejection @($files['signed.sys'])
+        Assert-WindowsRejection @($catalog)
+        Assert-WindowsRejection @($inf, $catalog)
+        Assert-That (-not (Test-BuildCatalogMember $catalog $inf)) 'Digest noise is not an Inf2Cat catalog'
+        # A real Microsoft code signature must fail driver policy or the driver EKU check.
+        $dotnet = @(Get-Command dotnet -CommandType Application)[0].Source
+        Assert-WindowsRejection @($dotnet, $catalog)
+        $codeSigner = $null
+        try { $codeSigner = Get-SignatureFacts $Controller $dotnet }
+        catch { Assert-WindowsRejection @($dotnet) }
+        if ($codeSigner)
+        {
+            Assert-That ((Get-SignatureRefusal 'dotnet' $codeSigner) -like "dotnet is signed by *not with Microsoft's Windows hardware driver signature*") 'Refuse an ordinary Microsoft code signature'
+        }
+    }
 
     # Signatures: what Windows reports is replaced here; the rest is setup's own decision.
     $microsoftRoot = '3B1EFD3A66EA28B16697394703A72CA340A05BD5'
     function New-Facts([string]$Status = 'Valid', [string[]]$Usages = @('1.3.6.1.5.5.7.3.3', '1.3.6.1.4.1.311.10.3.5.1', '1.3.6.1.4.1.311.10.3.5'),
-        [bool]$Built = $true, [string[]]$Chain = @('LEAF', 'INTERMEDIATE', $microsoftRoot))
+        [string[]]$Chain = @('LEAF', 'INTERMEDIATE', $microsoftRoot))
     {
         return [pscustomobject]@{ Status = $Status; Subject = 'CN=Microsoft Windows Hardware Compatibility Publisher'; Thumbprint = 'LEAF'
-            Usages = $Usages; ChainBuilt = $Built; Chain = $Chain }
+            Usages = $Usages; Chain = $Chain }
     }
     Assert-That ($null -eq (Get-SignatureRefusal 'x.sys' (New-Facts))) 'Attestation signing is accepted'
     Assert-That ($null -eq (Get-SignatureRefusal 'x.sys' (New-Facts -Usages '1.3.6.1.4.1.311.10.3.5'))) 'HLK dashboard signing is accepted'
     Assert-That ($null -eq (Get-SignatureRefusal 'x.sys' (New-Facts -Chain @('LEAF', $microsoftRoot.ToLowerInvariant())))) 'Thumbprints compare in any case'
-    foreach ($status in 'NotTrusted', 'NotSigned', 'HashMismatch', 'UnknownError', 'Incompatible', '')
+    foreach ($status in 'NotTrusted', 'NotSigned', 'HashMismatch', 'UnknownError', 'Incompatible', 'Expired', 'Revoked', 'RevocationUnknown', '')
     {
         Assert-Rejected { throw (Get-SignatureRefusal 'x.sys' (New-Facts -Status $status)) } 'x.sys is not validly signed on this PC*' "Signature status '$status'"
     }
@@ -314,30 +335,45 @@ try
     {
         Assert-Rejected { throw (Get-SignatureRefusal 'x.sys' (New-Facts -Usages $usages)) } "x.sys is signed by *not with Microsoft's Windows hardware driver signature*" "Key usages $($usages -join ',')"
     }
-    Assert-Rejected { throw (Get-SignatureRefusal 'x.sys' (New-Facts -Built $false)) } '*does not chain to Microsoft Root Certificate Authority 2010*' 'A chain Windows could not build'
+    Assert-Rejected { throw (Get-SignatureRefusal 'x.sys' (New-Facts -Chain @('OTHER LEAF', $microsoftRoot))) } '*does not chain to Microsoft Root Certificate Authority 2010*' 'Signer differs from the verified chain'
     Assert-Rejected { throw (Get-SignatureRefusal 'x.sys' (New-Facts -Chain @('LEAF', 'OTHER ROOT'))) } '*does not chain to Microsoft Root Certificate Authority 2010*' 'Another root'
     Assert-Rejected { throw (Get-SignatureRefusal 'x.sys' (New-Facts -Chain @())) } '*does not chain to Microsoft Root Certificate Authority 2010*' 'No chain'
 
-    # Get-SignatureFacts reads a real certificate (one carrying the attestation key usage; self-signed, so no
-    # trusted chain) from what Get-AuthenticodeSignature returns, replaced here.
-    $key = [Security.Cryptography.ECDsa]::Create()
-    $request = New-Object Security.Cryptography.X509Certificates.CertificateRequest('CN=QueueCache test signer', $key, [Security.Cryptography.HashAlgorithmName]::SHA256)
-    $oids = New-Object Security.Cryptography.OidCollection
-    $null = $oids.Add((New-Object Security.Cryptography.Oid '1.3.6.1.4.1.311.10.3.5.1'))
-    $request.CertificateExtensions.Add((New-Object Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($oids, $false)))
-    $certificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
-    $script:authenticode = [pscustomobject]@{ Status = 'Valid'; SignerCertificate = $certificate }
-    function Get-AuthenticodeSignature([string]$LiteralPath)
+    # Exercise the actual controller invocation and JSON boundary with a test command.
+    $readFacts = ${function:Get-SignatureFacts}
+    $calls = [Collections.Generic.List[string]]::new()
+    $failure = ''
+    $refused = ''
+    function Invoke-TestVerifier([string]$Command, [string]$Path, [string]$Catalog)
     {
-        return $script:authenticode
+        if ($Command -cne '--verify-driver-signature') { throw "Wrong command $Command" }
+        $file = Split-Path $Path -Leaf
+        $key = $file
+        if ($Catalog)
+        {
+            if ($Catalog -cne [IO.Path]::ChangeExtension($Path, '.cat')) { throw 'Wrong catalog path' }
+            $key += '/member'
+        }
+        $calls.Add($key)
+        $script:LASTEXITCODE = 0
+        if ($failure -eq 'empty') { return }
+        if ($failure -eq 'exit' -or $key -eq $failure) { $script:LASTEXITCODE = 1 }
+        $facts = New-Facts
+        if ($key -eq $refused) { $facts.Usages = @('1.3.6.1.5.5.7.3.3') }
+        $facts | Add-Member NoteProperty Path $Path
+        $facts | Add-Member NoteProperty Catalog $Catalog
+        $facts | Add-Member NoteProperty MemberTag $(if ($Catalog) { 'A' * 64 })
+        $facts | Add-Member NoteProperty VerifiedAsOfUtc '2026-01-01T00:00:00Z'
+        if ($failure -eq 'path') { $facts.Path = 'other.sys' }
+        if ($failure -eq 'catalog') { $facts.Catalog = 'other.cat' }
+        if ($failure -eq 'tag') { $facts.MemberTag = $null }
+        return $facts | ConvertTo-Json -Compress
     }
-    $facts = Get-SignatureFacts $files['signed.sys']
-    Assert-That ($facts.Status -ceq 'Valid' -and $facts.Subject -ceq 'CN=QueueCache test signer' -and $facts.Thumbprint -ceq $certificate.Thumbprint -and
-        @($facts.Usages) -contains '1.3.6.1.4.1.311.10.3.5.1' -and -not $facts.ChainBuilt -and @($facts.Chain)[0] -ceq $certificate.Thumbprint) 'Signature facts from a certificate'
-    Assert-Rejected { throw (Get-SignatureRefusal 'signed.sys' $facts) } '*does not chain to Microsoft Root Certificate Authority 2010*' 'A self-signed certificate with the attestation usage'
-    $script:authenticode = [pscustomobject]@{ Status = 'NotSigned'; SignerCertificate = $null }
-    $facts = Get-SignatureFacts $files['unsigned.sys']
-    Assert-That ($facts.Status -ceq 'NotSigned' -and -not @($facts.Usages).Count -and -not @($facts.Chain).Count -and -not $facts.ChainBuilt) 'Signature facts without a signature'
+    foreach ($failure in 'empty', 'exit', 'path', 'catalog', 'tag')
+    {
+        Assert-Rejected { Get-SignatureFacts Invoke-TestVerifier $inf ([IO.Path]::ChangeExtension($inf, '.cat')) } '*driver verification*' "Invalid verifier answer: $failure"
+    }
+    $failure = ''
 
     # The production checks on a synthetic package, with Windows' answers replaced.
     function New-TestDriverSet([string]$Package)
@@ -358,34 +394,33 @@ try
     }
     $package = Join-Path $scratch 'production'
     New-TestDriverSet $package
-    $script:refused = ''
-    function Get-SignatureFacts([string]$Path)
+    function Get-SignatureFacts([string]$Controller, [string]$Path, [string]$Catalog)
     {
-        if ($script:refused -and $Path -like "*$script:refused") { return New-Facts -Usages '1.3.6.1.5.5.7.3.3' }
-        return New-Facts
+        if ($Controller -cne (Join-Path $package 'controller/qcache.exe')) { throw 'Wrong controller' }
+        & $readFacts Invoke-TestVerifier $Path $Catalog
     }
-    Assert-ProductionDrivers $package
-    foreach ($file in 'qcachelab.sys', 'qcachelab.cat', 'qcramdisk.sys', 'qcramdisk.cat')
+    $calls.Clear()
+    $records = @(Assert-ProductionDrivers $package)
+    $expected = @('qcachelab.sys', 'qcachelab.cat', 'qcachelab.sys/member', 'qcachelab.inf/member',
+        'qcramdisk.sys', 'qcramdisk.cat', 'qcramdisk.sys/member', 'qcramdisk.inf/member')
+    Assert-That (($calls -join ',') -ceq ($expected -join ',') -and $records.Count -eq 8 -and
+        $records[7].catalog -ceq 'ramdisk/qcramdisk.cat' -and $records[7].memberTag -ceq ('A' * 64)) 'Four independent trust decisions and records per driver'
+    foreach ($key in $expected)
     {
-        $script:refused = $file
-        Assert-Rejected { Assert-ProductionDrivers $package } "$file is signed by *not with Microsoft's*" "A production $file with a lab signature"
+        $refused = $key
+        Assert-Rejected { Assert-ProductionDrivers $package } "*is signed by *not with Microsoft's*" "Wrong publisher on $key"
+        $refused = ''
+        $failure = $key
+        Assert-Rejected { Assert-ProductionDrivers $package } 'Windows driver verification failed*' "Trust failure on $key despite digest bytes and certificate table"
+        $failure = ''
     }
-    $script:refused = ''
-    $catalog = Join-Path $package 'ramdisk/qcramdisk.cat'
-    $kept = [IO.File]::ReadAllBytes($catalog)
-    [IO.File]::WriteAllBytes($catalog, [byte[]]($noise + $noise))
-    Assert-Rejected { Assert-ProductionDrivers $package } 'qcramdisk.cat does not list qcramdisk.sys*' 'A catalog of other files'
-    [IO.File]::WriteAllBytes($catalog, $kept)
-    Add-Content -LiteralPath (Join-Path $package 'driver/qcachelab.inf') -Value '; edited'
-    Assert-Rejected { Assert-ProductionDrivers $package } 'qcachelab.cat does not list qcachelab.inf*' 'An edited INF'
-    New-TestDriverSet $package
     [IO.File]::WriteAllBytes((Join-Path $package 'driver/qcachelab.sys'), (New-TestImage 11))
     Assert-Rejected { Assert-ProductionDrivers $package } 'qcachelab.sys has no embedded signature.' 'A production driver without an embedded signature'
     New-TestDriverSet $package
     Remove-Item -LiteralPath (Join-Path $package 'ramdisk/qcramdisk.inf')
     Assert-Rejected { Assert-ProductionDrivers $package } '*has no ramdisk\qcramdisk.inf.' 'A production package without its INF'
     New-TestDriverSet $package
-    Assert-ProductionDrivers $package
+    Assert-ProductionDrivers $package | Out-Null
 
     # --- Production assembly (PowerShell 7, as build/Assemble-ProductionPackage.ps1 requires).
     $workflow = Read-Text '.github/workflows/githubactionsbuilds.yml'
@@ -589,6 +624,13 @@ try
             $productionMetadata.version -ceq '0.4.1.1' -and $productionMetadata.commit -ceq $commit -and $productionMetadata.configuration -ceq 'Release' -and
             $productionMetadata.wdkSdkPackage -ceq '10.0.28000.3231' -and $productionMetadata.submissionCabSha256 -ceq $manifest.cabSha256 -and
             -not $productionMetadata.Contains('labWriteCache')) 'Production build-info.json'
+        Assert-That ($productionMetadata.driverBuild.compilerResult -ceq 'notRecorded' -and
+            $productionMetadata.driverBuild.staticAnalysisResult -ceq 'notRecorded' -and $null -eq $productionMetadata.driverBuild.compilerVersion) 'No invented compiler or analysis evidence'
+        Set-Manifest @{ driverBuild = @{ compiler = 'MSVC'; compilerResult = 'succeeded'; msbuildVersion = '18.0' }; infVerifH = 'succeeded' }
+        $reported = (New-ProductionMetadata (Read-SubmissionManifest $cab) $applicationMetadata).driverBuild
+        Assert-That ($reported.compilerResult -ceq 'succeeded' -and $reported.msbuildVersion -ceq '18.0' -and
+            $reported.infVerifH -ceq 'succeeded' -and $reported.staticAnalysisResult -ceq 'notRecorded') 'Build and INF checks are separate from static analysis'
+        Set-Manifest
         Assert-That ((Get-PackageSigning ([pscustomobject]$productionMetadata)) -ceq 'production') 'Setup takes the production package for production'
 
         # The production package: returned files unchanged, submitted symbols, notices from this tree. Its

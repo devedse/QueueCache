@@ -12,12 +12,12 @@ if ($setupChecksErrors.Count)
 $setupChecksDefinitions = @($setupChecksAst.FindAll({ param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @(
                 'Get-PlatformRefusal', 'Get-PackageSigning', 'Get-DriverVersionInfo', 'Assert-PackageDrivers', 'Get-PeLayout',
-                'New-DigestAlgorithm', 'Get-PeImageDigest', 'Test-CatalogLists', 'Get-SignatureFacts', 'Get-SignatureRefusal',
+                'New-DigestAlgorithm', 'Get-PeImageDigest', 'Get-SignatureFacts', 'Get-SignatureRefusal',
                 'Assert-ProductionDrivers')
         }, $false))
-if ($setupChecksDefinitions.Count -ne 11)
+if ($setupChecksDefinitions.Count -ne 10)
 {
-    throw "packaging/Install-Driver.ps1 must define each package check once; found $($setupChecksDefinitions.Count) of 11."
+    throw "packaging/Install-Driver.ps1 must define each package check once; found $($setupChecksDefinitions.Count) of 10."
 }
 foreach ($setupChecksDefinition in $setupChecksDefinitions)
 {
@@ -51,5 +51,50 @@ function Assert-SignedImage([string]$Submitted, [string]$Signed)
     if ($digest -cne [BitConverter]::ToString((Get-PeImageDigest $original)) -and $digest -cne [BitConverter]::ToString((Get-PeImageDigest $padded)))
     {
         throw "$Signed is not $Submitted with a signature added: its code, data or headers differ."
+    }
+}
+
+# Only for the unsigned CAB and Lab build checks. Look up an actual Inf2Cat
+# member by its reference tag. This does not authenticate the catalog.
+function Test-BuildCatalogMember([string]$Catalog, [string]$Path)
+{
+    if (-not ('QueueCacheBuildCatalog' -as [type]))
+    {
+        $name = [Reflection.AssemblyName]::new('QueueCacheBuildCatalog')
+        $assembly = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name, 'Run')
+        $type = $assembly.DefineDynamicModule($name.Name).DefineType($name.Name, 'Public, Abstract, Sealed')
+        $declare = {
+            param([string]$Function, [type]$Result, [type[]]$Parameters)
+            $method = $type.DefinePInvokeMethod($Function, 'wintrust.dll', 'Public, Static, PinvokeImpl', 'Standard',
+                $Result, $Parameters, 'Winapi', 'Unicode')
+            $method.SetImplementationFlags('PreserveSig')
+        }
+        & $declare 'CryptCATOpen' ([IntPtr]) @([string], [uint32], [IntPtr], [uint32], [uint32])
+        & $declare 'CryptCATGetMemberInfo' ([IntPtr]) @([IntPtr], [string])
+        & $declare 'CryptCATClose' ([bool]) @([IntPtr])
+        $null = $type.CreateType()
+    }
+    # CRYPTCAT_OPEN_EXISTING. Never create or register a catalog.
+    $handle = [QueueCacheBuildCatalog]::CryptCATOpen($Catalog, 4, [IntPtr]::Zero, 0, 0)
+    if ($handle -eq [IntPtr]::new(-1) -or $handle -eq [IntPtr]::Zero) { return $false }
+    try
+    {
+        foreach ($algorithm in 'SHA256', 'SHA1')
+        {
+            if ($Path -like '*.sys')
+            {
+                $tag = [BitConverter]::ToString((Get-PeImageDigest ([IO.File]::ReadAllBytes($Path)) $algorithm)).Replace('-', '')
+            }
+            else
+            {
+                $tag = (Get-FileHash -LiteralPath $Path -Algorithm $algorithm).Hash
+            }
+            if ([QueueCacheBuildCatalog]::CryptCATGetMemberInfo($handle, $tag) -ne [IntPtr]::Zero) { return $true }
+        }
+        return $false
+    }
+    finally
+    {
+        $null = [QueueCacheBuildCatalog]::CryptCATClose($handle)
     }
 }

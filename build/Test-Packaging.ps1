@@ -118,10 +118,13 @@ if ($LASTEXITCODE)
 & "$PSScriptRoot/Test-BuildVariant.ps1"
 # Platform scope, setup's production trust path and production packaging (stabilization R13). Setup's checks run
 # in Windows PowerShell 5.1 as setup runs them; the assembly's checks need PowerShell 7.
-& "$env:windir/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/Test-ProductionPackage.ps1"
+$controller = Get-ChildItem "$root/artifacts/packages/*/controller/qcache.exe" -File |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1 -ExpandProperty FullName
+if (-not $controller) { throw 'Build the controller before testing Windows signature verification.' }
+& "$env:windir/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/Test-ProductionPackage.ps1" -Controller $controller
 if ($LASTEXITCODE)
 {
     throw 'Windows PowerShell 5.1 production packaging checks failed.'
 }
-& "$PSScriptRoot/Test-ProductionPackage.ps1"
+& "$PSScriptRoot/Test-ProductionPackage.ps1" -Controller $controller
 Write-Host 'Packaging syntax/contract checks passed. No installer or updater executed.'

@@ -471,10 +471,13 @@ selects its trust path from the package's `signing`, never from the machine:
 | Certificates | `/TRUSTTESTCERTIFICATE` trusts the test certificate | None imported; `/TRUSTTESTCERTIFICATE` refused |
 
 A failed check in the script exits 41 before setup backs up or changes the registration.
-The production checks are functions of `packaging/Install-Driver.ps1`
-that the build scripts load through `build/SetupChecks.ps1`, so the assembly, lab signing,
-the CAB check and setup apply the same rules. If Microsoft moves driver signing to another
-root, the root list in `Get-SignatureRefusal` must change with it.
+Assembly and setup use the packaged controller's Windows driver trust checks
+(`DRIVER_ACTION_VERIFY`). Each SYS and CAT must pass as a file, then the exact
+SYS and INF must pass as SHA-256 members of the supplied CAT. Windows evaluates
+timestamps and revocation. Setup applies the EKU and root rules to the signer
+from each verified transaction. A root rollover requires publisher review and
+an explicit update to `Get-SignatureRefusal`. The unsigned CAB and Lab checks
+only look up catalog member tags and compare image identity.
 
 **Publisher procedure.** For one reviewed commit and version:
 
@@ -523,8 +526,10 @@ root, the root list in `Get-SignatureRefusal` must change with it.
    `QueueCache-<version>-x64-production.json` (commit, variant, signing, the submission CAB
    and its files, the returned files as received, each signer with its key usages and chain,
    the application package, toolchain versions, and the SHA-256 of the package, the installer
-   and every packaged file). The driver build's compiler, WDK and tool output are in that
-   Actions run's log. Archive the submission (CAB and manifest), the returned
+   and every packaged file). Check `driverBuild` against the submission manifest
+   and Actions log. Missing compiler versions are null and absent results are
+   `notRecorded`. InfVerif success gives no C++ static analysis result.
+   Archive the submission (CAB and manifest), the returned
    download and the build record separately.
 7. **Test the exact installer** on native x64 Windows 11 24H2 or later with Secure Boot and
    Memory Integrity on and test signing off: clean install, upgrade from the previous

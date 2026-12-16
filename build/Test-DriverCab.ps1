@@ -42,22 +42,21 @@ foreach ($name in 'qcachelab', 'qcramdisk')
 }
 if (@($manifest.files).Count -ne 8) { throw 'CAB manifest must list exactly the eight packaged files.' }
 & "$PSScriptRoot/Test-DriverVariant.ps1" -Variant Distribution -Driver "$unpacked/qcachelab/qcachelab.sys", "$unpacked/qcramdisk/qcramdisk.sys"
-# Stabilization R13: setup's catalog check (packaging/Install-Driver.ps1, Test-CatalogLists), on Inf2Cat's own
-# catalogs: each lists its driver's Authenticode digest and its INF's digest, and not the other driver.
+# Unsigned Inf2Cat output: structural membership only, never production trust.
 . "$PSScriptRoot/SetupChecks.ps1"
 foreach ($name in 'qcachelab', 'qcramdisk')
 {
-    $catalog = [IO.File]::ReadAllBytes("$unpacked/$name/$name.cat")
-    if (-not (Test-CatalogLists $catalog "$unpacked/$name/$name.sys") -or -not (Test-CatalogLists $catalog "$unpacked/$name/$name.inf"))
+    $catalog = "$unpacked/$name/$name.cat"
+    if (-not (Test-BuildCatalogMember $catalog "$unpacked/$name/$name.sys") -or -not (Test-BuildCatalogMember $catalog "$unpacked/$name/$name.inf"))
     {
-        throw "Setup's catalog check does not find $name.sys and $name.inf in $name.cat."
+        throw "The catalog check does not find $name.sys and $name.inf in $name.cat."
     }
 }
-if (Test-CatalogLists ([IO.File]::ReadAllBytes("$unpacked/qcachelab/qcachelab.cat")) "$unpacked/qcramdisk/qcramdisk.sys")
+if (Test-BuildCatalogMember "$unpacked/qcachelab/qcachelab.cat" "$unpacked/qcramdisk/qcramdisk.sys")
 {
-    throw "Setup's catalog check found the RAM disk driver in the volume filter's catalog."
+    throw "The catalog check found the RAM disk driver in the volume filter's catalog."
 }
-Write-Host 'Verified setup''s catalog check on both submission catalogs.'
+Write-Host 'Verified structural membership on both submission catalogs.'
 # Exercise the rejection path with two real, valid files from the same build
 # but different driver projects.
 try

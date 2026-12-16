@@ -4,6 +4,12 @@ using QueueCache.Cli;
 if (!OperatingSystem.IsWindows()) { Console.Error.WriteLine("QueueCache requires Windows."); return 1; }
 try
 {
+    if (args.Length is 2 or 3 && args[0] == "--verify-driver-signature")
+    {
+        var facts = DriverSignature.Verify(args[1], args.Length == 3 ? args[2] : null);
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(facts));
+        return 0;
+    }
     if (args.Length == 1 && args[0] == "--managed-service-host")
         return QueueCache.Operations.ManagedDisks.WindowsManagedBrokerService.Run();
     if (args.Length == 1 && args[0] == "--managed-service-install")

@@ -17,11 +17,11 @@ if ($ast.FindAll({ param($node) $node -is [Management.Automation.Language.Comman
 }
 $definitions = @($ast.FindAll({ param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('New-SetupNative', 'TestSigningActive', 'FlushVolume',
-                'Get-SetupDrive', 'Get-SetupVolumeId', 'Get-WindowsPlatform', 'Get-PlatformRefusal', 'Get-SignatureFacts', 'Get-SignatureRefusal')
+                'Get-SetupDrive', 'Get-SetupVolumeId', 'Get-WindowsPlatform', 'Get-PlatformRefusal')
         }, $false))
-if ($definitions.Count -ne 9)
+if ($definitions.Count -ne 7)
 {
-    throw 'Expected the installer''s native declarations, test-signing check, volume identity and flush, platform check and signature checks.'
+    throw 'Expected the installer''s native declarations, test-signing check, volume identity and flush, and platform check.'
 }
 foreach ($definition in $definitions)
 {
@@ -52,15 +52,7 @@ if (($null -eq (Get-PlatformRefusal $platform 'lab')) -ne $supported -or
 {
     throw "Unexpected platform decision for Windows $($platform.Version), product type $($productType): lab '$(Get-PlatformRefusal $platform 'lab')', production '$(Get-PlatformRefusal $platform 'production')'."
 }
-# A real signature (the .NET host, signed by Microsoft for code signing, not for drivers): its facts come from
-# Windows, and setup refuses it for a production driver.
-$signed = @(Get-Command dotnet -CommandType Application -ErrorAction Stop)[0].Source
-$facts = Get-SignatureFacts $signed
-if ($facts.Status -cne 'Valid' -or -not $facts.ChainBuilt -or @($facts.Chain).Count -lt 2 -or @($facts.Usages) -notcontains '1.3.6.1.5.5.7.3.3' -or
-    (Get-SignatureRefusal 'dotnet' $facts) -notlike "dotnet is signed by *not with Microsoft's Windows hardware driver signature*")
-{
-    throw "Unexpected signature facts for $($signed): $($facts | ConvertTo-Json -Compress)"
-}
+# The packaged controller now verifies signatures (Test-ProductionPackage.ps1).
 
 # R17: resolve a file on the system drive without opening or flushing a volume.
 $drive = Get-SetupDrive "$env:windir\System32\config\SYSTEM"

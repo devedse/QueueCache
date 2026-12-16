@@ -191,6 +191,13 @@ function New-ProductionMetadata($Manifest, $Application)
     return [ordered]@{ version = $Manifest.version; configuration = 'Release'; variant = 'Distribution'; signing = 'production'
         architecture = 'x64'; commit = $Manifest.commit; workingTreeDirty = $false; driverIncluded = $true; driverSigned = $true
         storageCorrectnessValidated = $false; dotnetSdk = $Application.dotnetSdk; wdkSdkPackage = $Application.wdkSdkPackage
+        # Do not infer native build or analysis results from the Lab applications,
+        # a successful INF check or the presence of a submission CAB.
+        driverBuild = [ordered]@{ msbuildVersion = $Manifest.driverBuild.msbuildVersion
+            compiler = $Manifest.driverBuild.compiler; compilerVersion = $Manifest.driverBuild.compilerVersion
+            compilerResult = $Manifest.driverBuild.compilerResult ?? 'notRecorded'
+            staticAnalysisResult = $Manifest.driverBuild.staticAnalysisResult ?? 'notRecorded'
+            wdkKit = $Manifest.wdkKit; infVerifH = $Manifest.infVerifH ?? 'notRecorded' }
         submissionCab = $Manifest.cab; submissionCabSha256 = $Manifest.cabSha256; createdUtc = [DateTime]::UtcNow.ToString('O')
     }
 }
@@ -316,16 +323,7 @@ try
     & "$PSScriptRoot/Test-PackageLayout.ps1" -PackageDirectory $stage -Variant Distribution
     # The installer's own checks, on this PC: the package as setup will see it.
     Assert-PackageDrivers $stage (Get-Content -LiteralPath (Join-Path $stage 'build-info.json') -Raw | ConvertFrom-Json)
-    Assert-ProductionDrivers $stage
-    $signatures = foreach ($driver in @(@('driver', 'qcachelab'), @('ramdisk', 'qcramdisk')))
-    {
-        foreach ($extension in 'sys', 'cat')
-        {
-            $path = "$($driver[0])/$($driver[1]).$extension"
-            $facts = Get-SignatureFacts (Join-Path $stage $path)
-            [ordered]@{ path = $path; status = $facts.Status; signer = $facts.Subject; thumbprint = $facts.Thumbprint; usages = @($facts.Usages); chain = @($facts.Chain) }
-        }
-    }
+    $signatures = @(Assert-ProductionDrivers $stage)
     Write-Host 'Production checks passed: Microsoft driver signatures valid on this PC without test signing; catalogs list each driver and INF.'
     Get-ChildItem $stage -File -Recurse | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object FullName | ForEach-Object {
         '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, [IO.Path]::GetRelativePath($stage, $_.FullName)
@@ -346,6 +344,7 @@ try
         commit = $manifest.commit
         submission = [ordered]@{ cab = $manifest.cab; cabSha256 = $manifest.cabSha256; files = @($manifest.files) }
         returned = @(Get-FileRecords $returned)
+        driverBuild = $metadata.driverBuild
         signatures = @($signatures)
         application = [ordered]@{ package = $(if ($applicationArchive) { $applicationArchive.Name } else { Split-Path $ApplicationPackage -Leaf })
             sha256 = $(if ($applicationArchive) { (Get-FileHash -LiteralPath $applicationArchive.FullName -Algorithm SHA256).Hash } else { $null })

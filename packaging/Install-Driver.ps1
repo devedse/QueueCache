@@ -252,64 +252,27 @@ function Get-PeImageDigest([byte[]]$Image, [string]$Algorithm = 'SHA256')
         $digest.Dispose()
     }
 }
-# Whether a catalog lists a file as it is. A catalog holds each member's digest (SHA-256, or SHA-1 in an
-# older catalog): of its Authenticode image for a driver, of the whole file otherwise. The bytes are
-# compared as whole bytes; a digest does not occur in a catalog by chance.
-function Test-CatalogLists([byte[]]$Catalog, [string]$Path)
+# R13a: a missing/old controller or incomplete answer must never pass. No SDK or
+# compilation at install time. Omit the catalog only for the file's own signature.
+function Get-SignatureFacts([string]$Controller, [string]$Path, [string]$Catalog)
 {
-    $content = [IO.File]::ReadAllBytes($Path)
-    $listed = [BitConverter]::ToString($Catalog)
-    foreach ($algorithm in @('SHA256', 'SHA1'))
+    $Path = [IO.Path]::GetFullPath($Path)
+    if ($Catalog) { $Catalog = [IO.Path]::GetFullPath($Catalog) }
+    $arguments = @('--verify-driver-signature', $Path)
+    if ($Catalog) { $arguments += $Catalog }
+    $reply = & $Controller @arguments
+    if ($LASTEXITCODE -ne 0 -or $reply -isnot [string])
     {
-        if ($Path -like '*.sys')
-        {
-            $digest = Get-PeImageDigest $content $algorithm
-        }
-        else
-        {
-            $hash = New-DigestAlgorithm $algorithm
-            try { $digest = $hash.ComputeHash($content) } finally { $hash.Dispose() }
-        }
-        if ($listed.Contains([BitConverter]::ToString($digest)))
-        {
-            return $true
-        }
+        throw "Windows driver verification failed for $Path (catalog '$Catalog', exit $LASTEXITCODE)."
     }
-    return $false
-}
-# What Windows says about a file's signature on this PC: Get-AuthenticodeSignature's status and signer,
-# the signer's enhanced key usages, and its chain to a root this PC trusts (built with the certificates in
-# the signature; no revocation check, and an expired signer still counts, as for a timestamped driver).
-function Get-SignatureFacts([string]$Path)
-{
-    $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    $signer = $signature.SignerCertificate
-    $usages = @()
-    $chain = @()
-    $built = $false
-    if ($signer)
+    $facts = $reply | ConvertFrom-Json
+    if ($facts -isnot [pscustomobject] -or $facts.Path -cne $Path -or [string]$facts.Catalog -cne $Catalog -or
+        ($Catalog -and [string]$facts.MemberTag -cnotmatch '^[0-9A-F]{64}$') -or (-not $Catalog -and $facts.MemberTag) -or
+        -not $facts.VerifiedAsOfUtc)
     {
-        $usages = @($signer.Extensions | Where-Object { $_ -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] } |
-                ForEach-Object { $_.EnhancedKeyUsages } | ForEach-Object { $_.Value })
-        $certificates = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
-        # Without the signature's own certificates the chain comes from this PC's stores alone.
-        try { $certificates.Import($Path) } catch { $certificates.Clear() }
-        $builder = [Security.Cryptography.X509Certificates.X509Chain]::new()
-        try
-        {
-            $builder.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
-            $builder.ChainPolicy.VerificationFlags = [Security.Cryptography.X509Certificates.X509VerificationFlags]::IgnoreNotTimeValid
-            $builder.ChainPolicy.ExtraStore.AddRange($certificates)
-            $built = $builder.Build($signer)
-            $chain = @($builder.ChainElements | ForEach-Object { $_.Certificate.Thumbprint })
-        }
-        finally
-        {
-            $builder.Dispose()
-        }
+        throw "Invalid driver verification result for $Path (catalog '$Catalog')."
     }
-    return [pscustomobject]@{ Status = [string]$signature.Status; Subject = $(if ($signer) { $signer.Subject } else { '' })
-        Thumbprint = $(if ($signer) { $signer.Thumbprint } else { '' }); Usages = $usages; ChainBuilt = [bool]$built; Chain = $chain }
+    return $facts
 }
 # Stabilization R13: why a production file's signature is refused, or nothing. It must be valid on this
 # PC, issued for Windows hardware drivers (Microsoft's dashboard signing: 1.3.6.1.4.1.311.10.3.5 for
@@ -320,7 +283,7 @@ function Get-SignatureRefusal([string]$Name, $Facts)
 {
     $driverSigning = @('1.3.6.1.4.1.311.10.3.5', '1.3.6.1.4.1.311.10.3.5.1')
     $roots = @('3B1EFD3A66EA28B16697394703A72CA340A05BD5')
-    if ($Facts.Status -cne 'Valid')
+    if ($Facts.Status -isnot [string] -or $Facts.Status -cne 'Valid')
     {
         return "$Name is not validly signed on this PC (signature status $($Facts.Status)). A production package needs Microsoft's driver signature."
     }
@@ -329,47 +292,51 @@ function Get-SignatureRefusal([string]$Name, $Facts)
         return "$Name is signed by '$($Facts.Subject)', not with Microsoft's Windows hardware driver signature (its key usages: $(@($Facts.Usages) -join ', '))."
     }
     $chain = @($Facts.Chain)
-    if (-not $Facts.ChainBuilt -or -not $chain.Count -or $roots -notcontains $chain[$chain.Count - 1])
+    if ($chain.Count -lt 2 -or -not $Facts.Thumbprint -or $Facts.Thumbprint -ne $chain[0] -or $roots -notcontains $chain[$chain.Count - 1])
     {
         return "$Name's signature does not chain to Microsoft Root Certificate Authority 2010 on this PC (chain: $($chain -join ' > '))."
     }
     return $null
 }
-# Stabilization R13, production packages only: Windows must load these drivers without test signing, so
-# each SYS carries an embedded signature (the volume filter starts at boot, from System32\drivers) and it
-# and its CAT pass Get-SignatureRefusal, and each CAT lists its SYS and INF as they are. Nothing is
-# imported, trusted or changed.
+# R13a: verify both embedded signatures and both members independently. Keep the
+# inputs open read-only across the four transactions. Return their actual signers
+# for the assembly record, without querying signature information a second time.
 function Assert-ProductionDrivers([string]$Package)
 {
+    $verifier = Join-Path $Package 'controller/qcache.exe'
     foreach ($driver in @(@('driver', 'qcachelab'), @('ramdisk', 'qcramdisk')))
     {
         $base = Join-Path (Join-Path $Package $driver[0]) $driver[1]
-        foreach ($extension in @('sys', 'inf', 'cat'))
+        $locks = @()
+        try
         {
-            if (-not (Test-Path -LiteralPath "$base.$extension" -PathType Leaf))
+            foreach ($extension in @('sys', 'inf', 'cat'))
             {
-                throw "The production package has no $($driver[0])\$($driver[1]).$extension."
+                if (-not (Test-Path -LiteralPath "$base.$extension" -PathType Leaf))
+                {
+                    throw "The production package has no $($driver[0])\$($driver[1]).$extension."
+                }
+                $locks += [IO.File]::OpenRead("$base.$extension")
+            }
+            if (-not (Get-PeLayout ([IO.File]::ReadAllBytes("$base.sys"))).CertificateSize)
+            {
+                throw "$($driver[1]).sys has no embedded signature."
+            }
+            foreach ($check in @(@('sys', ''), @('cat', ''), @('sys', "$base.cat"), @('inf', "$base.cat")))
+            {
+                $path = "$base.$($check[0])"
+                $facts = Get-SignatureFacts $verifier $path $check[1]
+                $refusal = Get-SignatureRefusal (Split-Path $path -Leaf) $facts
+                if ($refusal) { throw $refusal }
+                [ordered]@{ path = "$($driver[0])/$($driver[1]).$($check[0])"; status = $facts.Status
+                    catalog = $(if ($check[1]) { "$($driver[0])/$($driver[1]).cat" }); memberTag = $facts.MemberTag
+                    signer = $facts.Subject; thumbprint = $facts.Thumbprint; usages = @($facts.Usages)
+                    chain = @($facts.Chain); verifiedAsOfUtc = $facts.VerifiedAsOfUtc }
             }
         }
-        if (-not (Get-PeLayout ([IO.File]::ReadAllBytes("$base.sys"))).CertificateSize)
+        finally
         {
-            throw "$($driver[1]).sys has no embedded signature."
-        }
-        foreach ($path in @("$base.sys", "$base.cat"))
-        {
-            $refusal = Get-SignatureRefusal (Split-Path $path -Leaf) (Get-SignatureFacts $path)
-            if ($refusal)
-            {
-                throw $refusal
-            }
-        }
-        $catalog = [IO.File]::ReadAllBytes("$base.cat")
-        foreach ($member in @("$base.sys", "$base.inf"))
-        {
-            if (-not (Test-CatalogLists $catalog $member))
-            {
-                throw "$($driver[1]).cat does not list $(Split-Path $member -Leaf) as this package has it."
-            }
+            foreach ($stream in $locks) { $stream.Dispose() }
         }
     }
 }
@@ -706,7 +673,7 @@ try
     else
     {
         # Stabilization R13: Microsoft's signatures, valid without test signing; no certificate is trusted.
-        Assert-ProductionDrivers $package
+        Assert-ProductionDrivers $package | Out-Null
         Write-Output 'Production drivers verified: Microsoft driver signatures, catalogs and chain.'
     }
     # Capture recovery data BEFORE changing the service or any registration.

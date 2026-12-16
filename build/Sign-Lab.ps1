@@ -43,16 +43,14 @@ $inf2cat = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/bin/10.0
 if ($LASTEXITCODE) { throw "RAM provider catalog generation failed: $LASTEXITCODE" }
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/ramdisk/qcramdisk.cat"
 if ($LASTEXITCODE) { throw "RAM provider catalog signing failed: $LASTEXITCODE" }
-# Stabilization R13: what build/Assemble-ProductionPackage.ps1 and setup require of Microsoft's signing, checked
-# here on real SignTool and Inf2Cat output: each signed driver is its unsigned binary plus an embedded
-# signature, and the regenerated catalog lists the signed RAM disk driver and its INF.
+# Check image identity and Inf2Cat membership only. The lab signer is untrusted.
 . "$PSScriptRoot/SetupChecks.ps1"
 foreach ($driver in 'driver/qcachelab.sys', 'ramdisk/qcramdisk.sys')
 {
     Assert-SignedImage -Submitted "$source/$driver" -Signed "$stage/$driver"
 }
-$catalog = [IO.File]::ReadAllBytes("$stage/ramdisk/qcramdisk.cat")
-if (-not (Test-CatalogLists $catalog "$stage/ramdisk/qcramdisk.sys") -or -not (Test-CatalogLists $catalog "$stage/ramdisk/qcramdisk.inf"))
+$catalog = "$stage/ramdisk/qcramdisk.cat"
+if (-not (Test-BuildCatalogMember $catalog "$stage/ramdisk/qcramdisk.sys") -or -not (Test-BuildCatalogMember $catalog "$stage/ramdisk/qcramdisk.inf"))
 {
     throw 'The RAM provider catalog does not list its signed driver and INF.'
 }

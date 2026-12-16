@@ -89,7 +89,11 @@ try
             "/bl:artifacts/ramdisk-$Variant-$Configuration.binlog")
         New-Item -ItemType Directory -Path "$stage/ramdisk" | Out-Null
         Copy-Item "artifacts/ramdisk/$Variant/$Configuration/qcramdisk.sys", "artifacts/ramdisk/$Variant/$Configuration/qcramdisk.pdb" "$stage/ramdisk"
-        & "$PSScriptRoot/Build-DriverPackages.ps1" -PackageDirectory $stage -Version $Version -Configuration $Configuration -Variant $Variant
+        # Both /t:Rebuild invocations succeeded. MSBuild's version is not cl.exe's
+        # version, and this build collects no separate C++ analysis report.
+        $driverBuild = [ordered]@{ msbuildVersion = (Get-Item -LiteralPath $msbuild).VersionInfo.ProductVersion
+            compiler = 'MSVC'; compilerVersion = $null; compilerResult = 'succeeded'; staticAnalysisResult = 'notRecorded' }
+        & "$PSScriptRoot/Build-DriverPackages.ps1" -PackageDirectory $stage -Version $Version -Configuration $Configuration -Variant $Variant -DriverBuild $driverBuild
     }
     if ($Variant -eq 'Distribution')
     {
