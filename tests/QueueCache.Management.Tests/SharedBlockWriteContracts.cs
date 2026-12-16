@@ -2,7 +2,7 @@ using QueueCache.Developer.Verification;
 using QueueCache.Management;
 using QueueCache.Operations;
 
-/// <summary>R2 (plans 228 and 233): the shared-block-writes plan, layouts, byte oracle and counter verdicts, on every host.</summary>
+/// <summary>R2 (plans 228 and 235): the shared-block-writes plan, layouts, byte oracle and counter verdicts, on every host.</summary>
 internal static class SharedBlockWriteContracts
 {
     public static void Run(Action<bool, string> check, Action<Action> reject)
@@ -20,12 +20,12 @@ internal static class SharedBlockWriteContracts
         var cases = VerificationPlan.Integrity(options);
         check(VerificationPlan.Suites.Contains(suite) &&
             cases.Select(c => c.Id).SequenceEqual(["shared-block-writes-v228-fast", "shared-block-writes-v228-strict", "shared-block-writes-v228-ordered-fast",
-                "shared-block-writes-v233-fast-admission"]) &&
+                "shared-block-writes-v235-fast-admission"]) &&
             cases.Select(c => c.Operation).SequenceEqual(["shared-block-writes-fast", "shared-block-writes-strict", "shared-block-writes-ordered-fast",
                 "shared-block-writes-fast-admission"]) &&
             cases.All(c => c.CacheEnabled is null && SharedBlockWritePlan.IsOperation(c.Operation)) &&
             cases.Select(c => SharedBlockWritePlan.ModeOf(c.Operation)).SequenceEqual(SharedBlockWritePlan.Modes),
-            "plan 233 appends isolated Fast admission to the three immutable plan 228 races");
+            "plan 235 appends warmed Fast admission to the three immutable plan 228 races");
         check(VerificationPlan.Integrity(options with { Suite = "cache-concurrency" }).Single().Id == "concurrent-neighbor-sectors" &&
             !new[] { "quick", "full", "policies", "cache-concurrency" }.Any(other =>
                 VerificationPlan.Integrity(options with { Suite = other }).Any(c => SharedBlockWritePlan.IsOperation(c.Operation))) &&
@@ -201,6 +201,13 @@ internal static class SharedBlockWriteContracts
             SharedBlockWritePlan.LayoutsFor(mode) is [{ Pattern: SharedBlockPattern.TrailingEdge }] &&
             !SharedBlockWritePlan.LargeWriteThrough(mode), "one fitting trailing-edge write with deferred draining and ordering off");
 
+        var layout = SharedBlockWritePlan.LayoutsFor(mode).Single();
+        var measured = ConcurrentCacheOracle.Pattern(SharedBlockWritePlan.Seed(mode, layout.Pattern, 0), 1, layout.LargeLength);
+        var warmup = SharedBlockWritePlan.AdmissionWarmup(measured);
+        check(warmup.Length == 262656 && measured.Length == warmup.Length &&
+            warmup.Zip(measured).All(pair => pair.First != pair.Second),
+            "the warm-up covers exactly the measured range and cannot mask a stale byte");
+
         const ulong budget = 256UL << 20;
         var start = new WriteCacheState(1 | 32 | 256 | 512 | 4096, 0, 1UL << 30, budget, budget, 0, 0,
             budget / 2, 0, 4096, 4096, 0, 0, 0, 0, 4096)
@@ -216,7 +223,16 @@ internal static class SharedBlockWriteContracts
             Attribution = totals, LowerSources = sources, LowerAllocationRetries = 1, CopyOffloadWrites = 2,
             FlushOrder = new(0, 0, 0, 0, 0, 0, 0, 0, 0), OrderedTrims = new(2, 2, 0, 0, 0, 0)
         };
+        SharedBlockWritePlan.ValidateAdmissionStart(start);
+        reject(() => SharedBlockWritePlan.ValidateAdmissionStart(start with { OccupiedSlots = 1 }));
+        reject(() => SharedBlockWritePlan.ValidateAdmissionStart(start with { DirtyBytes = 512 }));
+        reject(() => SharedBlockWritePlan.ValidateAdmissionStart(start with { InFlightBytes = 512 }));
         SharedBlockWritePlan.ValidateAdmission(start, diagnostics, end, diagnostics);
+        // VM .955 admitted an extra 4 KiB paging write despite flat lower attempts.
+        reject(() => SharedBlockWritePlan.ValidateAdmission(start, diagnostics, end with
+        {
+            AcceptedBytes = start.AcceptedBytes + 266752, DirtyBytes = 266752, OccupiedSlots = 66
+        }, diagnostics));
         // Change just one field, on either side: no missing group, increase or regression may look like zero.
         foreach (var changed in new[]
         {
@@ -244,6 +260,7 @@ internal static class SharedBlockWriteContracts
             end with { Options = new() }, end with { Instance = 8 }, end with { Generation = 4 }, end with { Errors = 1 },
             end with { AcceptedBytes = start.AcceptedBytes - 1 }, end with { AcceptedBytes = end.AcceptedBytes - 1 },
             end with { AcceptedBytes = end.AcceptedBytes + 1 }, end with { DirtyBytes = 0 }, end with { InFlightBytes = 512 },
+            end with { OccupiedSlots = 66 }, end with { DirtyBytes = 266752 },
             end with { DrainedBytes = 0 }, end with { LowerWrites = 1 }, end with { ThrottleWaits = 1 },
             end with { TrimRequests = 1 }, end with { ExtendedCountersAvailable = false }
         })

@@ -46,7 +46,7 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 234, "plan 234 separates paging dispatch, admission and settlement");
+        Check(VerificationPlan.Version == 235, "plan 235 warms the Fast admission handle before measurement");
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&
@@ -1781,7 +1781,7 @@ internal static class VerificationRunnerTests
                         state.RootElement.GetProperty("Expected").GetInt32() == 4 &&
                         state.RootElement.GetProperty("Collected").GetInt32() == 1 &&
                         manifest.RootElement.GetProperty("ExpectedCases")[0].GetString() == "shared-block-writes-v228-fast" &&
-                        manifest.RootElement.GetProperty("ExpectedCases")[3].GetString() == "shared-block-writes-v233-fast-admission",
+                        manifest.RootElement.GetProperty("ExpectedCases")[3].GetString() == "shared-block-writes-v235-fast-admission",
                         "shared-block cases stop at incomplete or failed byte/offload checks: " + mode);
                     Check(File.Exists(Path.Combine(directory, "restored.json")) && File.Exists(Path.Combine(directory, "FINISHED.txt")),
                         "shared-block failures retain completion and independent restoration evidence");

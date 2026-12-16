@@ -374,7 +374,11 @@ still needs a clean end. Plan 228 adds the standalone `shared-block-writes` suit
 ([suites](#4-suites)) and changes no existing case; plans 226 and 227 belong to the
 unmerged cache-slot placement experiment. Plan 229 adds the standalone `ram-reset` suite
 (case `ram-reset-v229`, stabilization R4) and changes no existing case. Plan 230 added V34
-dispatch observations. Plan 234 (R11b) replaces its two paging cases with
+dispatch observations.
+Plan 231 adds the standalone `disable-retry` suite (R6a) without changing the campaigns.
+Plan 232 replaces the reset case with a controlled interruption and direct queue counts.
+Plan 233 adds isolated Fast admission to `shared-block-writes` (R2d) and retains the three plan 228 race IDs.
+Plan 234 (R11b) replaces the two plan 230 paging cases with
 `app-write-profile-v234` and `system-paging-recognition-v234`. Diagnostics V35
 (1,736 bytes) adds four counts for paging writes admitted to RAM, grouped by the
 file-object source used at admission (own stack, original, master original or
@@ -382,9 +386,7 @@ master stack). A V34 caller still gets version 34 and 1,704 bytes. V34 dispatch
 counts include requests that never reach admission. A driver without V35 leaves
 admission sources unavailable (SKIP). Missing modes or checks, disappearing fields
 and decreasing counters invalidate the evidence.
-Plan 233 adds isolated Fast admission to `shared-block-writes` (R2d) and retains the three plan 228 race IDs.
-Plan 232 replaces the reset case with a controlled interruption and direct queue counts.
-Plan 231 adds the standalone `disable-retry` suite (R6a) without changing the campaigns.
+Plan 235 replaces only the R2d admission case to warm the open file handle before measurement.
 Plan 207 added eight paging-ordering checks to standalone `flush-order`. Plan 209 uses case `flush-order-v209`:
 seed boundary, stale layout token refusal, safe bypass while an older write is held, new-range learning,
 cached-write, disabled direct-write and TRIM invalidation, and zero safe overlaps. The explicit synthetic-paging
@@ -645,7 +647,7 @@ ones in use:
 | `system-*` | Guarded checks on the OS disk | Explicit acknowledgement and off-disk output |
 | `write-performance` | 72 fitting-file write cases: random 4K Q1/Q32, sequential 1M Q1/Q8, Off/Eager/Idle, timing off/on | `--budget-mib 2048`; ~35-55 min |
 | `cache-recall`, `cache-sustained`, `cache-map-cost`, `cache-concurrency` | Read recall, long mixed use with byte oracles, map polling cost, concurrent streams. Plan 129 primes the write profile before RAM-only write counters start; the scored window still requires zero lower I/O | `cache-sustained` defaults to a 30-minute soak |
-| `shared-block-writes` | Plan 233 (R2d) adds a fourth case for Deferred Fast admission, described below. The three plan 228 races are `shared-block-writes-v228-fast`, `-strict` and `-ordered-fast` (ordering on, the large write write-through so it seals its group). Each owns four new one-extent 1 MiB files and, with product-default Eager draining, races a large unbuffered write against a 512-byte write up to 512 times (60 s cap, at least 128 pairs) per pattern: a whole-block 256 KiB control beside the next block; 256 KiB + 512 bytes whose last 4 KiB block (trailing edge) or first block (leading edge) it covers only partly, with the 512-byte write in another sector of that block; and the trailing edge after a third sector of the block was written (partly valid block). The 512-byte write starts 0–90 µs after the large one. Every byte of the file (including the untouched sectors of the shared block and the guards) is compared through the cache after each pair, again after an explicit cache flush and drop-clean (read from the disk) and after disable; final expected and disk bytes are kept. Counters per pattern: no partial-edge write copy may be offloaded (`CopyOffloadWrites` unchanged, checked after every pair, so an older driver stops at its first offloaded pair) while the control's are; the cache accepted every written byte; Fast admission forwarded no original write; ordered Fast sealed a group per large write. Reports how often both requests were outstanding together; that is submission overlap, not a proven kernel interleaving. About 1–5 minutes | Non-OS NTFS volume with 512-byte logical sectors and clusters of 4 KiB multiples (Q:); a 4Kn volume reports SKIP (not applicable), never PASS. No DiskSpd or case filter; standalone, not in a campaign. The flush is bounded at 120 s |
+| `shared-block-writes` | The fourth case measures Deferred Fast admission (R2d, plan 235), described below. The three plan 228 races are `shared-block-writes-v228-fast`, `-strict` and `-ordered-fast` (ordering on, the large write write-through so it seals its group). Each owns four new one-extent 1 MiB files and, with product-default Eager draining, races a large unbuffered write against a 512-byte write up to 512 times (60 s cap, at least 128 pairs) per pattern: a whole-block 256 KiB control beside the next block; 256 KiB + 512 bytes whose last 4 KiB block (trailing edge) or first block (leading edge) it covers only partly, with the 512-byte write in another sector of that block; and the trailing edge after a third sector of the block was written (partly valid block). The 512-byte write starts 0–90 µs after the large one. Every byte of the file (including the untouched sectors of the shared block and the guards) is compared through the cache after each pair, again after an explicit cache flush and drop-clean (read from the disk) and after disable; final expected and disk bytes are kept. Counters per pattern: no partial-edge write copy may be offloaded (`CopyOffloadWrites` unchanged, checked after every pair, so an older driver stops at its first offloaded pair) while the control's are; the cache accepted every written byte; Fast admission forwarded no original write; ordered Fast sealed a group per large write. Reports how often both requests were outstanding together; that is submission overlap, not a proven kernel interleaving. About 1–5 minutes | Non-OS NTFS volume with 512-byte logical sectors and clusters of 4 KiB multiples (Q:); a 4Kn volume reports SKIP (not applicable), never PASS. No DiskSpd or case filter; standalone, not in a campaign. The flush is bounded at 120 s |
 | `ram-read-reference` | RAM-disk Direct and Standard reads, 1M and 4K, one and four threads. Since plan 168 each owned 2 GiB disk waits up to 60 s for RAM headroom first, because the previous disk's memory can still be returning to Windows after its stop | Product default |
 | `ram-read-async` | Same-build off/adaptive comparison of asynchronous split reads, 18 windows | Prints a screen verdict |
 | `ram-read-async-lifecycle` | Verified overlapped reads, the in-flight cap, ending Direct access under load | Correctness only |
@@ -687,10 +689,15 @@ individually under live traffic. Compare the reported admission and source
 intervals descriptively, without assuming matching endpoints or per-file identity.
 
 **Isolated Fast admission (R2d).** After the three Eager races,
-`shared-block-writes-v233-fast-admission` uses one new single-extent file,
+`shared-block-writes-v235-fast-admission` uses one new single-extent file,
 a 256 MiB Fast cache with ordering off and Deferred draining (one-hour age).
-It drops clean blocks and brackets one unbuffered 256 KiB + 512 byte
-trailing-edge write with state and diagnostics snapshots. Inspect
+The worker keeps one unbuffered handle open and writes the bitwise inverse of
+the measured pattern once over the exact 256 KiB + 512 byte trailing-edge range.
+It flushes the file, volume and QueueCache in order, then drops clean blocks. Inspect
+`*.fast-admission.setup.json` for the warm-up and post-drop baseline. Any
+occupied slot, dirty byte or in-flight byte stops the case before submission.
+Fresh state and diagnostics snapshots bracket one prepared overwrite without
+retries. Inspect
 `*.fast-admission.before-readback.json` for the same healthy, routed cache,
 initially empty, with exactly 262,656 bytes newly accepted and dirty in 65
 slots and none in flight. Lower read, write and flush attempts must stay

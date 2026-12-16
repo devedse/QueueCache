@@ -99,7 +99,7 @@ public static class ConcurrentSectorOracle
 
     private sealed record SharedBlockFile(SharedBlockLayout Layout, string Path, long VolumeOffset, byte[] Expected);
 
-    /// <summary>R2 (plans 228 and 233), one cache mode: <see cref="SharedBlockWritePlan"/>. Owns new files in the run's work
+    /// <summary>R2 (plans 228 and 235), one cache mode: <see cref="SharedBlockWritePlan"/>. Owns new files in the run's work
     /// directory; the runner restores the original cache afterwards.</summary>
     public static async Task<CheckResult[]> RunSharedBlock(DiskTarget target, CacheDevice device, string work, string evidence,
         SharedBlockMode mode)
@@ -122,24 +122,13 @@ public static class ConcurrentSectorOracle
         var checks = new List<CheckResult>();
         foreach (var file in files)
             checks.Add(mode == SharedBlockMode.FastAdmission
-                ? MeasureAdmission(device, file, evidence)
+                ? await MeasureAdmission(target, device, file, evidence)
                 : await RaceSharedBlock(device, file, mode, evidence));
 
         // An explicit cache flush, then drop-clean: the reads below come from the disk. A dirty count that no
         // block holds any more (the pre-plan-228 failure) keeps the flush waiting, so it is bounded here and the
         // flush runs on its own handle, leaving this one free for evidence.
-        var flush = Task.Run(() =>
-        {
-            using var controller = new CacheDevice(target.Device, writable: true);
-            controller.Control(WriteCacheAction.Flush);
-        });
-        try { await flush.WaitAsync(SharedBlockWritePlan.FlushLimit); }
-        catch (TimeoutException)
-        {
-            RunStorage.AtomicJson(evidence + $".{SharedBlockWritePlan.ModeName(mode)}.flush-blocked.json",
-                new { State = device.GetWriteCacheState(), Diagnostics = device.GetDiagnostics() });
-            throw new IOException($"{prefix}: the explicit cache flush did not finish within {SharedBlockWritePlan.FlushLimit.TotalSeconds:F0} s.");
-        }
+        await FlushSharedBlockCache(target, device, evidence, SharedBlockWritePlan.ModeName(mode));
         var flushed = device.GetWriteCacheState();
         device.Control(WriteCacheAction.DropClean);
         RunStorage.AtomicJson(evidence + $".{SharedBlockWritePlan.ModeName(mode)}.flushed.json",
@@ -190,7 +179,23 @@ public static class ConcurrentSectorOracle
         }
     }
 
-    private static CheckResult MeasureAdmission(CacheDevice device, SharedBlockFile file, string evidence)
+    private static async Task FlushSharedBlockCache(DiskTarget target, CacheDevice device, string evidence, string stage)
+    {
+        var flush = Task.Run(() =>
+        {
+            using var controller = new CacheDevice(target.Device, writable: true);
+            controller.Control(WriteCacheAction.Flush);
+        });
+        try { await flush.WaitAsync(SharedBlockWritePlan.FlushLimit); }
+        catch (TimeoutException)
+        {
+            RunStorage.AtomicJson(evidence + $".{stage}.flush-blocked.json",
+                new { State = device.GetWriteCacheState(), Diagnostics = device.GetDiagnostics() });
+            throw new IOException($"{SharedBlockWritePlan.Suite}/{stage}: the explicit cache flush did not finish within {SharedBlockWritePlan.FlushLimit.TotalSeconds:F0} s.");
+        }
+    }
+
+    private static async Task<CheckResult> MeasureAdmission(DiskTarget target, CacheDevice device, SharedBlockFile file, string evidence)
     {
         const SharedBlockMode mode = SharedBlockMode.FastAdmission;
         var layout = file.Layout;
@@ -198,15 +203,42 @@ public static class ConcurrentSectorOracle
         bytes.CopyTo(file.Expected, checked((int)layout.LargeOffset));
         using var writer = new AlignedFile(file.Path, SharedBlockWritePlan.FileBytes, create: false,
             alignment: SharedBlockWritePlan.Sector, shareRead: true);
-        writer.Prepare(bytes);
+
+        // Absorb first-write NTFS traffic on this handle before measuring the overwrite.
+        var warmup = SharedBlockWritePlan.AdmissionWarmup(bytes);
+        var initial = device.GetWriteCacheState();
+        var initialDiagnostics = device.GetDiagnostics();
+        writer.Write(layout.LargeOffset, warmup);
+        var warmed = device.GetWriteCacheState();
+        var warmedDiagnostics = device.GetDiagnostics();
+        writer.Flush();
+        ComparisonScenarios.FlushVolume(target.Letter);
+        await FlushSharedBlockCache(target, device, evidence, "fast-admission.setup");
+        var flushed = device.GetWriteCacheState();
         device.Control(WriteCacheAction.DropClean);
+        writer.Prepare(bytes);
 
         // Keep file opens, evidence I/O, guard reads and explicit durability outside this window.
         var start = device.GetWriteCacheState();
         var before = device.GetDiagnostics();
-        writer.WritePrepared(layout.LargeOffset, layout.LargeLength);
-        var after = device.GetDiagnostics();
-        var end = device.GetWriteCacheState();
+        CacheDiagnostics after;
+        WriteCacheState end;
+        try
+        {
+            SharedBlockWritePlan.ValidateAdmissionStart(start);
+            writer.WritePrepared(layout.LargeOffset, layout.LargeLength);
+            after = device.GetDiagnostics();
+            end = device.GetWriteCacheState();
+        }
+        finally
+        {
+            RunStorage.AtomicJson(evidence + ".fast-admission.setup.json", new
+            {
+                Layout = layout, file.Path, file.VolumeOffset, WarmupSha256 = Convert.ToHexString(SHA256.HashData(warmup)),
+                StateBefore = initial, DiagnosticsBefore = initialDiagnostics, Warmed = warmed,
+                DiagnosticsWarmed = warmedDiagnostics, Flushed = flushed, Dropped = start, DiagnosticsDropped = before
+            });
+        }
         RunStorage.AtomicJson(evidence + ".fast-admission.before-readback.json", new
         {
             Layout = layout, file.Path, file.VolumeOffset, StateBefore = start, StateAfter = end,

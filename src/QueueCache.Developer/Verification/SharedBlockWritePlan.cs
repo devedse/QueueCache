@@ -79,10 +79,10 @@ public static class SharedBlockWritePlan
     public static SharedBlockMode ModeOf(string operation) =>
         Modes.Single(mode => Operation(mode) == operation);
     public static bool IsOperation(string operation) => Modes.Any(mode => Operation(mode) == operation);
-    /// <summary>Keep the three plan 228 races intact. Plan 233 measures a single cold partial-edge write.</summary>
+    /// <summary>Keep the three plan 228 races intact. Plan 235 measures one partial-edge write on a warmed handle with an empty cache.</summary>
     public static IReadOnlyList<IntegrityCase> Cases() =>
         [.. RaceModes.Select(mode => new IntegrityCase($"{Suite}-v228-{ModeName(mode)}", Operation(mode))),
-            new($"{Suite}-v233-fast-admission", Operation(SharedBlockMode.FastAdmission))];
+            new($"{Suite}-v235-fast-admission", Operation(SharedBlockMode.FastAdmission))];
     public static IReadOnlyList<SharedBlockLayout> LayoutsFor(SharedBlockMode mode) =>
         mode == SharedBlockMode.FastAdmission ? [Layout(SharedBlockPattern.TrailingEdge)] : Layouts;
     public static SharedBlockLayout Layout(SharedBlockPattern pattern) => Layouts.Single(layout => layout.Pattern == pattern);
@@ -146,9 +146,19 @@ public static class SharedBlockWritePlan
                $"{differing} differing bytes";
     }
 
+    // Warm exactly the measured range. Every stale warm-up byte must fail the final byte comparison.
+    public static byte[] AdmissionWarmup(byte[] measured) => Array.ConvertAll(measured, b => (byte)(b ^ 0xff));
+
+    public static void ValidateAdmissionStart(WriteCacheState start)
+    {
+        if (start.OccupiedSlots != 0 || start.DirtyBytes != 0 || start.InFlightBytes != 0)
+            throw new InvalidDataException($"Fast admission requires an empty cache after setup. Found {start.OccupiedSlots} occupied slots, {start.DirtyBytes} dirty bytes and {start.InFlightBytes} bytes in flight.");
+    }
+
     /// <summary>Both snapshots bracket only the prepared write. Equality rejects resets as well as extra attempts.</summary>
     public static void ValidateAdmission(WriteCacheState start, CacheDiagnostics before, WriteCacheState end, CacheDiagnostics after)
     {
+        ValidateAdmissionStart(start);
         const int blocks = (LargeBytes + Block - 1) / Block;
         var options = Configuration(SharedBlockMode.FastAdmission).Options;
         bool Ready(WriteCacheState state) => state.Operational && state.RoutingConfirmed && state.UnsafeDefer &&
@@ -158,7 +168,7 @@ public static class SharedBlockWritePlan
             start.Generation != end.Generation || start.Errors != end.Errors || start.PayloadCapacity != end.PayloadCapacity ||
             before.FlushOrder?.Mode != 0 || after.FlushOrder?.Mode != 0)
             throw new InvalidDataException("Fast admission requires the same healthy, routed Deferred cache with ordering off.");
-        if (start.OccupiedSlots != 0 || start.DirtyBytes != 0 || end.OccupiedSlots != blocks || end.DirtyBytes != LargeBytes ||
+        if (end.OccupiedSlots != blocks || end.DirtyBytes != LargeBytes ||
             end.AcceptedBytes < start.AcceptedBytes || end.AcceptedBytes - start.AcceptedBytes != LargeBytes ||
             end.DrainedBytes != start.DrainedBytes || end.LowerWrites != start.LowerWrites || end.ThrottleWaits != start.ThrottleWaits ||
             end.TrimRequests != start.TrimRequests || end.DiscardedBytes != start.DiscardedBytes)
