@@ -184,6 +184,24 @@ static_assert(QcBarrierHasPending(true, false, false, true, false, 1, 2));
 static_assert(QcBarrierHasPending(true, false, false, false, true, 2, 2));
 static_assert(QcBarrierHasPending(true, false, false, false, false, 1, 2));
 static_assert(!QcBarrierHasPending(true, false, false, false, false, 2, 2));
+// R3a. A fault stops selection, but an owner can still submit its first write, a later
+// sparse run, a flush or a queued TRIM. Never wait for *unselected* faulted work:
+// it stays dirty until Retry. Only power-down needs this additional boundary.
+template <class Cache>
+constexpr bool QcBarrierMustWait(const Cache& cache, bool drainPending, bool canDrain, bool powerDown)
+{
+    if (drainPending && canDrain)
+        return true;
+    if (!powerDown)
+        return false;
+    if (cache.State.InFlightBytes || cache.EpochFlushInFlight || cache.OrderedFlushes ||
+        cache.SnapshotPreparations)
+        return true;
+    for (const auto& fence : cache.TrimFences)
+        if (fence.Sending)
+            return true;
+    return false;
+}
 constexpr bool QcResumeAfterPower(bool wasEnabled, bool hasCapacity, bool healthy, bool gone)
 {
     return wasEnabled && hasCapacity && healthy && !gone;

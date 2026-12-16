@@ -772,14 +772,12 @@ static void RequestWorker(PVOID context)
         if (empty)
         {
 #if QCACHE_CACHE_DRIVER
-            QC_STATE state;
-            QcCacheSnapshot(&ext->Cache, &state);
-            // Direct I/O must not overtake an offloaded paging read still in flight.
-            if (!ext->PendingControls && !(state.Flags & (1UL | 4UL | 16UL)) && !state.DirtyBytes &&
+            // Direct power requests must not overtake cache work, even after Disable.
+            if (!ext->PendingControls &&
 #if QCACHE_LAB_CONTROLS
                 !ReadNoFence(&ext->Cache.ForceDirectPaging) &&
 #endif
-                NT_SUCCESS(state.LastError) && !QcCachePagingReadsOutstanding(&ext->Cache))
+                QcCacheCanBypass(&ext->Cache))
                 ext->Routing = FALSE;
 #else
             ext->Routing = FALSE;

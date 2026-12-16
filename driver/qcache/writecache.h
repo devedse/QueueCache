@@ -551,7 +551,7 @@ struct QC_PAGING_READ
     BOOLEAN Started;
     BOOLEAN Write, WriteThrough;
     BOOLEAN Trim; // Asynchronous lower TRIM of TrimFences[Fence]; ignored by range waits.
-    BOOLEAN Flush; // Ordered explicit flush (plan 217): owns no range, so nothing waits for it.
+    BOOLEAN Flush; // Ordered explicit flush (plan 217): no range, but power-down waits for it.
     // Also Flush: volsnap's prepare-for-snapshot (plan 223), forwarded instead of completed after the wait.
     BOOLEAN Forward;
     // First write into a page-file range not yet known safe (plan 219, also Write): it waits in the table, without a
@@ -630,7 +630,7 @@ struct QC_CACHE
     // at 1 (FreeSlots, mode change; only at a drained, disabled boundary or teardown).
     ULONG OrderedFlushes;
     ULONG PagingLearners; // Mutex: offloaded page-file learners not yet completed (plan 219).
-    ULONG SnapshotPreparations; // Mutex: offloaded shadow-copy preparations not yet forwarded (plan 223).
+    ULONG SnapshotPreparations; // Mutex: shadow-copy preparations still waiting on the cache (plan 223).
     ULONGLONG EpochResets;
     ULONGLONG CleanValidBytes[2];
     ULONGLONG ReadHitBytes, ReadMissBytes, Evictions, Generation, Instance, LastWriteTime;
@@ -835,7 +835,7 @@ bool QcCacheTryCallerPath(QC_CACHE* cache, PIRP irp, LONGLONG deviceBytes, NTSTA
 bool QcCacheTryPagingReadProgress(QC_CACHE* cache, PIRP irp, LONGLONG deviceBytes, NTSTATUS* status);
 // Request worker only. True: an offloaded-read thread now owns and will complete irp.
 bool QcCacheOffloadPagingRead(QC_CACHE* cache, PIRP irp, LONGLONG deviceBytes, bool miss = false);
-bool QcCachePagingReadsOutstanding(QC_CACHE* cache);
+bool QcCacheCanBypass(QC_CACHE* cache);
 void QcCacheWaitPagingReads(QC_CACHE* cache);
 // *transferred: the paging thread owns irp; the caller must not complete it.
 NTSTATUS QcCacheProcess(QC_CACHE* cache, PIRP irp, LONGLONG deviceBytes, bool* transferred);

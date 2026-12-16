@@ -1393,11 +1393,35 @@ static void WaitForPagingReads(QC_CACHE* c, LONGLONG first, LONGLONG end, PIRP b
             KeWaitForSingleObject(&c->PagingDone, Executive, KernelMode, FALSE, &interval);
     }
 }
-bool QcCachePagingReadsOutstanding(QC_CACHE* c)
+// QueueLock held by the idle request worker. Check pending flushes and faults in the
+// same publication: the last flush could fail and leave the table during this check.
+bool QcCacheCanBypass(QC_CACHE* c)
 {
-    return PagingReadsOverlap(c, MINLONGLONG, MAXLONGLONG, false, true);
+    KIRQL irql;
+    KeAcquireSpinLock(&c->SnapshotLock, &irql);
+    const auto& state = c->Snapshot;
+    const auto& work = c->DiagnosticsSnapshot;
+    const bool idle = !(state.Flags & (1UL | 4UL | 16UL)) && NT_SUCCESS(state.LastError) &&
+                      !state.DirtyBytes && !state.InFlightBytes && work.DrainEpoch == work.WriteEpoch &&
+                      !work.OrderedTrimsPending && !work.OrderedFlushesPending &&
+                      !work.PagingLearnPending && !work.SnapshotPreparationsPending;
+    KeReleaseSpinLock(&c->SnapshotLock, irql);
+    if (!idle)
+        return false;
+    // Unlike range overlap, this includes zero-length flush and preparation entries.
+    // Only this worker inserts. A preparation hands off before freeing its entry.
+    bool busy = false;
+    KeAcquireSpinLock(&c->PagingLock, &irql);
+    for (const auto& entry : c->PagingReads)
+        if (entry.Irp)
+        {
+            busy = true;
+            break;
+        }
+    KeReleaseSpinLock(&c->PagingLock, irql);
+    return !busy;
 }
-// Every offloaded request, including asynchronous lower TRIMs (teardown, media changes).
+// Offloaded range owners, including asynchronous lower TRIMs (teardown, media changes).
 void QcCacheWaitPagingReads(QC_CACHE* c)
 {
     WaitForPagingReads(c, MINLONGLONG, MAXLONGLONG, nullptr, &c->PagingOffloadIdleWaits, false, true);
@@ -2191,16 +2215,23 @@ NTSTATUS QcCacheBarrier(QC_CACHE* c, BOOLEAN disable, QC_BARRIER_REASON reason, 
     c->Barrier = TRUE;
     c->Performance.Phase = QcDrainPhase;
     Publish(c);
-    while (QcBarrierHasPending(FlushOrdering(c), c->State.DirtyBytes != 0, c->EpochFlushInFlight != FALSE,
-                              c->Head != NoSlot, c->TrimFenceCount != 0, c->DrainEpoch, c->WriteEpoch) &&
-           NT_SUCCESS(c->State.LastError) && !c->Gone)
+    // For power-down QcCacheProcess has blocked new offloads and waited out
+    // the range owners. Under Mutex, check ownership and clear Changed before
+    // retirement can publish a failure and signal it. Wait without locks.
+    const bool powerDown = reason == QcPowerBarrier;
+    for (;;)
     {
+        const bool pending = QcBarrierHasPending(FlushOrdering(c), c->State.DirtyBytes != 0,
+            c->EpochFlushInFlight != FALSE, c->Head != NoSlot, c->TrimFenceCount != 0, c->DrainEpoch, c->WriteEpoch);
+        if (!QcBarrierMustWait(*c, pending, NT_SUCCESS(c->State.LastError) && !c->Gone, powerDown))
+            break;
         KeClearEvent(&c->Changed);
         WakeDrainers(c);
         ReleaseCache(c);
         WaitForCacheProgress(c, nullptr);
         AcquireCache(c);
     }
+    // A flush already past its epoch wait may have been the first operation to fail.
     auto status = c->Gone ? STATUS_DEVICE_NOT_CONNECTED : c->State.LastError;
     c->Performance.Phase = QcLowerFlushPhase;
     Publish(c);
@@ -2585,6 +2616,9 @@ static void RunSnapshotPreparation(QC_CACHE* c, const QC_PAGING_READ* entry)
 {
     AcquireCache(c);
     WaitForFlushEpoch(c, entry);
+    // The cache work ends here. Power must not wait for ForwardControl, even
+    // for IoCallDriver to return: volsnap may synchronously need an NTFS log
+    // write queued behind power. Only the original control remains to forward.
     --c->SnapshotPreparations;
     Publish(c);
     KeSetEvent(&c->Changed, IO_NO_INCREMENT, FALSE);
@@ -4884,7 +4918,8 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
         Publish(c);
         ReleaseCache(c);
     }
-    if (c->Gone)
+    // Even after disconnect, a routed power-down must join already selected work.
+    if (c->Gone && !(stack->MajorFunction == IRP_MJ_POWER && stack->Parameters.Power.State.DeviceState != PowerDeviceD0))
     {
         if ((stack->MajorFunction == IRP_MJ_PNP && !QcTrackedUsageNotification(stack)) ||
             stack->MajorFunction == IRP_MJ_POWER || stack->MajorFunction == IRP_MJ_CLEANUP ||
@@ -4963,14 +4998,8 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
             ++c->Diagnostics.PowerBarriers;
             Publish(c);
             ReleaseCache(c);
-            // Stabilization R3: the drain still comes first, since it is what makes the power-down safe, but its
-            // result never becomes the request's: function and filter drivers above the bus driver must not fail a
-            // device set-power request, so it is sent down below in every case. A failed drain (a failed lower write
-            // or flush, a cache already faulted, or the volume gone) has left the cache disabled and faulted with its
-            // unwritten data in RAM. A faulted cache starts no drain write or flush (drain writes already in flight
-            // finish on their own, and their data stays in RAM unless they succeed), and Suspended refuses Retry and
-            // Enable until D0, so the cache sends nothing more to the powered-down device; the fault stays until an
-            // explicit Retry after D0.
+            // R3/R3a: even a failed barrier waits for selected work to retire. Keep
+            // failed data for explicit Retry after D0 and always forward power below.
             const auto drained = QcCacheBarrier(c, TRUE, QcPowerBarrier, irp);
             AcquireCache(c);
             const auto retained = c->State.DirtyBytes;

@@ -139,6 +139,69 @@ constexpr bool PolicyChecks()
 }
 static_assert(PolicyChecks(), "Cache scheduling/allocation regression");
 
+// R3a. Step the driver's barrier predicate at the ownership transitions.
+constexpr bool PowerBarrierChecks()
+{
+    struct Cache
+    {
+        struct { ULONGLONG InFlightBytes; } State;
+        bool EpochFlushInFlight;
+        ULONG OrderedFlushes, SnapshotPreparations;
+        struct { bool Sending; } TrimFences[2];
+        ULONG ControlsInFlight;
+    } cache{};
+    // Two drainers selected. B fails before A submits or between A's two
+    // sparse runs. Neither a pause nor the first run retires A's batch.
+    for (unsigned beforeFault = 0; beforeFault < 2; ++beforeFault)
+    {
+        cache.State.InFlightBytes = 4096 + 1024;
+        unsigned attempts = 0;
+        bool healthy = true;
+        for (unsigned step = 0; step < 5; ++step)
+        {
+            if (!QcBarrierMustWait(cache, true, healthy, true))
+                break;
+            if (healthy && attempts == beforeFault)
+            {
+                healthy = false;
+                cache.State.InFlightBytes -= 4096;
+            }
+            else if (attempts < 2)
+                ++attempts;
+            else
+                cache.State.InFlightBytes = 0;
+        }
+        // Only B's dirty data remains. Waiting for Retry would deadlock.
+        if (healthy || attempts != 2 || cache.State.InFlightBytes ||
+            QcBarrierMustWait(cache, true, false, true))
+            return false;
+    }
+    cache.EpochFlushInFlight = true;
+    if (!QcBarrierMustWait(cache, true, false, true))
+        return false;
+    cache.EpochFlushInFlight = false;
+    cache.TrimFences[1].Sending = true;
+    if (!QcBarrierMustWait(cache, true, false, true))
+        return false;
+    cache.TrimFences[1].Sending = false;
+    // The last ordered flush can be the first failure, even with no backlog.
+    cache.OrderedFlushes = 1;
+    if (!QcBarrierMustWait(cache, false, true, true) ||
+        !QcBarrierMustWait(cache, false, false, true) ||
+        QcBarrierMustWait(cache, false, true, false))
+        return false;
+    cache.OrderedFlushes = 0;
+    cache.SnapshotPreparations = 1;
+    if (!QcBarrierMustWait(cache, false, false, true))
+        return false;
+    cache.SnapshotPreparations = 0;
+    cache.ControlsInFlight = 1; // The original control may itself need the worker.
+    return !QcBarrierMustWait(cache, false, false, true) &&
+           !QcBarrierMustWait(cache, false, true, true) &&
+           QcBarrierMustWait(cache, true, true, true);
+}
+static_assert(PowerBarrierChecks(), "Power-down must wait for selected cache work even after a fault");
+
 constexpr bool WriteWakeChecks()
 {
     auto options = QcDefaultOptions();

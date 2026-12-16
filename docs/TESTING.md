@@ -30,6 +30,24 @@ a change, and missing ordering leaves the outcome unknown unless another
 difference proves a change. The flush-only case checks Retry advice when no
 dirty writes remain. These cases use a fake driver.
 
+**Device power-down (R3a).** Driver builds compile `PowerBarrierChecks` in
+`driver/qcache/cachepolicy-check.h`. It steps the barrier decision through a
+second drainer failing before the first sparse submission and between runs,
+pending epoch and ordered flushes, a sending TRIM and snapshot preparation.
+A forwarded original control may still be pending. These are bounded policy
+checks. The runner has no device-power trigger and the existing Lab range gate
+holds a batch *after* lower completion.
+
+On a device-power-capable fixture follow the [R3 cases](KNOWN_ISSUES.md#a-failed-drain-no-longer-fails-a-device-power-request)
+after the section 2 checks. Retain a lower-stack trace of healthy, failed-write
+and failed-flush transitions. For the race, pause a selected batch before
+submission and between sparse runs in separate trials with a bounded release,
+fault a peer and request power-down. Also hold an ordered flush past its epoch
+wait and fail it with zero dirty bytes. Require retirement before power dispatch,
+no late submissions from that work, one barrier failure per failed transition,
+the lower power status even on failure, and exact bytes after D0 and Retry.
+Record unforced interleavings or absent device requests as gaps.
+
 Desktop status-policy contracts cover read-back, external changes, suppression,
 failed/overridden writes, unavailable state and VHDX creation guidance. On Windows,
 the same host tests exercise the registry adapter against a unique temporary HKCU

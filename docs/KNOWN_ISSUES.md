@@ -1420,9 +1420,15 @@ power-down and then a shutdown request re-enabled the cache after shutdown.
 - The power request now always goes down, once, and completes with the lower drivers'
   status, whatever the drain's result. After a failed drain the cache stays disabled and
   faulted with its unwritten data in RAM. Each failed batch can increment Errors.
-  Suspension blocks Retry and Enable until D0. On the first stabilization build a
-  worker could still submit its first write, a later sparse run or an ordered flush
-  after the failed barrier forwarded power (R3a). The VM could not test this timing.
+  Suspension blocks Retry and Enable until D0.
+- **R3a follow-up (device trace still open).** A fault could let power overtake a
+  selected write, a later sparse run or an offloaded flush. The routed power barrier
+  now waits for those owners and any TRIM being sent, even on failure, before
+  reading the final cache status. Pending flushes keep the request worker in use
+  even after Disable. A snapshot preparation releases its cache ownership before
+  forwarding the original control. That control may reach the lower driver later.
+  Waiting even for its dispatch to return could deadlock on an NTFS log write
+  queued behind power. The boundary covers cache-generated work only.
 - D0 does not enable it again: only a power-down whose drain completed lets D0 restore
   the cache. The fault stays until an explicit Retry (`qcache policy retry`, or Retry in
   the app); `qcache policy flush` then writes the data out and flushes the disk, and
@@ -1442,7 +1448,7 @@ power-down and then a shutdown request re-enabled the cache after shutdown.
 
 Not changed: other power requests (system power, queries, wait-wake) were and are passed
 straight down. A volume whose requests do not go through the request worker (no cache,
-or a paused cache with nothing to write) passes device power requests straight down
+or a paused cache with no outstanding work) passes device power requests straight down
 without a drain, as before, and they are not counted. A request that arrives after
 removal has closed the remove lock is still completed with `STATUS_DELETE_PENDING`: the
 filter is being deleted and its lower device may already be detached. `IRP_MJ_SHUTDOWN`
