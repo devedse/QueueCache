@@ -2362,11 +2362,12 @@ internal static class VerificationRunnerTests
         /// <summary>What the driver had already changed when a failing action returns its error.</summary>
         public Func<QueueCache.Management.WriteCacheState, QueueCache.Management.WriteCacheState>? ChangedBeforeFailure;
         public bool ReadFailsAfterFailure, ReadFails;
-        public bool? Ordering = false;
+        public ulong? Ordering = 0;
+        public Func<ulong, ulong?> SelectMode = mode => mode;
         public int OrderingBusy; // ERROR_BUSY refusals before an ordering change succeeds.
         public QueueCache.Management.WriteCacheState GetWriteCacheState() =>
             ReadFails ? throw new IOException("state query failed") : State;
-        public bool? ReadWriteOrdering() => ReadFails ? throw new IOException("diagnostics query failed") : Ordering;
+        public ulong? ReadWriteOrderingMode() => ReadFails ? throw new IOException("diagnostics query failed") : Ordering;
         public void SetOptions(QueueCache.Management.CacheOptions options)
         {
             Calls.Add("Options");
@@ -2395,7 +2396,7 @@ internal static class VerificationRunnerTests
             {
                 if (State.Enabled) throw new System.ComponentModel.Win32Exception(170);
                 if (OrderingBusy > 0) { OrderingBusy--; throw new System.ComponentModel.Win32Exception(170); }
-                Ordering = value == 1;
+                Ordering = SelectMode(value);
             }
             State = action switch
             {
@@ -2523,6 +2524,7 @@ internal static class VerificationRunnerTests
         failure = NotApplied(fake, active, bigger);
         Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Changed && OnlyDisabled(fake) &&
             failure.Message.Contains("no writes waiting in RAM") && failure.Message.Contains("may not be stored safely") &&
+            failure.Message.Contains("Retry (qcache policy retry) to flush again") && !failure.Message.Contains("write and flush") &&
             failure.Findings.Contains("disabled (was enabled)") && failure.Findings.Any(f => f.StartsWith("error 0xC0000185")),
             "a lower flush that failed after every write drained is Changed (disabled, faulted), never safe or unchanged");
 
@@ -2564,35 +2566,69 @@ internal static class VerificationRunnerTests
             fake.Calls.Contains("Release"), "rolling back to 'never configured' releases the new memory");
 
         var initial = active with { Generation = 5, Instance = 9 };
-        var previous = QueueCache.Operations.CacheConfiguration.FromState(initial) with { WriteOrdering = false };
-        Check(QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Generation = 8 }, false, null, false, false).Outcome ==
+        Check(QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial with { Generation = 8 }, 0, null, false, false).Outcome ==
                 QueueCache.Operations.ConfigurationOutcome.Restored &&
-            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Generation = 8 }, false, null, false, true).Outcome ==
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial with { Generation = 8 }, 0, null, false, true).Outcome ==
                 QueueCache.Operations.ConfigurationOutcome.Unknown &&
-            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial, null, new IOException("x"), true, false).Outcome ==
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial, null, new IOException("x"), true, false).Outcome ==
                 QueueCache.Operations.ConfigurationOutcome.Unknown &&
-            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial, true, null, true, false).Outcome ==
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial, 1, null, true, false).Outcome ==
                 QueueCache.Operations.ConfigurationOutcome.Changed &&
-            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Flags = initial.Flags | 8u }, false, null, true, false).Outcome ==
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial with { Flags = initial.Flags | 8u }, 0, null, true, false).Outcome ==
                 QueueCache.Operations.ConfigurationOutcome.Unchanged &&
-            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, previous, initial with { Errors = 1 }, false, null, true, false).Outcome ==
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial with { Errors = 1 }, 0, null, true, false).Outcome ==
                 QueueCache.Operations.ConfigurationOutcome.Changed,
             "restored needs a completed rollback and a matching readback; a partial readback, other ordering or a new error is not restored; a running flush is activity");
+
+        Check(QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial, null, null, true, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Unknown &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 2, initial, null, null, false, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Unknown &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 2, initial with { Errors = 1 }, null, new IOException("diagnostics"), false, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Changed &&
+            QueueCache.Operations.ConfigurationManager.ClassifyFailure(initial, 0, initial with { Options = null }, 0, null, false, false).Outcome ==
+                QueueCache.Operations.ConfigurationOutcome.Unknown,
+            "missing observations prove neither unchanged nor restored, but a known difference still proves changed");
 
         // Write ordering (#13): set while disabled, verified, retried while briefly busy, restored on rollback.
         var ordered = new QueueCache.Operations.CacheConfiguration(1024) { Options = active.Options, WriteOrdering = true };
         fake = new FakeCacheControl(active) { OrderingBusy = 2 };
         applied = QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, ordered, settleTimeout: TimeSpan.Zero);
-        Check(fake.Ordering == true && applied.Enabled && fake.Calls.Count(c => c == "FlushOrder") == 3 &&
+        Check(fake.Ordering == 1 && applied.Enabled && fake.Calls.Count(c => c == "FlushOrder") == 3 &&
             fake.Calls.IndexOf("FlushOrder") > fake.Calls.IndexOf("Disable") && fake.Calls.IndexOf("FlushOrder") < fake.Calls.IndexOf("Enable"),
             "write ordering is selected on the disabled cache, after brief busy refusals");
-        fake = new FakeCacheControl(active) { Ordering = true };
+        fake = new FakeCacheControl(active) { Ordering = 1 };
         QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, ordered with { WriteOrdering = null, BudgetMiB = 2048 }, settleTimeout: TimeSpan.Zero);
-        Check(fake.Ordering == true && !fake.Calls.Contains("FlushOrder"), "a configuration without an ordering choice keeps the driver's mode");
+        Check(fake.Ordering == 1 && !fake.Calls.Contains("FlushOrder"), "a configuration without an ordering choice keeps the driver's mode");
         fake = new FakeCacheControl(active) { Fails = (action, budget) => action == QueueCache.Management.WriteCacheAction.Configure && budget == 2048 * MiB };
         failure = NotApplied(fake, active, ordered with { BudgetMiB = 2048 });
-        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Restored && fake.Ordering == false && fake.State.BudgetBytes == 1024 * MiB &&
+        Check(failure.Outcome == QueueCache.Operations.ConfigurationOutcome.Restored && fake.Ordering == 0 && fake.State.BudgetBytes == 1024 * MiB &&
             failure.ObservedWriteOrdering == false, "a failed change restores the previous write ordering, confirmed by readback");
+
+        // Fail after switching Lab mode 2 off. Even a successful control must be checked against the actual mode.
+        var unordered = ordered with { WriteOrdering = false, BudgetMiB = 2048 };
+        foreach (ulong? returned in new ulong?[] { 2, 1, null })
+        {
+            var modes = new List<ulong>();
+            fake = new FakeCacheControl(active)
+            {
+                Ordering = 2,
+                SelectMode = mode => { modes.Add(mode); return mode == 2 ? returned : mode; },
+                Fails = (action, budget) => action == QueueCache.Management.WriteCacheAction.Configure && budget == 2048 * MiB
+            };
+            failure = NotApplied(fake, active, unordered);
+            var expected = returned switch
+            {
+                2 => QueueCache.Operations.ConfigurationOutcome.Restored,
+                1 => QueueCache.Operations.ConfigurationOutcome.Changed,
+                _ => QueueCache.Operations.ConfigurationOutcome.Unknown
+            };
+            Check(modes.SequenceEqual([0UL, 2UL]) && failure.Outcome == expected &&
+                failure.ObservedWriteOrderingMode == returned && (failure.RollbackFailure is null) == (returned == 2) &&
+                (returned != 1 || failure.Message.Contains("write ordering mode 1 (was 2)")),
+                $"mode 2 rollback must request the exact mode and report {expected} from driver readback");
+        }
+
         fake = new FakeCacheControl(active) { Ordering = null };
         applied = QueueCache.Operations.ConfigurationManager.ApplySteps(fake, active, ordered with { WriteOrdering = false, BudgetMiB = 2048 }, settleTimeout: TimeSpan.Zero);
         Check(applied.BudgetBytes == 2048 * MiB && !fake.Calls.Contains("FlushOrder"), "a driver without ordering counts as off and gets no ordering command");

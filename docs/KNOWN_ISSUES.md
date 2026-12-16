@@ -1151,6 +1151,13 @@ The error then says which of these holds:
   generation moved, or restoring reported an error; nothing is claimed and the error
   asks for a refresh.
 
+R6b fixes a case where Lab write ordering mode 2 could be reported as
+restored even if the driver returned mode 1. Rollback now requests and verifies the exact driver mode.
+If ordering or options disappear from readback, the outcome is **unknown**
+unless another difference proves **changed**. After a flush-only failure,
+Retry reissues the flush without replaying writes that are no longer dirty.
+The mode 2 rollback still needs verification on a Lab volume.
+
 `ConfigurationNotAppliedException` carries the outcome, the readback and its
 differences, and keeps the original, restore and readback errors separately; it
 replaces the `PreviousSettingsRestored` flag. Nothing is retried, re-enabled or

@@ -23,6 +23,13 @@ dotnet run --project tests/QueueCache.Management.Tests -c Release
 dotnet run --project tests/QueueCache.Desktop.Tests -c Release
 ```
 
+The management suite simulates a resize failure after turning off Lab write
+ordering mode 2 (R6b). Check that rollback requests mode 2 and that final
+readback determines the outcome. Mode 2 confirms restoration, mode 1 proves
+a change, and missing ordering leaves the outcome unknown unless another
+difference proves a change. The flush-only case checks Retry advice when no
+dirty writes remain. These cases use a fake driver.
+
 Desktop status-policy contracts cover read-back, external changes, suppression,
 failed/overridden writes, unavailable state and VHDX creation guidance. On Windows,
 the same host tests exercise the registry adapter against a unique temporary HKCU

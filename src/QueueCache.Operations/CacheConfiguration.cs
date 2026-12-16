@@ -61,7 +61,7 @@ internal interface ICacheControl
     void Control(WriteCacheAction action, ulong budgetBytes = 0, ulong value = 0);
     void SetOptions(CacheOptions options);
     /// <summary>The driver's write ordering, or null when it does not report it (before Diagnostics V26).</summary>
-    bool? ReadWriteOrdering();
+    ulong? ReadWriteOrderingMode();
 }
 
 [SupportedOSPlatform("windows")]
@@ -71,7 +71,7 @@ internal sealed class CacheDeviceControl(CacheDevice device) : ICacheControl
     public void Control(WriteCacheAction action, ulong budgetBytes = 0, ulong value = 0) =>
         device.Control(action, budgetBytes, value);
     public void SetOptions(CacheOptions options) => device.SetOptions(options);
-    public bool? ReadWriteOrdering() => device.GetDiagnostics().FlushOrder is { } order ? order.Mode != 0 : null;
+    public ulong? ReadWriteOrderingMode() => device.GetDiagnostics().FlushOrder?.Mode;
 }
 
 /// <summary>What the driver reports after a settings change failed. Only a readback of the same cache instance
@@ -106,6 +106,8 @@ public sealed class ConfigurationNotAppliedException(string message, Exception f
     public WriteCacheState? Observed { get; } = observed;
     /// <summary>The driver's write ordering read after the failure; null when unreported or unreadable.</summary>
     public bool? ObservedWriteOrdering { get; } = observedWriteOrdering;
+    /// <summary>Exact driver mode, including Lab write-through ordering (2), when available.</summary>
+    public ulong? ObservedWriteOrderingMode { get; internal init; }
     /// <summary>Why restoring the previous settings failed; null when none was attempted or it completed.</summary>
     public Exception? RollbackFailure { get; } = rollbackFailure;
     /// <summary>Why reading the state back failed (<see cref="Observed"/> may then be partial or null).</summary>
@@ -144,7 +146,7 @@ public static class ConfigurationManager
         ActivationSafety.ValidateTarget(usagePaths);
         var control = new CacheDeviceControl(device);
         var diagnostics = device.GetDiagnostics();
-        bool? ordering = diagnostics.FlushOrder is { } order ? order.Mode != 0 : null;
+        var ordering = diagnostics.FlushOrder?.Mode;
         var systemOrdering = usagePaths > 0 || target.IsBoot || target.IsSystem || target.IsPaging;
         RequireOrderingSupport(configuration.WriteOrdering == true, systemOrdering, diagnostics);
         // Reject an unsupported new policy before disabling/draining the existing cache.
@@ -155,12 +157,12 @@ public static class ConfigurationManager
         var budget = (ulong)configuration.BudgetMiB << 20;
         if (state.Enabled == configuration.Enabled && state.BudgetBytes == budget &&
             state.UnsafeDefer == (configuration.Preset == CachePreset.Fast) && state.Options == configuration.Options &&
-            (configuration.WriteOrdering is not { } wanted || wanted == (ordering ?? false)) &&
+            (configuration.WriteOrdering is not { } wanted || wanted == (ordering is > 0)) &&
             (!configuration.Enabled || state.Operational))
             return state;
         MemoryBudget.ValidateIncrease(state.BudgetBytes, budget);
-        var applied = ApplySteps(control, state, configuration, progress);
-        if (configuration.Enabled && (configuration.WriteOrdering ?? ordering ?? false) && systemOrdering && diagnostics.PagingOrder is not null)
+        var applied = ApplySteps(control, state, configuration, ordering, progress, null);
+        if (configuration.Enabled && (configuration.WriteOrdering ?? (ordering is > 0)) && systemOrdering && diagnostics.PagingOrder is not null)
         {
             try
             {
@@ -218,9 +220,18 @@ public static class ConfigurationManager
     /// writes or forces a faulted cache back on: a fault and retained writes stay as the driver reports them.</summary>
     internal static WriteCacheState ApplySteps(ICacheControl device, WriteCacheState state,
         CacheConfiguration configuration, IProgress<string>? progress = null, TimeSpan? settleTimeout = null)
+        => ApplySteps(device, state, configuration, device.ReadWriteOrderingMode(), progress, settleTimeout);
+
+    private static WriteCacheState ApplySteps(ICacheControl device, WriteCacheState state,
+        CacheConfiguration configuration, ulong? previousMode, IProgress<string>? progress, TimeSpan? settleTimeout)
     {
-        // Read before any change: ordering changes only on a disabled, empty cache, which this transaction controls.
-        var previous = CacheConfiguration.FromState(state) with { WriteOrdering = device.ReadWriteOrdering() };
+        // An enabled preference preserves an existing Lab mode. Older drivers report no mode and need no off command.
+        ulong? requestedMode = configuration.WriteOrdering switch
+        {
+            true => previousMode is > 0 ? previousMode : 1UL,
+            false when previousMode.HasValue => 0UL,
+            _ => previousMode
+        };
         progress?.Report("Draining and disabling before applying configuration. This may take time.");
         try
         {
@@ -230,12 +241,12 @@ public static class ConfigurationManager
         {
             // The driver clears Enabled before it drains (QcCacheBarrier), so a failed drain write or lower flush
             // returns with the cache already disabled, faulted, and possibly still holding writes. Ask it.
-            throw NotApplied(device, state, previous, exception, null, beforeChange: true);
+            throw NotApplied(device, state, previousMode, exception, null, beforeChange: true);
         }
         try
         {
             progress?.Report("Applying preset and RAM budget.");
-            return SetAndVerify(device, state, configuration, progress, settleTimeout);
+            return SetAndVerify(device, state, configuration, requestedMode, progress, settleTimeout);
         }
         catch (Exception failure)
         {
@@ -244,44 +255,47 @@ public static class ConfigurationManager
             try
             {
                 device.Control(WriteCacheAction.Disable);
-                SetAndVerify(device, state, previous, progress, settleTimeout);
+                SetAndVerify(device, state, CacheConfiguration.FromState(state), previousMode, progress, settleTimeout);
             }
             catch (Exception rollback)
             {
                 rollbackFailure = rollback;
             }
-            throw NotApplied(device, state, previous, failure, rollbackFailure, beforeChange: false);
+            throw NotApplied(device, state, previousMode, failure, rollbackFailure, beforeChange: false);
         }
     }
 
     private static ConfigurationNotAppliedException NotApplied(ICacheControl device, WriteCacheState initial,
-        CacheConfiguration previous, Exception failure, Exception? rollbackFailure, bool beforeChange)
+        ulong? previousMode, Exception failure, Exception? rollbackFailure, bool beforeChange)
     {
         WriteCacheState? observed = null;
-        bool? ordering = null;
+        ulong? ordering = null;
         Exception? readbackFailure = null;
         try
         {
             observed = device.GetWriteCacheState();
-            ordering = device.ReadWriteOrdering();
+            ordering = device.ReadWriteOrderingMode();
         }
         catch (Exception exception)
         {
             readbackFailure = exception;
         }
-        var (outcome, findings) = ClassifyFailure(initial, previous, observed, ordering, readbackFailure, beforeChange, rollbackFailure is not null);
+        var (outcome, findings) = ClassifyFailure(initial, previousMode, observed, ordering, readbackFailure, beforeChange, rollbackFailure is not null);
         return new(FailureMessage(failure, rollbackFailure, beforeChange, outcome, observed, ordering, findings),
-            failure, outcome, observed, ordering, rollbackFailure, readbackFailure, findings);
+            failure, outcome, observed, ordering.HasValue ? ordering != 0 : null, rollbackFailure, readbackFailure, findings)
+        {
+            ObservedWriteOrderingMode = ordering
+        };
     }
 
     /// <summary>Compares a readback after a failed change with the snapshot from before it. Identity
     /// (instance, disk size) must match before any setting is compared; a readback that failed, even in part,
     /// is never classified as unchanged or restored.</summary>
     internal static (ConfigurationOutcome Outcome, IReadOnlyList<string> Findings) ClassifyFailure(WriteCacheState initial,
-        CacheConfiguration previous, WriteCacheState? observed, bool? ordering, Exception? readbackFailure,
+        ulong? previousMode, WriteCacheState? observed, ulong? ordering, Exception? readbackFailure,
         bool beforeChange, bool rollbackFailed)
     {
-        if (readbackFailure is not null || observed is null)
+        if (observed is null)
             return (ConfigurationOutcome.Unknown, [$"its state could not be read back ({readbackFailure?.Message ?? "no answer"})"]);
         if (observed.Instance != initial.Instance)
             return (ConfigurationOutcome.Unknown, [FormattableString.Invariant(
@@ -289,9 +303,15 @@ public static class ConfigurationManager
         if (observed.DeviceBytes != initial.DeviceBytes)
             return (ConfigurationOutcome.Unknown, [FormattableString.Invariant(
                 $"the volume's size changed ({observed.DeviceBytes} bytes, before the change {initial.DeviceBytes})")]);
-        var differences = Differences(initial, previous, observed, ordering);
+        var differences = Differences(initial, previousMode, observed, ordering);
         if (differences.Count > 0)
             return (ConfigurationOutcome.Changed, differences);
+        if (readbackFailure is not null)
+            return (ConfigurationOutcome.Unknown, [$"write ordering could not be read back ({readbackFailure.Message})"]);
+        if (previousMode.HasValue && !ordering.HasValue)
+            return (ConfigurationOutcome.Unknown, ["the driver no longer reports the write ordering mode"]);
+        if (initial.Options is not null && observed.Options is null)
+            return (ConfigurationOutcome.Unknown, ["the driver no longer reports the cache options"]);
         if (beforeChange)
             return observed.Generation == initial.Generation ? (ConfigurationOutcome.Unchanged, []) :
                 (ConfigurationOutcome.Unknown, [FormattableString.Invariant(
@@ -301,7 +321,7 @@ public static class ConfigurationManager
             : (ConfigurationOutcome.Restored, []);
     }
 
-    private static List<string> Differences(WriteCacheState initial, CacheConfiguration previous, WriteCacheState observed, bool? ordering)
+    private static List<string> Differences(WriteCacheState initial, ulong? previousMode, WriteCacheState observed, ulong? ordering)
     {
         var found = new List<string>();
         if (observed.Enabled != initial.Enabled)
@@ -310,10 +330,10 @@ public static class ConfigurationManager
             found.Add(FormattableString.Invariant($"RAM budget {observed.BudgetBytes >> 20} MiB (was {initial.BudgetBytes >> 20} MiB)"));
         if (observed.UnsafeDefer != initial.UnsafeDefer)
             found.Add(observed.UnsafeDefer ? "Fast (was Strict)" : "Strict (was Fast)");
-        if ((observed.Options ?? new()) != (initial.Options ?? new()))
+        if (observed.Options is not null && observed.Options != (initial.Options ?? new()))
             found.Add("allocation or drain options differ");
-        if (previous.WriteOrdering is { } wanted && (ordering ?? false) != wanted)
-            found.Add(wanted ? "write ordering off (was on)" : "write ordering on (was off)");
+        if (previousMode is { } wanted && ordering is { } actual && actual != wanted)
+            found.Add($"write ordering mode {actual} (was {wanted})");
         if (observed.Faulted != initial.Faulted || observed.LastError != initial.LastError)
             found.Add(FormattableString.Invariant($"error 0x{observed.LastError:X8} (was 0x{initial.LastError:X8})"));
         if (observed.Errors != initial.Errors)
@@ -330,7 +350,7 @@ public static class ConfigurationManager
     }
 
     private static string FailureMessage(Exception failure, Exception? rollbackFailure, bool beforeChange,
-        ConfigurationOutcome outcome, WriteCacheState? observed, bool? ordering, IReadOnlyList<string> findings)
+        ConfigurationOutcome outcome, WriteCacheState? observed, ulong? ordering, IReadOnlyList<string> findings)
     {
         var text = new System.Text.StringBuilder("The new settings were not applied");
         text.Append(beforeChange ? $": the cache could not be emptied first ({failure.Message})" : $" ({failure.Message})");
@@ -359,9 +379,9 @@ public static class ConfigurationManager
             return untouched;
         if (state.Faulted || state.LastError != 0)
             return untouched + (state.DirtyBytes != 0
-                ? " The writes not yet on disk stay in RAM"
-                : " No writes wait in RAM, but the disk reported an error, so earlier writes may not be stored safely") +
-                ": fix the disk, then use Retry (qcache policy retry) to write and flush them again, and apply the settings once that succeeds.";
+                ? " The writes not yet on disk stay in RAM. Fix the disk, then use Retry (qcache policy retry) to write and flush them."
+                : " Earlier writes may not be stored safely. Fix the disk, then use Retry (qcache policy retry) to flush again. No dirty writes remain to replay.") +
+                " Once Retry succeeds, apply the settings again.";
         if (state.DirtyBytes != 0)
             return untouched + " The writes not yet on disk stay in RAM: flush the cache, then apply the settings again.";
         return untouched + " Apply the settings again or keep the cache as it is.";
@@ -369,9 +389,9 @@ public static class ConfigurationManager
 
     /// <summary>One line of what the driver reports: enabled, budget, preset, status with the fault code, bytes
     /// not yet on disk (and in flight), and the cache instance and generation the reading belongs to.</summary>
-    internal static string DescribeState(WriteCacheState state, bool? ordering) => FormattableString.Invariant(
+    internal static string DescribeState(WriteCacheState state, ulong? ordering) => FormattableString.Invariant(
         $"{(state.Enabled ? "enabled" : "disabled")} {state.BudgetBytes >> 20} MiB {(state.UnsafeDefer ? "Fast" : "Strict")} cache") +
-        (ordering == true ? " with write ordering" : "") + " (" + state.RuntimeStatus +
+        (ordering is > 0 ? $" with write ordering mode {ordering}" : "") + " (" + state.RuntimeStatus +
         (state.Faulted || state.LastError != 0 ? FormattableString.Invariant($", error 0x{state.LastError:X8}") : "") + "); " +
         (state.DirtyBytes == 0 ? "no writes waiting in RAM" : FormattableString.Invariant(
             $"{state.DirtyBytes:N0} bytes not yet on disk kept in RAM ({state.InFlightBytes:N0} being written)")) +
@@ -380,14 +400,13 @@ public static class ConfigurationManager
     // Driver order: preset and options only while disabled; Configure frees the old memory before
     // allocating the new size, so it is the step most likely to fail and runs last before Enable.
     private static WriteCacheState SetAndVerify(ICacheControl device, WriteCacheState baseline,
-        CacheConfiguration target, IProgress<string>? progress, TimeSpan? settleTimeout)
+        CacheConfiguration target, ulong? targetMode, IProgress<string>? progress, TimeSpan? settleTimeout)
     {
         var budget = (ulong)target.BudgetMiB << 20;
         device.Control(WriteCacheAction.FlushPolicy, value: target.Preset == CachePreset.Fast ? 1UL : 0UL);
         // Like the preset, ordering changes only on a disabled, empty cache; unchanged, it is left alone.
-        // A driver that does not report ordering has none.
-        if (target.WriteOrdering is { } ordering && device.ReadWriteOrdering() is { } selected && selected != ordering)
-            SelectWriteOrdering(device, ordering);
+        if (targetMode is { } mode && device.ReadWriteOrderingMode() != mode)
+            SelectWriteOrdering(device, mode);
         device.SetOptions(target.Options);
         var current = device.GetWriteCacheState().BudgetBytes;
         if (current != budget)
@@ -400,7 +419,7 @@ public static class ConfigurationManager
         if (result.Enabled != target.Enabled || result.BudgetBytes != budget ||
             result.UnsafeDefer != (target.Preset == CachePreset.Fast) || result.Options != target.Options ||
             result.Instance != baseline.Instance || (target.Enabled && !result.Operational) ||
-            (target.WriteOrdering is { } requested && (device.ReadWriteOrdering() ?? false) != requested))
+            (targetMode is { } requested && device.ReadWriteOrderingMode() != requested))
             throw new IOException("Driver state does not match the requested configuration.");
         progress?.Report("Configuration applied and verified.");
         return result;

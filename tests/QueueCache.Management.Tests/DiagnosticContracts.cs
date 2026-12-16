@@ -14,7 +14,7 @@ internal static class DiagnosticContracts
         public readonly List<ulong> Modes = [];
         public Action<OrderingControl> OnSelect = _ => { };
         public WriteCacheState GetWriteCacheState() => State;
-        public bool? ReadWriteOrdering() => false;
+        public ulong? ReadWriteOrderingMode() => 0;
         public void SetOptions(CacheOptions options) => throw new Exception("Ordering selection changed options.");
         public void Control(WriteCacheAction action, ulong budgetBytes = 0, ulong value = 0)
         {
