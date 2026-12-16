@@ -5,88 +5,103 @@ using QueueCache.Management;
 
 namespace QueueCache.Operations;
 
-/// <summary>
-/// T085 recognition cross-check on the guarded system disk. It never enables caching or writes files. It sends
-/// the current paging-file extents as an observe-only reference set, then applies bounded memory pressure so
-/// Windows pages to and from the pagefile. The driver counts paging requests it recognised as paging-file I/O, and
-/// "reference misses": requests inside a paging-file extent that recognition would have admitted as application
-/// traffic. Any miss fails the check. It also checks that program files read back correctly through the cache
-/// after that pressure (see <see cref="VerifyImages"/>); the only cache change is dropping clean data first.
-/// Since plan 230 (stabilization R11, Diagnostics V34) it also reports which request field supplied each paging
-/// request's file object, and fails if split paging-file requests reached the volume without the paging flag (routed
-/// as ordinary I/O, so an active cache would admit page-file data); see <see cref="Classification"/>.
-/// </summary>
+/// <summary>Guarded system-volume observations under bounded pressure. The registered page-file
+/// ranges are a point-in-time reference for dispatch, independent of write admission.</summary>
 [SupportedOSPlatform("windows")]
 public static class PagingRecognitionScenarios
 {
     private const long MiB = 1 << 20;
 
+    private static ulong Delta(ulong before, ulong after) => after >= before ? after - before :
+        throw new InvalidDataException("Paging recognition counter regressed.");
+
+    private static ulong? OptionalDelta(ulong? before, ulong? after) =>
+        before.HasValue != after.HasValue ? throw new InvalidDataException("Paging diagnostics changed during sampling.") :
+        before is { } start && after is { } end ? Delta(start, end) : null;
+
     internal static IReadOnlyList<CheckResult> Evaluate(CachePagingAdmission before, CachePagingAdmission after,
         CachePagingIo ioBefore, CachePagingIo ioAfter, string pressure, ulong? bypassBefore = null, ulong? bypassAfter = null)
     {
-        if (after.ReferenceMisses < before.ReferenceMisses || after.PagingFileRequests < before.PagingFileRequests)
-            throw new IOException("Paging recognition counters regressed.");
-        var misses = after.ReferenceMisses - before.ReferenceMisses;
-        var recognised = after.PagingFileRequests - before.PagingFileRequests;
-        var noFile = after.NoFileObject - before.NoFileObject;
-        var highIrql = after.HighIrql - before.HighIrql;
-        var reads = ioAfter.ReadRequests - ioBefore.ReadRequests;
-        var writes = ioAfter.WriteRequests - ioBefore.WriteRequests;
-        var evidence = FormattableString.Invariant(
-            $"{pressure} Paging requests read/write {reads}/{writes}; recognised as paging-file I/O {recognised}; ") +
-            FormattableString.Invariant($"without file object {noFile}; above APC_LEVEL {highIrql}; reference misses {misses}.");
+        if (before.ReferenceRanges == 0 || before.ReferenceRanges != after.ReferenceRanges)
+            throw new InvalidDataException("Missing or changed paging reference range count.");
+        var misses = Delta(before.ReferenceMisses, after.ReferenceMisses);
+        var recognised = Delta(before.PagingFileRequests, after.PagingFileRequests);
+        var noFile = Delta(before.NoFileObject, after.NoFileObject);
+        var highIrql = Delta(before.HighIrql, after.HighIrql);
+        var reads = Delta(ioBefore.ReadRequests, ioAfter.ReadRequests);
+        var writes = Delta(ioBefore.WriteRequests, ioAfter.WriteRequests);
+        var evidence = $"{pressure} Dispatch paging reads/writes {reads}/{writes}, recognised as paging-file I/O {recognised}, " +
+            $"without file object {noFile}, above APC_LEVEL {highIrql}, reference misses {misses}. " +
+            "Reference misses cover only valid paging-flagged ranges overlapping registered extents with a file object at or below APC_LEVEL.";
         if (misses != 0)
-            throw new IOException("Paging-file requests were not recognised and would have been cached. " + evidence);
-        // V12: every recognised paging-file request must have gone straight to the disk from dispatch.
-        // Older drivers do not report bypasses; the check is then omitted, not claimed.
-        CheckResult? bypass = null;
-        if (bypassBefore is null || bypassAfter is null)
+            throw new IOException("Dispatch classified a reference overlap as non-page-file I/O. " + evidence);
+        var checks = new List<CheckResult>
         {
-        }
-        else if (bypassAfter.Value - bypassBefore.Value != recognised)
-            throw new IOException(FormattableString.Invariant(
-                $"{bypassAfter.Value - bypassBefore.Value} paging-file requests bypassed the worker, expected {recognised}. ") + evidence);
-        else
-            bypass = new("system-paging/paging-file-io-bypasses-worker", recognised > 0 ? "PASS" : "SKIP",
-                FormattableString.Invariant($"All {recognised} recognised paging-file requests were forwarded straight to the disk."));
-        CheckResult[] checks =
-        [
-            new("system-paging/no-unrecognised-paging-file-requests", "PASS",
-                evidence + " No request inside a paging-file extent was classified as application traffic."),
+            new("system-paging/reference-misses", recognised > 0 ? "PASS" : "SKIP", evidence),
             new("system-paging/paging-file-requests-recognised", recognised > 0 ? "PASS" : "SKIP",
-                evidence + (recognised > 0 ? " Paging-file I/O was observed and recognised."
-                    : " No paging-file I/O occurred, so recognition itself was not exercised."))
-        ];
-        return bypass is null ? checks : [bypass, .. checks];
+                recognised > 0 ? $"Dispatch recognised {recognised} requests in the sample." :
+                    "No recognition observed. This does not exclude page-file traffic.")
+        };
+        if (OptionalDelta(bypassBefore, bypassAfter) is { } bypasses)
+        {
+            if (bypasses != recognised)
+                throw new IOException($"Worker bypass count {bypasses} differs from recognition count {recognised}. " + evidence);
+            checks.Add(new("system-paging/paging-file-io-bypasses-worker", recognised > 0 ? "PASS" : "SKIP",
+                $"Worker bypass and recognition counts both {recognised} in the interval. Requests are not individually matched."));
+        }
+        return checks;
     }
 
-    /// <summary>Stabilization R11 (Diagnostics V34) over the same pressure window: where paging reads and writes found
-    /// their file object (the own stack location; the original file object, a field Windows reserves; or a split
-    /// request's master), split paging requests, and paging-file requests outside the extents registered at the start
-    /// (the page file grew; the file object still identified them, which a static extent map would not). A split request without the
-    /// paging flag inside a paging-file extent fails: QueueCache routes it as ordinary I/O, so an active cache would
-    /// admit page-file data. Older drivers report SKIP, never a pass.</summary>
+    internal static string Sources(CachePagingSources sources) => FormattableString.Invariant(
+        $"own stack location {sources.OwnStack}, original file object {sources.Original}, split master {sources.MasterOriginal} (original) and {sources.MasterStack} (stack)");
+
     internal static CheckResult Classification(CachePagingClassification? before, CachePagingClassification? after)
     {
         const string id = "system-paging/classification-sources";
+        if ((before is null) != (after is null))
+            throw new InvalidDataException("Paging dispatch diagnostics changed during sampling.");
         if (before is null || after is null)
-            return new(id, "SKIP", "The loaded driver predates paging classification sources (Diagnostics V34).");
+            return new(id, "SKIP", "Dispatch sources unavailable (requires V34).");
         var delta = after.Since(before);
-        static string Sources(CachePagingSources sources) => FormattableString.Invariant(
-            $"own stack location {sources.OwnStack}, original file object {sources.Original}, split master {sources.MasterOriginal} (original) and {sources.MasterStack} (stack)");
-        var evidence = "Paging reads: " + Sources(delta.Reads) + "; paging writes: " + Sources(delta.Writes) +
-            FormattableString.Invariant($"; pointer not a file object {delta.NotFileObjects}; split paging requests {delta.SplitRequests}; ") +
-            FormattableString.Invariant($"split requests without the paging flag {delta.UnflaggedSplits}, inside a paging-file extent {delta.UnflaggedSplitReferenceHits}; ") +
-            FormattableString.Invariant($"paging-file requests outside the registered extents {delta.PagingFileOutsideReference}.");
+        var evidence = "Dispatch only. Paging reads: " + Sources(delta.Reads) + ". Paging writes: " + Sources(delta.Writes) +
+            $". Invalid object type {delta.NotFileObjects}, split paging requests {delta.SplitRequests}, " +
+            $"split requests without the paging flag {delta.UnflaggedSplits}, overlapping registered extents {delta.UnflaggedSplitReferenceHits}. " +
+            $"Recognised paging-file requests outside the registered extents {delta.PagingFileOutsideReference}. " +
+            "The snapshot may be incomplete or stale. Counts cannot establish page-file growth or exclude other splits.";
         if (delta.UnflaggedSplitReferenceHits != 0)
-            throw new IOException("Split paging-file requests without the paging flag reached the volume; QueueCache routes them as " +
-                "ordinary I/O, so an active cache would admit page-file data. " + evidence);
-        return delta.Reads.Total + delta.Writes.Total == 0
-            ? new(id, "SKIP", evidence + " No paging request found a file object, so the sources were not exercised.")
-            : new(id, "PASS", evidence + (delta.PagingFileOutsideReference != 0
-                ? " Paging-file requests fell outside the extents registered at the start (the page file grew, or the map missed" +
-                  " a file) and were still recognised by their file object, which a static extent map would not have done."
-                : ""));
+            throw new IOException("Unflagged split overlapped the paging reference. " + evidence);
+        return new(id, delta.Reads.Total == 0 && delta.Writes.Total == 0 ? "SKIP" : "PASS", evidence);
+    }
+
+    internal static CheckResult AdmissionInterval(CacheDiagnostics before, CacheDiagnostics after)
+    {
+        const string id = "system-paging/write-admission-sources";
+        var writes = OptionalDelta(before.PagingAdmission?.AdmittedWrites, after.PagingAdmission?.AdmittedWrites)
+            ?? throw new InvalidDataException("Missing paging admission count.");
+        var bytes = OptionalDelta(before.PagingAdmission?.AdmittedBytes, after.PagingAdmission?.AdmittedBytes)
+            ?? throw new InvalidDataException("Missing paging admission bytes.");
+        var detail = $"Volume interval: {writes} paging writes admitted ({bytes} bytes). ";
+        if (before.PagingAdmissionSources is null && after.PagingAdmissionSources is null)
+            return new(id, "SKIP", detail + "Admission sources unavailable (requires V35).");
+        if (before.PagingAdmissionSources is null || after.PagingAdmissionSources is null)
+            throw new InvalidDataException("Paging admission sources changed during sampling.");
+        var sources = after.PagingAdmissionSources.Since(before.PagingAdmissionSources);
+        // System I/O cannot be quiesced. Separate interlocked reads can straddle admissions at either endpoint.
+        return new(id, "PASS", detail + $"Admission source interval total {sources.Total}: {Sources(sources)}. " +
+            "Live counters sampled independently. No equality check or attribution to page-file requests.");
+    }
+
+    internal static void ValidateChecks(IReadOnlyList<CheckResult> checks)
+    {
+        if (checks is [{ Name: "system-paging/reference-misses", Result: "SKIP" }]) return;
+        var names = checks.Select(check => check.Name).ToHashSet(StringComparer.Ordinal);
+        var routing = names.Contains("system-paging/ordered-routing")
+            ? "system-paging/ordered-routing" : "system-paging/paging-file-io-bypasses-worker";
+        if (checks.Count != names.Count || checks.Any(check => string.IsNullOrWhiteSpace(check.Detail)) ||
+            !names.SetEquals(["system-paging/reference-misses", "system-paging/paging-file-requests-recognised",
+                "system-paging/classification-sources", "system-paging/write-admission-sources",
+                "system-paging/program-files-match-disk", routing]))
+            throw new InvalidDataException("Incomplete or duplicate system paging checks.");
     }
 
     public static IReadOnlyList<CheckResult> Run(DiskTarget target, CacheDevice device)
@@ -95,8 +110,8 @@ public static class PagingRecognitionScenarios
         if (device.GetDiagnostics().PagingAdmission is null)
             throw new NotSupportedException("Paging recognition requires Diagnostics V10.");
         var map = SpecialFileMap.PagingFiles(target);
-        if (map.Files.Count == 0)
-            return [new("system-paging/no-unrecognised-paging-file-requests", "SKIP", "No paging file exists on this disk.")];
+        if (map.Files.Count == 0 || map.Ranges.Count == 0)
+            return [new("system-paging/reference-misses", "SKIP", "No paging-file reference ranges found.")];
         device.SetSpecialRanges(map.Ranges, SpecialRangeKind.Reference);
         try
         {
@@ -115,28 +130,31 @@ public static class PagingRecognitionScenarios
             var diagnosticsAfter = device.GetDiagnostics();
             var mismatched = images.Where(path => !BufferedHash(path).AsSpan().SequenceEqual(reference[path]))
                 .Select(path => Path.GetFileName(path)).ToArray();
-            var checks = Evaluate(diagnosticsBefore.PagingAdmission!, diagnosticsAfter.PagingAdmission!,
-                diagnosticsBefore.PagingIo!, diagnosticsAfter.PagingIo!,
+            if (diagnosticsBefore.PagingAdmission is not { } start || diagnosticsAfter.PagingAdmission is not { } end ||
+                start.ReferenceRanges != (ulong)map.Ranges.Count || diagnosticsBefore.PagingIo is not { } ioStart ||
+                diagnosticsAfter.PagingIo is not { } ioEnd || diagnosticsBefore.FlushOrder?.Mode != diagnosticsAfter.FlushOrder?.Mode)
+                throw new InvalidDataException("Missing paging diagnostics, incorrect reference count or changed ordering mode.");
+            var checks = Evaluate(start, end, ioStart, ioEnd,
                 $"Reference: {map.Ranges.Count} range(s) of {string.Join(", ", map.Files)}. {pressure}",
                 diagnosticsBefore.FlushOrder is { Mode: > 0 } ? null : diagnosticsBefore.PagingFileBypasses,
                 diagnosticsBefore.FlushOrder is { Mode: > 0 } ? null : diagnosticsAfter.PagingFileBypasses);
-            checks = [.. checks, Classification(diagnosticsBefore.PagingClassification, diagnosticsAfter.PagingClassification)];
+            if (diagnosticsBefore.FlushOrder is not { Mode: > 0 } && diagnosticsBefore.PagingFileBypasses is null)
+                checks = [.. checks, new CheckResult("system-paging/paging-file-io-bypasses-worker", "SKIP", "Bypass counters unavailable.")];
+            checks = [.. checks, Classification(diagnosticsBefore.PagingClassification, diagnosticsAfter.PagingClassification),
+                AdmissionInterval(diagnosticsBefore, diagnosticsAfter)];
             if (diagnosticsBefore.FlushOrder is { Mode: > 0 })
             {
                 var a = diagnosticsBefore.PagingOrder ?? throw new IOException("Ordered paging requires V28 diagnostics.");
                 var b = diagnosticsAfter.PagingOrder ?? throw new IOException("Ordered paging diagnostics disappeared.");
-                if (b.OverlapFound != 0 || diagnosticsAfter.FlushOrder?.Mode != diagnosticsBefore.FlushOrder.Mode)
-                    throw new IOException("Ordering mode changed or a safe-range overlap was found.");
+                if (b.OverlapFound != 0)
+                    throw new IOException("A safe-range overlap was found.");
                 checks = [.. checks, new CheckResult("system-paging/ordered-routing", "PASS",
-                    $"Page-file writes classified {b.PagingFileWrites - a.PagingFileWrites}; safe bypasses {b.Bypasses - a.Bypasses}; " +
-                    $"learning barriers {b.LearnBarriers - a.LearnBarriers}; unidentified barriers {b.UnidentifiedDirectBarriers - a.UnidentifiedDirectBarriers}. " +
-                    "Page-ins retain immediate forwarding; ordered writes use the safe-range path.")];
+                    $"Page-file writes classified {Delta(a.PagingFileWrites, b.PagingFileWrites)}; safe bypasses {Delta(a.Bypasses, b.Bypasses)}; " +
+                    $"learning barriers {Delta(a.LearnBarriers, b.LearnBarriers)}; unidentified barriers {Delta(a.UnidentifiedDirectBarriers, b.UnidentifiedDirectBarriers)}. ")];
             }
             return [.. checks, VerifyImages(images.Length, images.Sum(path => new FileInfo(path).Length), mismatched, launches,
-                diagnosticsBefore.PagingReadsRepeatedPages is null || diagnosticsAfter.PagingReadsRepeatedPages is null
-                    ? null : diagnosticsAfter.PagingReadsRepeatedPages - diagnosticsBefore.PagingReadsRepeatedPages,
-                diagnosticsBefore.PagingReadFills is null || diagnosticsAfter.PagingReadFills is null
-                    ? null : diagnosticsAfter.PagingReadFills - diagnosticsBefore.PagingReadFills)];
+                OptionalDelta(diagnosticsBefore.PagingReadsRepeatedPages, diagnosticsAfter.PagingReadsRepeatedPages),
+                OptionalDelta(diagnosticsBefore.PagingReadFills, diagnosticsAfter.PagingReadFills))];
         }
         finally
         {

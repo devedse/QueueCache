@@ -181,7 +181,8 @@ static void Publish(QC_CACHE* c)
     c->Diagnostics.OrderedFlushesPending = c->OrderedFlushes;
     c->Diagnostics.PagingLearnPending = c->PagingLearners;
     c->Diagnostics.SnapshotPreparationsPending = c->SnapshotPreparations;
-    c->DiagnosticsSnapshot = c->Diagnostics;
+    // V35 is sampled live in QcCacheDiagnostics. Keep it out of the per-I/O snapshot copy.
+    RtlCopyMemory(&c->DiagnosticsSnapshot, &c->Diagnostics, QcDiagnosticsV34Size);
     c->Performance.Version = 5;
     c->Performance.Size = sizeof(QC_PERFORMANCE);
     c->Performance.TimingEnabled = c->Timing != 0;
@@ -337,6 +338,7 @@ void QcCacheDiagnostics(QC_CACHE* c, QC_DIAGNOSTICS* output)
     {
         output->PagingReadSources[index] = InterlockedCompareExchange64(&c->PagingReadSources[index], 0, 0);
         output->PagingWriteSources[index] = InterlockedCompareExchange64(&c->PagingWriteSources[index], 0, 0);
+        output->PagingAdmissionSources[index] = InterlockedCompareExchange64(&c->PagingAdmissionSources[index], 0, 0);
     }
     output->PagingNotFileObjects = InterlockedCompareExchange64(&c->PagingNotFileObjects, 0, 0);
     output->PagingSplitRequests = InterlockedCompareExchange64(&c->PagingSplitRequests, 0, 0);
@@ -367,7 +369,7 @@ static void RecordMaximum(volatile LONG64* target, ULONG value)
 //    built by the memory or cache manager carries its file there and in the file system's stack location, and a file
 //    system passes it down unsplit for a single run. No documented field gives a driver below the file system that
 //    file, and no range map replaces it (a page file grows at run time): without it every buffered and mapped write
-//    would take the direct path (T085: 0 of 256 MiB admitted). Kept, with V34 counting each request it decides. A
+//    would take the direct path (T085: 0 of 256 MiB admitted). V34 counts dispatch lookups and V35 counts admitted writes. A
 //    request a driver builds itself has it zero (IoAllocateIrp initializes the packet): unknown origin.
 // 3. A request the file system split (IRP_ASSOCIATED_IRP, a documented flag, and the documented
 //    AssociatedIrp.MasterIrp): the master's original file object, else the master's current stack location, which is
@@ -432,6 +434,8 @@ static void RecordUnflaggedSplit(QC_CACHE* c, PIRP irp)
     const LONGLONG offset = read ? stack->Parameters.Read.ByteOffset.QuadPart : stack->Parameters.Write.ByteOffset.QuadPart;
     const ULONG length = read ? stack->Parameters.Read.Length : stack->Parameters.Write.Length;
     InterlockedIncrement64(&c->UnflaggedPagingSplits);
+    if (offset < 0 || !length || offset > MAXLONGLONG - length)
+        return;
     KIRQL irql;
     KeAcquireSpinLock(&c->RangeLock, &irql);
     const bool inside = RangesOverlap(c->Reference, c->ReferenceCount, offset, offset + length);
@@ -499,17 +503,19 @@ bool QcCacheRecordPagingIo(QC_CACHE* c, PIRP irp)
             InterlockedIncrement64(&c->PagingFileRequests);
             if (write) InterlockedIncrement64(&c->PagingFileWriteRequests);
         }
-        // A recognised paging-file request outside every registered reference extent (V34) shows that a map of
-        // extents taken earlier would have missed it: the page file grew since.
-        KIRQL irql;
-        KeAcquireSpinLock(&c->RangeLock, &irql);
-        const bool registered = c->ReferenceCount != 0;
-        const bool inside = RangesOverlap(c->Reference, c->ReferenceCount, offset, offset + length);
-        KeReleaseSpinLock(&c->RangeLock, irql);
-        if (!pagingFile && inside)
-            InterlockedIncrement64(&c->PagingReferenceMisses);
-        else if (pagingFile && registered && !inside)
-            InterlockedIncrement64(&c->PagingFileOutsideReference);
+        // Dispatch precedes bounds validation. Invalid ranges contribute to neither extent observation.
+        if (offset >= 0 && length && offset <= MAXLONGLONG - length)
+        {
+            KIRQL irql;
+            KeAcquireSpinLock(&c->RangeLock, &irql);
+            const bool registered = c->ReferenceCount != 0;
+            const bool inside = RangesOverlap(c->Reference, c->ReferenceCount, offset, offset + length);
+            KeReleaseSpinLock(&c->RangeLock, irql);
+            if (!pagingFile && inside)
+                InterlockedIncrement64(&c->PagingReferenceMisses);
+            else if (pagingFile && registered && !inside)
+                InterlockedIncrement64(&c->PagingFileOutsideReference);
+        }
     }
     // These last-request fields are diagnostic breadcrumbs, not an atomic tuple.
     InterlockedExchange64(&c->PagingLastMajor, stack->MajorFunction);
@@ -1113,9 +1119,9 @@ static bool RangesOverlap(const QC_SPECIAL_RANGE* ranges, ULONG count, LONGLONG 
 // of a paging file keeps its file object, so no layout map is needed. Unknown
 // origin, high IRQL, a paging file or a forced-direct range: ordered direct path.
 // Callers own irp (not yet completed or forwarded), as RequestFileObject requires.
-static bool ApplicationPaging(QC_CACHE* c, PIRP irp, LONGLONG first, LONGLONG end)
+static bool ApplicationPaging(QC_CACHE* c, PIRP irp, LONGLONG first, LONGLONG end, ULONG* source = nullptr)
 {
-    auto fileObject = RequestFileObject(irp);
+    auto fileObject = RequestFileObject(irp, source);
     if (!fileObject || KeGetCurrentIrql() > APC_LEVEL || FsRtlIsPagingFile(fileObject))
         return false;
     KIRQL irql;
@@ -3264,7 +3270,7 @@ static NTSTATUS RunPagingLearn(QC_CACHE* c, const QC_PAGING_READ* entry)
 // Returned by a caller-thread attempt before it changes anything.
 static constexpr NTSTATUS QcCallerPathDeclined = STATUS_RETRY;
 static NTSTATUS FinishWrite(QC_CACHE* c, PIRP irp, LONGLONG offset, ULONG length, const ULONG* slots,
-                            bool writeThrough, bool pagingIo);
+                            bool writeThrough, bool pagingIo, ULONG pagingSource);
 // callerPath: QcCacheTryCallerPath. Anything that would wait, forward to the
 // disk or take a barrier returns QcCallerPathDeclined before any change.
 // Strict (#16): a version that just became dirty begins a separate piece of unwritten data, unless the
@@ -3302,7 +3308,9 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
         irp->IoStatus.Information = 0;
         return STATUS_SUCCESS;
     }
-    if (!QcShouldCacheDataIo(pagingIo, pagingIo && ApplicationPaging(c, irp, offset.QuadPart, offset.QuadPart + length)))
+    ULONG pagingSource = QcPagingSourceNone;
+    if (!QcShouldCacheDataIo(pagingIo, pagingIo &&
+            ApplicationPaging(c, irp, offset.QuadPart, offset.QuadPart + length, &pagingSource)))
     {
         InterlockedIncrement64(&c->PagingDirectWrites);
         return DirectWrite(c, irp, offset.QuadPart, length);
@@ -3643,13 +3651,13 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
         block += count * Chunk;
     }
     return FinishWrite(c, irp, offset.QuadPart, length, admittedSlot != NoSlot ? &admittedSlot : nullptr,
-                       writeThrough, pagingIo);
+                       writeThrough, pagingIo, pagingSource);
 }
 // Publishes a copied write: its sectors become valid and its blocks stop Filling.
 // slots: one index per block, or null to look up the (newest, Filling) versions.
 // Caller holds Mutex; it is released on return.
 static NTSTATUS FinishWrite(QC_CACHE* c, PIRP irp, LONGLONG offset, ULONG length, const ULONG* slots,
-                            bool writeThrough, bool pagingIo)
+                            bool writeThrough, bool pagingIo, ULONG pagingSource)
 {
     const auto firstBlock = offset / Chunk * Chunk;
     const auto end = offset + length;
@@ -3687,6 +3695,8 @@ static NTSTATUS FinishWrite(QC_CACHE* c, PIRP irp, LONGLONG offset, ULONG length
     if (pagingIo)
     {
         InterlockedIncrement64(&c->PagingAdmittedWrites);
+        if (pagingSource < QcPagingSources)
+            InterlockedIncrement64(&c->PagingAdmissionSources[pagingSource]);
         InterlockedAdd64(&c->PagingAdmittedBytes, length);
     }
     irp->IoStatus.Information = length;
@@ -4279,7 +4289,7 @@ static NTSTATUS CopyOffloadedWrite(QC_CACHE* c, const QC_PAGING_READ* entry, ULO
     }
     AcquireCache(c);
     auto status = FinishWrite(c, entry->Irp, offset, static_cast<ULONG>(end - offset), slots,
-                              entry->WriteThrough != FALSE, false);
+                              entry->WriteThrough != FALSE, false, QcPagingSourceNone);
     // Barriers and direct paging writes wait on Changed for Filling blocks.
     KeSetEvent(&c->Changed, IO_NO_INCREMENT, FALSE);
     return status;

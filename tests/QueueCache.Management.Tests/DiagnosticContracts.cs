@@ -5,6 +5,8 @@ using System.Xml.Linq;
 using QueueCache.Developer.Verification;
 using QueueCache.Management;
 using QueueCache.Operations;
+using Profile = QueueCache.Operations.AppWriteProfileScenarios;
+using Recognition = QueueCache.Operations.PagingRecognitionScenarios;
 
 internal static class DiagnosticContracts
 {
@@ -36,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 233, "plan 233 isolates Fast shared-block admission");
+        Check(VerificationPlan.Version == 234, "plan 234 separates paging dispatch, admission and settlement");
         RunDisableRetryContracts(Check, Reject);
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
@@ -313,7 +315,24 @@ internal static class DiagnosticContracts
                 new CachePagingSources(5, 60, 7, 8), 2, 9, 11, 10, 12) &&
             classification.PowerRequests == new CachePowerRequests(2, 5, 4, 0, 1_234_567) &&
             classification.PagingClassification.Writes.Total == 80 && classification.PagingClassification.Writes.Reserved == 67 &&
-            CacheDiagnostics.CurrentWireSize == CacheDiagnostics.PagingClassificationWireSize, "V34 paging classification field offsets");
+            classification.PagingAdmissionSources is null && classificationWire.Length == 1704, "V34 paging classification field offsets");
+        var admissionWire = new byte[CacheDiagnostics.CurrentWireSize];
+        classificationWire.CopyTo(admissionWire, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(admissionWire, 35);
+        BinaryPrimitives.WriteUInt32LittleEndian(admissionWire.AsSpan(4), 1736);
+        for (var i = 0; i < 4; ++i)
+            BinaryPrimitives.WriteUInt64LittleEndian(admissionWire.AsSpan(1704 + i * 8), (ulong)(i + 11));
+        var v35 = CacheDiagnostics.Decode(admissionWire);
+        Check(v35.PagingAdmissionSources == new CachePagingSources(11, 12, 13, 14) &&
+            (v35 with { PagingAdmissionSources = null }) == classification, "V35 appends four admission sources after unchanged V34");
+        Reject(() => CacheDiagnostics.Decode(admissionWire[..^1]));
+        Reject(() => CacheDiagnostics.Decode(admissionWire[..1704]));
+        BinaryPrimitives.WriteUInt32LittleEndian(admissionWire, 34);
+        Reject(() => CacheDiagnostics.Decode(admissionWire));
+        BinaryPrimitives.WriteUInt32LittleEndian(admissionWire.AsSpan(4), 1704);
+        Check(CacheDiagnostics.Decode(admissionWire[..1704]) == classification, "V34 negotiated prefix and version");
+        Reject(() => CacheDiagnostics.Decode(admissionWire));
+        PagingEvidenceContracts(Check, Reject, v35);
         Classification(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         Check(CacheDiagnostics.Decode(classificationWire).PagingClassification is { Reads.Total: 0, Writes.Total: 0, UnflaggedSplits: 0 },
             "V34 before any paging request");
@@ -1365,6 +1384,96 @@ internal static class DiagnosticContracts
         Console.WriteLine("Attribution and priority/affinity contracts passed (no driver access).");
         TraceToolSmoke.RunOptional();
     }
+
+#pragma warning disable CA1416 // Pure counter and reply contracts, no native calls.
+    private static void PagingEvidenceContracts(Action<bool, string> check, Action<Action> reject, CacheDiagnostics sample)
+    {
+        static void Fail(Action action)
+        {
+            try { action(); } catch (IOException) { return; }
+            throw new Exception("Expected paging evidence failure.");
+        }
+        foreach (var suite in new[] { "app-write-profile", "system-paging-recognition" })
+            check(VerificationPlan.Integrity(new VerificationOptions(suite.StartsWith("system") ? "C:" : "Q:", suite))
+                .SequenceEqual([new IntegrityCase(suite + "-v234", suite)]), "immutable plan 234 paging case");
+        const ulong file = 256UL << 20;
+        var zero = new CachePagingSources(0, 0, 0, 0);
+        var dispatch = new CachePagingClassification(zero, new(0, 250, 8, 0), 0, 8, 0, 0, 0);
+        var d = new Profile.Counters(file, file, 1, 2, 3, file, 10, 260, dispatch, 2, new(1, 2, 3, 4));
+        var close = new Profile.Observation("buffered-close", 500, 60_092,
+            d with { Accepted = 248_722_227, PagingAdmittedBytes = 248_722_227, PagingWriteBytes = 248_722_227 });
+        var flush = new Profile.Observation("buffered-flush", 500, 100, d);
+        var mapped = flush with { Mode = "mapped-flush", Delta = d with { Accepted = 268UL << 20 } };
+        Profile.Observation[] modes = [close, flush, mapped];
+        check(Profile.VerifyAdmission(modes).Result == "PASS" && close.Describe().Contains("237.2 MiB") &&
+            close.Describe().Contains("timed out: yes") && close.Describe().Contains("241591911 bytes (90%)") &&
+            !close.Describe().Contains("all bytes") && flush.Describe().Contains("timed out: no") &&
+            flush.Describe().Contains("512 MiB/s") && mapped.Describe().Contains("268.0 MiB") && d.Arrived == file,
+            "timeout independent of 90% admission, no double counting or capping volume traffic");
+        var forwarded = d with { Accepted = 0, PagingAdmittedBytes = 0, PagingAdmittedWrites = 0, AdmissionSources = zero };
+        check(forwarded.Arrived == file, "forwarded bytes contribute to arrival only");
+        Fail(() => Profile.VerifyAdmission([close, flush with { Delta = forwarded }, mapped]));
+        Fail(() => Profile.VerifyAdmission([close, flush with { Delta = d with { Accepted = 241591910 } }, mapped]));
+        check(Profile.VerifyAdmission([close, flush with { Delta = d with { Accepted = 241591911 } }, mapped]).Result == "PASS",
+            "smallest whole-byte 90% admission");
+        foreach (var partial in new Profile.Observation[][] { [], [close, mapped], [close, flush, flush] })
+        {
+            reject(() => Profile.VerifyAdmission(partial));
+            reject(() => Profile.VerifyClassification(partial));
+        }
+        var result = Profile.VerifyClassification(modes);
+        check(result.Result == "PASS" && result.Detail.Contains("original file object 250") &&
+            result.Detail.Contains("Admission 10 paging writes") && result.Detail.Contains("original file object 2, split master 3") &&
+            result.Detail.Contains("without file object 2") && result.Detail.Contains("drain 3"), "dispatch and admission differ");
+        CheckResult Classify(Profile.Counters delta) => Profile.VerifyClassification([close, flush with { Delta = delta }, mapped]);
+        foreach (var missing in new[] { d with { Classification = null }, d with { AdmissionSources = null },
+            d with { NoFileObjectWrites = null }, d with { PagingWriteRequests = 0 }, forwarded })
+            check(Classify(missing).Result == "SKIP", "missing or unexercised admission evidence");
+        foreach (var mismatch in new[] { zero, new(1, 2, 3, 3), new(1, 2, 3, 5) })
+            Fail(() => Classify(d with { AdmissionSources = mismatch }));
+        foreach (var bad in new[] { d with { Accepted = 0 }, d with { PagingWriteBytes = 0 },
+            d with { PagingAdmittedBytes = 0 }, d with { PagingAdmittedWrites = 9 }, d with { PagingWriteRequests = 0 },
+            d with { PagingForwardedWrites = 0 }, d with { ForwardedWrites = 0 }, d with { GeneratedWrites = 0 },
+            d with { NoFileObjectWrites = 1 }, d with { NoFileObjectWrites = null }, d with { AdmissionSources = null },
+            d with { AdmissionSources = new(0, 3, 3, 4) }, d with { Classification = null } })
+            reject(() => bad.Since(d));
+        foreach (var bad in new[] { sample with { PagingAdmission = null }, sample with { PagingIo = null },
+            sample with { LowerSources = null } })
+            reject(() => Profile.Sample(0, bad));
+
+        var polls = 0;
+        CacheDiagnostics Writeback() => sample with
+        {
+            PagingIo = sample.PagingIo! with { WriteBytes = (ulong)Math.Min(++polls, 18) }
+        };
+        check(Profile.Read(Writeback, () => file).PagingWriteBytes == 18 && polls == 20,
+            "sustained writeback can settle after more than eight unstable pairs");
+
+        var admission = new CachePagingAdmission(10, file, 0, 10, 1, 2, 0, 0, 3);
+        var io = new CachePagingIo(5, 0, 5, 0, 0, 0, 0, 0, 0);
+        foreach (var bad in new[] { admission with { NoFileObject = 0 }, admission with { HighIrql = 0 },
+            admission with { ReferenceRanges = 0 }, admission with { PagingFileRequests = 0 } })
+            reject(() => Recognition.Evaluate(admission, bad, io, io, "sample"));
+        reject(() => Recognition.Evaluate(admission, admission, io, io with { WriteRequests = 4 }, "sample"));
+        reject(() => Recognition.Evaluate(admission, admission, io, io, "sample", 1, null));
+        reject(() => Recognition.Evaluate(admission, admission, io, io, "sample", 1, 0));
+        check(Recognition.Evaluate(admission, admission, io, io, "idle").All(c => c.Result == "SKIP"),
+            "idle reference interval is not a recognition pass");
+        Fail(() => Recognition.Evaluate(admission, admission with { ReferenceMisses = 1 }, io, io, "sample"));
+        Fail(() => Recognition.Classification(dispatch, dispatch with { UnflaggedSplits = 2, UnflaggedSplitReferenceHits = 1 }));
+        reject(() => Recognition.Classification(dispatch, null));
+        var live = sample with { PagingAdmission = admission };
+        var older = live with { PagingAdmissionSources = null };
+        check(Recognition.AdmissionInterval(older, older).Result == "SKIP", "V34 has no admission sources");
+        reject(() => Recognition.AdmissionInterval(live, older));
+        reject(() => Recognition.AdmissionInterval(live, live with { PagingAdmissionSources = zero }));
+        var interval = Recognition.AdmissionInterval(live, live with { PagingAdmission = admission with { AdmittedWrites = 11 } });
+        check(interval.Detail.Contains("1 paging writes") && interval.Detail.Contains("interval total 0") &&
+            interval.Detail.Contains("independently"), "busy system interval explicitly reports separate observations");
+        reject(() => Profile.ValidateChecks([result]));
+        reject(() => Recognition.ValidateChecks([interval]));
+    }
+#pragma warning restore CA1416
 
     private static void RunTreeDecisionContracts(Action<bool, string> check, Action<Action> reject)
     {

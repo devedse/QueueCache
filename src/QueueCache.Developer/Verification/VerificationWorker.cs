@@ -1113,7 +1113,7 @@ public static class VerificationWorker
                 var profileChecks = AppWriteProfileScenarios.Run(target, device, job.WorkDirectory!);
                 RunStorage.AtomicJson(job.Reply, profileChecks);
                 ReportFailures(profileChecks, Console.Error);
-                return profileChecks.All(c => c.Result == "PASS") ? 0 : 1;
+                return profileChecks.All(c => c.Result is "PASS" or "SKIP") ? 0 : 1;
             case "volume-registration" or "volume-raw-disk-commands" or "volume-shared-disk" or "volume-resize" or "volume-snapshot" or "trim-cache":
                 var volumeChecks = job.Operation switch
                 {

@@ -56,8 +56,8 @@ internal static class VerificationCommands
               system-active-image Guarded Fast and Strict 349 MiB BMP byte workloads using normal C: activation.
                                  Accepts reconciled system usage paths and restores C: disabled/released.
               system-paging-recognition Guarded C: page-file recognition under bounded memory pressure; no cache change but
-                                 drop-clean. Zero reference misses, no split page-file request without the paging flag;
-                                 reports which request field gave each paging request its file object (Diagnostics V34).
+                                 drop-clean. Checks sampled reference misses and unflagged split overlaps against
+                                 registered extents. Reports dispatch (V34) and separate admission intervals (V35).
               policies           Sector regressions, sustained foreground/drain proof, six policies and disk-byte verification.
                                  No DiskSpd needed.
               disable-retry      Fail Disable during a drain write and a flush, Retry, overwrite while paused, then plain
@@ -68,8 +68,9 @@ internal static class VerificationCommands
                                  --repeats 1, --soak-seconds 60..3600 (default 240). Lab disk volumes only.
               pressure           Deferred-age, Idle, watermark and capacity/backpressure byte checks.
                                  Separate from full; no DiskSpd needed.
-              app-write-profile  Buffered, flushed and memory-mapped 256 MiB writes into a fresh 1 GiB Fast cache: each must
-                                 reach RAM; reports the file-object source of their paging writes and the lower writes.
+              app-write-profile  Buffered, flushed and mapped 256 MiB writes into a fresh 1 GiB Fast cache. Requires
+                                 90% volume-wide RAM admission per mode. Reports 60 s settlement timeouts, lower writes
+                                 and paging write sources at dispatch (V34) and admission (V35).
               paging-read-progress  Mapped page-in behind queued application flush during held explicit flush;
                                  --budget-mib 256, non-OS NTFS lab. Native/service witnesses and byte oracles.
               flush-order        Sixteen dependency/version/fault/capacity/TRIM/flush/direct-fallback/setting checks for write ordering, on lab NTFS.

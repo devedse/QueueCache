@@ -21,7 +21,7 @@ still to do. Open items link to their details.
 | [Fast mode without write ordering: a crash can damage the file system](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash) | ❌ | By design: write ordering stays off by default because programs that flush very often slow down. Qualified for NTFS data drives; the C: results are in the next row. See the fixed #13 row |
 | [Write ordering on C:](https://github.com/devedse/QueueCache/issues/32) | ❌ | Qualification tests done; all seven ordered C: cut kinds have passed; the scope decision is open. Bounded live correctness passed on 0.4.897.1 to 0.4.909.1. The cost comparison found that a TRIM waiting behind a large save-point backlog held C: for 262 s (fixed in plan 216, validated), then that an explicit cache flush behind the same backlog held every C: request for 386 s; plan 217 lets that flush wait without holding other requests (validated on 0.4.909.1). The fresh cost comparison then passed: normal use 1.3% slower, memory pressure no slower, longest pause 0.32 s. Power cuts with ordering on (0.4.910.1/0.4.912.1): 6 of 7 passed with NTFS clean and untouched files exact; the page-file growth cut was not made in five attempts, because Windows did not grow the page file while the slowed write-out was behind. Plans 219/220 (0.4.917.1) let page-file growth and its first writes proceed without holding C:; then the growth cut and the page-file cut passed and the cost comparison passed again (normal use and pressure no slower, longest pause 0.56 s). The same early-churn cut with ordering off damaged NTFS on C:. Plans 221–224 let a copy and a shadow copy (restore points, backups, `chkdsk /scan`) go ahead without holding C: behind the backlog (before, a shadow copy failed after about 6 minutes with C: held); `chkdsk /f`, defragmentation and a restart still wait for it ([probes](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash)). The release regression passed on 0.4.912.1, 0.4.917.1 and the final build 0.4.923.1. The [final off-versus-on comparison](PERFORMANCE.md#c-ordering-final-32) found CrystalDiskMark writes 27% to 98% lower and flushed data taking 7× to 57× as long to reach the disk. Earlier coverage failures are retained. The app offers it only with a matching V28 driver. |
 | [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
-| [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | Found by review (stabilization R11), never observed to fail. Kept: below the file system no documented field names the file of an unsplit paging request, and without it buffered and mapped writes could not use RAM. The build after 0.4.932.1 counts which field decided each paging request (Diagnostics V34) and the guarded `system-paging-recognition` check now fails if a split page-file request arrives without the paging flag (such a request is treated as ordinary I/O). On the VM with 0.4.947.1, `system-paging-recognition` on C: under Driver Verifier passed (no split page-file request without the paging flag, none outside the registered extents; the page file did not grow) and `app-write-profile` admitted at least 92.7% in every mode with no lower write during admission |
+| [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | File-object lifetime and unflagged splits remain open. The 0.4.947.1 VM sample had zero reference misses. Plan 234 separates dispatch from actual paging write admission and records settlement timeouts. |
 | [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | Production signing not done; the publisher's packaging path for Microsoft-signed drivers is ready (stabilization R13) |
 | [Raw disk reads and writes bypass the cache](#raw-disk-reads-and-writes-bypass-the-cache-by-design) | ❌ | By design |
 | [Strict: scattered writes run at the disk's speed](#strict-scattered-writes-run-at-the-disks-speed-by-design) | ❌ | By design since 0.4.825.1 ([#16](https://github.com/devedse/QueueCache/issues/16): a flush no longer stops writing for minutes) |
@@ -648,11 +648,15 @@ the file object; pointers that were not file objects; split paging requests; spl
 requests without the paging flag whose master is paging I/O, and those inside a
 registered page-file extent; and page-file requests outside the registered extents. Each
 is an interlocked increment on paging I/O only; the two extent checks take the range
-lock as the existing miss check does. Plan 230 versions two maintained cases:
-`app-write-profile-v230` reports the source of each mode's paging writes and the lower
-writes during the mode, and `system-paging-recognition-v230` reports the sources of
-page-ins and page-file writes under pressure and whether the page file grew, and fails
-on a split page-file request without the paging flag.
+lock as the existing miss check does.
+
+Plan 234 (R11b) adds Diagnostics V35 counts by file-object source at actual
+paging write admission. The application profile checks these against admission
+deltas and reports settlement separately from its 90% aggregate threshold.
+The system case reports independent live intervals. Its reference misses cover
+only valid paging-flagged overlaps with a file object at or below APC_LEVEL.
+Unflagged splits have a separate overlap counter. Classification policy is unchanged.
+Windows driver and VM verification of V35 remain open.
 
 On the VM with 0.4.947.1, the first build with V34 (not repeated on 0.4.948.1):
 
@@ -667,7 +671,7 @@ On the VM with 0.4.947.1, the first build with V34 (not repeated on 0.4.948.1):
   of 237.2, 261.0 and 268.0 MiB for 256 MiB workloads, with no lower writes in the
   sampled intervals. The first met the 90% threshold but timed out waiting for all
   bytes after 60 seconds. Other traffic can contribute to these totals. Every observed
-  paging write used the original file object.
+  paging write with a source used the original file object at dispatch.
 
 Still open:
 
@@ -675,9 +679,8 @@ Still open:
    an associated request by its master is a policy change of its own: it would also move
    split application writes and reads onto the paging path.
 2. Removing the reserved field needs a documented source, or an extent map the driver
-   keeps current through growth; V34's outside-extent count shows how often a map taken
-   earlier would have treated page-file writes as cacheable. The page file did not grow
-   on the VM run, so its zero count says nothing about growth.
+   keeps current through growth. The registered snapshot can be incomplete or stale.
+   Outside-reference counts alone cannot establish growth or its absence.
 
 The Windows build (warnings as errors) compiled it in 0.4.947.1; host tests cover the V34
 decoder and both checks.

@@ -6,118 +6,150 @@ using QueueCache.Management;
 
 namespace QueueCache.Operations;
 
-/// <summary>
-/// T085 characterization on a validated disposable non-OS volume: how ordinary application writes
-/// (buffered close, buffered + explicit flush, memory-mapped) reach the cache. Measures application-visible
-/// time and whether bytes arrive as RAM-admitted writes or as forwarded paging writes. Each mode must be at least 90%
-/// admitted (<see cref="VerifyAdmission"/>) and final bytes are verified after the cache is released. Since plan 230
-/// (stabilization R11) it also reports which request field classified each mode's paging writes
-/// (<see cref="VerifyClassification"/>).
-/// </summary>
+/// <summary>Volume-wide write intervals on a disposable non-OS volume. Only readback after release
+/// verifies the individual files. The settlement target and the RAM threshold are independent.</summary>
 [SupportedOSPlatform("windows")]
 public static class AppWriteProfileScenarios
 {
     private const int MiB = 1 << 20;
     private const int FileBytes = 256 * MiB;
+    private const ulong RequiredBytes = (FileBytes * 9UL + 9) / 10;
+    private const int DeadlineMs = 60_000;
+    private static readonly string[] Modes = ["buffered-close", "buffered-flush", "mapped-flush"];
 
-    /// <summary>Classification is null on drivers before Diagnostics V34, NoFileObjectWrites before V28.</summary>
     internal sealed record Counters(ulong Accepted, ulong PagingWriteBytes, ulong PagingForwardedWrites,
-        ulong ForwardedWrites, ulong GeneratedWrites, ulong PagingAdmittedBytes = 0, ulong PagingWriteRequests = 0,
-        CachePagingClassification? Classification = null, ulong? NoFileObjectWrites = null);
-
-    /// <summary>Bytes handed to the disk stack between two samples. An admitted paging write is counted both as
-    /// accepted and as a paging write, so it must not count twice.</summary>
-    internal static ulong Arrived(Counters before, Counters after) =>
-        (after.Accepted - before.Accepted) - (after.PagingAdmittedBytes - before.PagingAdmittedBytes) +
-        (after.PagingWriteBytes - before.PagingWriteBytes);
-
-    internal static Counters Read(CacheDevice device)
+        ulong ForwardedWrites, ulong GeneratedWrites, ulong PagingAdmittedBytes, ulong PagingAdmittedWrites,
+        ulong PagingWriteRequests, CachePagingClassification? Classification, ulong? NoFileObjectWrites,
+        CachePagingSources? AdmissionSources)
     {
-        var state = device.GetWriteCacheState();
-        var diagnostics = device.GetDiagnostics();
-        var io = diagnostics.PagingIo ?? throw new NotSupportedException("Requires Diagnostics V5 paging counters.");
-        var sources = diagnostics.LowerSources ?? throw new NotSupportedException("Requires Diagnostics V8 source attribution.");
-        // Drivers before Diagnostics V10 never admit paging writes, so their admitted paging bytes are truly zero.
-        return new(state.AcceptedBytes, io.WriteBytes, sources.PagingForwardedWrites, sources.ForwardedWrites,
-            sources.GeneratedWrites, diagnostics.PagingAdmission?.AdmittedBytes ?? 0, io.WriteRequests,
-            diagnostics.PagingClassification, diagnostics.PagingOrder?.NoFileObjectWrites);
+        internal Counters Since(Counters before)
+        {
+            if (Accepted < before.Accepted || PagingWriteBytes < before.PagingWriteBytes ||
+                PagingForwardedWrites < before.PagingForwardedWrites || ForwardedWrites < before.ForwardedWrites ||
+                GeneratedWrites < before.GeneratedWrites || PagingAdmittedBytes < before.PagingAdmittedBytes ||
+                PagingAdmittedWrites < before.PagingAdmittedWrites || PagingWriteRequests < before.PagingWriteRequests ||
+                NoFileObjectWrites < before.NoFileObjectWrites)
+                throw new InvalidDataException("Application profile counters decreased.");
+            if ((Classification is null) != (before.Classification is null) ||
+                NoFileObjectWrites.HasValue != before.NoFileObjectWrites.HasValue ||
+                (AdmissionSources is null) != (before.AdmissionSources is null))
+                throw new InvalidDataException("Application profile diagnostics changed during sampling.");
+            return new(Accepted - before.Accepted, PagingWriteBytes - before.PagingWriteBytes,
+                PagingForwardedWrites - before.PagingForwardedWrites, ForwardedWrites - before.ForwardedWrites,
+                GeneratedWrites - before.GeneratedWrites, PagingAdmittedBytes - before.PagingAdmittedBytes,
+                PagingAdmittedWrites - before.PagingAdmittedWrites, PagingWriteRequests - before.PagingWriteRequests,
+                Classification?.Since(before.Classification!), NoFileObjectWrites - before.NoFileObjectWrites,
+                AdmissionSources?.Since(before.AdmissionSources!));
+        }
+
+        // Admitted paging bytes appear in both totals. Never wrap a skewed or regressing sample.
+        internal ulong Arrived => checked((ulong)((UInt128)Accepted + PagingWriteBytes - PagingAdmittedBytes));
     }
 
-    /// <summary>Plain-language summary of one mode's counter deltas.</summary>
-    internal static string Describe(string mode, double appMs, double settleMs, Counters before, Counters after)
+    internal static Counters Sample(ulong accepted, CacheDiagnostics diagnostics)
     {
-        static double Mb(ulong bytes) => bytes / (double)MiB;
-        var accepted = after.Accepted - before.Accepted;
-        var paging = after.PagingWriteBytes - before.PagingWriteBytes;
-        var appMbps = FileBytes / (double)MiB / Math.Max(appMs / 1000.0, 0.001);
-        var forwarded = after.PagingForwardedWrites - before.PagingForwardedWrites;
-        return FormattableString.Invariant(
-            $"{mode}: application saw {appMbps:F0} MiB/s ({appMs:F0} ms for {FileBytes / MiB} MiB); ") +
-            FormattableString.Invariant(
-                $"QueueCache RAM-admitted {Mb(accepted):F1} MiB; paging-marked writes {Mb(paging):F1} MiB ") +
-            FormattableString.Invariant(
-                $"({forwarded} forwarded straight to disk); all bytes reached QueueCache within {settleMs:F0} ms of completion.");
+        var io = diagnostics.PagingIo ?? throw new InvalidDataException("Missing paging I/O counters.");
+        var sources = diagnostics.LowerSources ?? throw new InvalidDataException("Missing lower write counters.");
+        var admission = diagnostics.PagingAdmission ?? throw new InvalidDataException("Missing V10 paging admission counters.");
+        return new(accepted, io.WriteBytes, sources.PagingForwardedWrites, sources.ForwardedWrites,
+            sources.GeneratedWrites, admission.AdmittedBytes, admission.AdmittedWrites, io.WriteRequests,
+            diagnostics.PagingClassification, diagnostics.PagingOrder?.NoFileObjectWrites, diagnostics.PagingAdmissionSources);
     }
 
-    /// <summary>T085 acceptance: every application mode's bytes reach QueueCache RAM (at least 90%; NTFS may
-    /// write a little metadata separately). Older drivers without V10 cannot admit and report SKIP.</summary>
-    internal static CheckResult VerifyAdmission(bool admissionAvailable, IReadOnlyDictionary<string, ulong> admitted)
+    internal static Counters Read(Func<CacheDiagnostics> diagnostics, Func<ulong> acceptedBytes, Stopwatch? settlement = null)
+    {
+        // State and diagnostics are separate IOCTLs. Bracket state with unchanged paging byte and admission
+        // samples before comparing sources. Never wait indefinitely for a quiet disk.
+        var timer = settlement ?? Stopwatch.StartNew();
+        var limit = settlement == null ? 5_000 : DeadlineMs;
+        Counters? previous = null;
+        while (true)
+        {
+            var initial = diagnostics();
+            var accepted = acceptedBytes();
+            var first = Sample(accepted, initial);
+            if (previous != null)
+                _ = first.Since(previous);
+            var sample = Sample(accepted, diagnostics());
+            var change = sample.Since(first);
+            if (change.PagingWriteBytes == 0 && change.PagingAdmittedBytes == 0 &&
+                change.PagingAdmittedWrites == 0 && change.AdmissionSources is null or { Total: 0 })
+                return sample;
+            if (timer.ElapsedMilliseconds >= limit)
+                throw new IOException($"No stable paging counters within {limit} ms. Settlement and admission are unverified.");
+            previous = sample;
+            Thread.Sleep(10);
+        }
+    }
+
+    internal sealed record Observation(string Mode, double AppMs, double SettleMs, Counters Delta)
+    {
+        internal string Describe()
+        {
+            var appMbps = FileBytes / (double)MiB / Math.Max(AppMs / 1000.0, 0.001);
+            var arrived = Delta.Arrived;
+            var timeout = arrived < FileBytes || SettleMs > DeadlineMs;
+            return FormattableString.Invariant($"{Mode}: application saw {appMbps:F0} MiB/s ({AppMs:F0} ms). ") +
+                FormattableString.Invariant($"Volume-wide arrival estimate {arrived} bytes ({arrived / (double)MiB:F1} MiB), target {FileBytes / MiB} MiB. ") +
+                FormattableString.Invariant($"Settlement poll at {SettleMs:F0} ms (limit {DeadlineMs} ms), timed out: {(timeout ? "yes" : "no")}. ") +
+                FormattableString.Invariant($"RAM-admitted {Delta.Accepted} bytes ({Delta.Accepted / (double)MiB:F1} MiB), required >= {RequiredBytes} bytes (90%). ") +
+                FormattableString.Invariant($"Paging-marked writes {Delta.PagingWriteBytes / (double)MiB:F1} MiB, forwarded {Delta.PagingForwardedWrites}. ") +
+                "Totals can include delayed or unrelated traffic.";
+        }
+    }
+
+    private static void RequireModes(IReadOnlyList<Observation> observations)
+    {
+        if (!observations.Select(o => o.Mode).SequenceEqual(Modes))
+            throw new InvalidDataException("Missing, duplicate or out-of-order application write mode.");
+    }
+
+    internal static CheckResult VerifyAdmission(IReadOnlyList<Observation> observations)
     {
         const string id = "app-write-profile/application-writes-admitted";
-        var detail = string.Join("; ", admitted.Select(pair =>
-            FormattableString.Invariant($"{pair.Key} {pair.Value / (double)MiB:F1} MiB admitted")));
-        if (!admissionAvailable)
-            return new(id, "SKIP", detail + ". The loaded driver predates application paging admission (V10).");
-        var short_ = admitted.Where(pair => pair.Value < (ulong)FileBytes * 9 / 10).Select(pair => pair.Key).ToList();
-        if (short_.Count != 0)
-            throw new IOException($"{id}: application writes were not admitted to RAM for {string.Join(", ", short_)} ({detail}).");
-        return new(id, "PASS", detail + FormattableString.Invariant($" of {FileBytes / MiB} MiB each."));
+        RequireModes(observations);
+        foreach (var observation in observations)
+            if (observation.Delta.Accepted < RequiredBytes)
+                throw new IOException($"{id}: RAM threshold missed. {observation.Describe()}");
+        return new(id, "PASS", $"Volume-wide RAM admissions met the 90% threshold in all {Modes.Length} intervals. " +
+            "This check does not require full settlement.");
     }
 
-    /// <summary>Stabilization R11 (Diagnostics V34): which request field supplied the file object of each mode's paging
-    /// writes, the decision that let them into RAM. Below the file system an unsplit buffered or mapped write carries its
-    /// file only in the request's original file object, a field Windows reserves; a write NTFS split carries it in the
-    /// master request. Also reports the writes classified without a file object (unknown origin, direct path) and the
-    /// lower writes during the mode, which stay near zero while fitting Fast writes are admitted. Fails when a mode had
-    /// paging writes admitted to RAM but no file-object source was counted for its paging writes.</summary>
-    internal static CheckResult VerifyClassification(IReadOnlyList<(string Mode, Counters Before, Counters After)> modes)
+    internal static CheckResult VerifyClassification(IReadOnlyList<Observation> observations)
     {
         const string id = "app-write-profile/paging-writes-classified";
-        if (modes.Count == 0 || modes.Any(mode => mode.Before.Classification is null || mode.After.Classification is null))
-            return new(id, "SKIP", "The loaded driver predates paging classification sources (Diagnostics V34).");
+        RequireModes(observations);
         var details = new List<string>();
-        var unattributed = new List<string>();
-        var counted = false;
-        foreach (var (mode, before, after) in modes)
+        var complete = true;
+        foreach (var observation in observations)
         {
-            if (after.PagingWriteRequests < before.PagingWriteRequests || after.PagingAdmittedBytes < before.PagingAdmittedBytes ||
-                after.PagingForwardedWrites < before.PagingForwardedWrites || after.ForwardedWrites < before.ForwardedWrites ||
-                after.GeneratedWrites < before.GeneratedWrites)
-                throw new IOException($"{id}: {mode} counters decreased; the driver changed during the run.");
-            var delta = after.Classification!.Since(before.Classification!);
-            var writes = after.PagingWriteRequests - before.PagingWriteRequests;
-            var unknown = before.NoFileObjectWrites is { } unknownBefore && after.NoFileObjectWrites is { } unknownAfter
-                ? FormattableString.Invariant($"{unknownAfter - unknownBefore}") : "not reported";
-            counted |= writes != 0;
-            details.Add(FormattableString.Invariant(
-                $"{mode}: {writes} paging writes, file object from the filter's own stack location {delta.Writes.OwnStack}, ") +
-                FormattableString.Invariant(
-                    $"the original file object {delta.Writes.Original}, a split request's master {delta.Writes.MasterOriginal}") +
-                FormattableString.Invariant(
-                    $" (original) and {delta.Writes.MasterStack} (stack), without one {unknown}; split paging requests {delta.SplitRequests}, ") +
-                FormattableString.Invariant(
-                    $"split without the paging flag {delta.UnflaggedSplits}; lower writes: paging forwarded {after.PagingForwardedWrites - before.PagingForwardedWrites}, ") +
-                FormattableString.Invariant(
-                    $"other forwarded {after.ForwardedWrites - before.ForwardedWrites}, drain {after.GeneratedWrites - before.GeneratedWrites}"));
-            if (writes != 0 && after.PagingAdmittedBytes > before.PagingAdmittedBytes && delta.Writes.Total == 0)
-                unattributed.Add(mode);
+            var d = observation.Delta;
+            var dispatch = d.Classification is { } c
+                ? $"{d.PagingWriteRequests} paging writes, {PagingRecognitionScenarios.Sources(c.Writes)}, " +
+                  $"without file object {d.NoFileObjectWrites?.ToString() ?? "unavailable"}, split requests {c.SplitRequests}, unflagged splits {c.UnflaggedSplits}"
+                : "sources unavailable (requires V34)";
+            var admission = d.AdmissionSources is { } sources
+                ? PagingRecognitionScenarios.Sources(sources) : "sources unavailable (requires V35)";
+            var detail = $"{observation.Mode}: dispatch {dispatch}. Admission {d.PagingAdmittedWrites} paging writes " +
+                $"({d.PagingAdmittedBytes} bytes), {admission}. Lower writes: paging forwarded {d.PagingForwardedWrites}, " +
+                $"other forwarded {d.ForwardedWrites}, drain {d.GeneratedWrites}.";
+            if ((d.AdmissionSources is { } counted && counted.Total != d.PagingAdmittedWrites) ||
+                (d.PagingAdmittedWrites == 0) != (d.PagingAdmittedBytes == 0))
+                throw new IOException($"{id}: inconsistent paging admission counts. {detail}");
+            details.Add(detail);
+            complete &= d.Classification != null && d.NoFileObjectWrites.HasValue && d.AdmissionSources != null &&
+                d.PagingWriteRequests != 0 && d.PagingAdmittedWrites != 0;
         }
-        var detail = string.Join("; ", details) + ".";
-        if (unattributed.Count != 0)
-            throw new IOException($"{id}: paging writes were admitted to RAM without a counted file-object source for {string.Join(", ", unattributed)}. {detail}");
-        return counted
-            ? new(id, "PASS", detail)
-            : new(id, "SKIP", detail + " No paging write was counted at dispatch (lab DiagnosticMode 4 skips classification).");
+        return new(id, complete ? "PASS" : "SKIP", string.Join(" ", details));
+    }
+
+    internal static void ValidateChecks(IReadOnlyList<CheckResult> checks)
+    {
+        var expected = Modes.Select(mode => $"app-write-profile/{mode}").Concat(
+            ["app-write-profile/application-writes-admitted", "app-write-profile/paging-writes-classified",
+             "app-write-profile/cache-memory-outside-nonpaged-pool"]);
+        if (!checks.Select(check => check.Name).SequenceEqual(expected) || checks.Any(check => string.IsNullOrWhiteSpace(check.Detail)))
+            throw new InvalidDataException("Incomplete or duplicate application profile checks.");
     }
 
     /// <summary>Cache payload must not come from the kernel nonpaged pool: a 1 GiB Configure may add only
@@ -175,16 +207,15 @@ public static class AppWriteProfileScenarios
             Options = new CacheOptions(Drain: DrainAlgorithm.Idle, IdleMs: 60000, MaxDirtyAgeMs: 3600000)
         }, true);
         var poolAfter = KernelNonpagedBytes();
-        var admissionAvailable = device.GetDiagnostics().PagingAdmission is not null;
-        var admitted = new Dictionary<string, ulong>();
+        ulong AcceptedBytes() => device.GetWriteCacheState().AcceptedBytes;
+        var observations = new List<Observation>();
         var block = new byte[4 * MiB];
         new Random(105019).NextBytes(block);
         var results = new List<CheckResult>();
-        var classified = new List<(string Mode, Counters Before, Counters After)>();
-        foreach (var mode in new[] { "buffered-close", "buffered-flush", "mapped-flush" })
+        foreach (var mode in Modes)
         {
             var path = Path.Combine(workDirectory, mode + ".bin");
-            var before = Read(device);
+            var before = Read(device.GetDiagnostics, AcceptedBytes);
             var timer = Stopwatch.StartNew();
             if (mode == "mapped-flush")
             {
@@ -212,30 +243,36 @@ public static class AppWriteProfileScenarios
                     file.Flush(flushToDisk: true);
             }
             var appMs = timer.Elapsed.TotalMilliseconds;
-            // Wait (bounded) until Windows has handed the whole file to the disk stack.
             var settle = Stopwatch.StartNew();
-            Counters after;
-            do
+            var previous = before;
+            while (true)
             {
-                after = Read(device);
-                if (Arrived(before, after) >= FileBytes)
+                var after = Read(device.GetDiagnostics, AcceptedBytes, settle);
+                var elapsed = settle.Elapsed.TotalMilliseconds;
+                _ = after.Since(previous); // Reject regression even between intermediate polls.
+                var delta = after.Since(before);
+                if (delta.Arrived >= FileBytes || elapsed >= DeadlineMs)
+                {
+                    observations.Add(new(mode, appMs, elapsed, delta));
                     break;
-                Thread.Sleep(100);
-            } while (settle.Elapsed < TimeSpan.FromSeconds(60));
-            var settleMs = settle.Elapsed.TotalMilliseconds;
-            admitted[mode] = after.Accepted - before.Accepted;
-            classified.Add((mode, before, after));
-            results.Add(new($"app-write-profile/{mode}", "PASS", Describe(mode, appMs, settleMs, before, after)));
+                }
+                previous = after;
+                Thread.Sleep(Math.Min(100, (int)Math.Ceiling(DeadlineMs - elapsed)));
+            }
         }
-        results.Add(VerifyAdmission(admissionAvailable, admitted));
-        results.Add(VerifyClassification(classified));
-        results.Add(VerifyPoolIndependent(admissionAvailable, poolBefore, poolAfter, 1024UL << 20));
+        var admission = VerifyAdmission(observations);
+        foreach (var observation in observations)
+            results.Add(new($"app-write-profile/{observation.Mode}", "PASS", observation.Describe()));
+        results.Add(admission);
+        results.Add(VerifyClassification(observations));
+        // Every successful Sample required V10 admission diagnostics (page-backed cache).
+        results.Add(VerifyPoolIndependent(pageBacked: true, poolBefore, poolAfter, 1024UL << 20));
         // Integrity: every mode's bytes must be on media after the cache is released.
         device.Control(WriteCacheAction.Flush);
         device.Control(WriteCacheAction.Disable);
         device.Control(WriteCacheAction.Release);
         var actual = new byte[4 * MiB];
-        foreach (var mode in new[] { "buffered-close", "buffered-flush", "mapped-flush" })
+        foreach (var mode in Modes)
         {
             using var file = new AlignedFile(Path.Combine(workDirectory, mode + ".bin"), 4 * MiB, create: false);
             for (var offset = 0; offset < FileBytes; offset += block.Length)

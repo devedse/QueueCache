@@ -30,8 +30,8 @@ public sealed record CacheLowerSources(ulong GeneratedWrites, ulong ForwardedWri
 /// State: 0 off, 1 armed, 2 holding a submitted overlapping drain, 3 released.</summary>
 /// <summary>
 /// V10 (T085): paging-marked writes admitted to RAM versus kept on the ordered direct path, and per-request
-/// paging-file recognition counted at dispatch for every paging request. ReferenceMisses counts requests inside a
-/// known paging-file extent that recognition would have treated as application traffic; it must stay zero.
+/// paging-file recognition at dispatch. ReferenceMisses counts valid ranges overlapping the registered snapshot
+/// classified as non-page-file I/O with a file object at or below APC_LEVEL.
 /// </summary>
 public sealed record CachePagingAdmission(ulong AdmittedWrites, ulong AdmittedBytes, ulong DirectWrites,
     ulong PagingFileRequests, ulong NoFileObject, ulong HighIrql, ulong ReferenceMisses,
@@ -82,9 +82,10 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     public const int PageFileGrowthWireSize = 1536;
     public const int SnapshotPreparationWireSize = 1560;
     public const int PowerRequestWireSize = 1600;
-    /// <summary>The newest version: the buffer callers offer, so the driver returns every known field.</summary>
     public const int PagingClassificationWireSize = 1704;
-    public const int CurrentWireSize = PagingClassificationWireSize;
+    public const int PagingAdmissionSourcesWireSize = 1736;
+    /// <summary>The newest version: the buffer callers offer, so the driver returns every known field.</summary>
+    public const int CurrentWireSize = PagingAdmissionSourcesWireSize;
     public CacheAttribution? Attribution { get; init; }
     public CacheUsagePaths? UsagePaths { get; init; }
     public CacheUsageActivities? UsageActivity { get; init; }
@@ -153,6 +154,8 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
     /// unflagged split requests, and page-file requests outside the registered reference extents; null on older
     /// drivers.</summary>
     public CachePagingClassification? PagingClassification { get; init; }
+    /// <summary>V35: file-object sources at paging write admission. Null through V34.</summary>
+    public CachePagingSources? PagingAdmissionSources { get; init; }
     public static CacheDiagnostics Decode(ReadOnlySpan<byte> bytes)
     {
         var expectedVersion = bytes.Length switch
@@ -191,6 +194,7 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             SnapshotPreparationWireSize => 32u,
             PowerRequestWireSize => 33u,
             PagingClassificationWireSize => 34u,
+            PagingAdmissionSourcesWireSize => 35u,
             _ => 0u
         };
         if (expectedVersion == 0 || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != expectedVersion ||
@@ -479,6 +483,13 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             if (pagingClassification.UnflaggedSplitReferenceHits > pagingClassification.UnflaggedSplits)
                 throw new InvalidDataException("Inconsistent unflagged split counters.");
         }
+        // The admission count and the four sources are individually sampled, not an atomic tuple.
+        CachePagingSources? pagingAdmissionSources = bytes.Length >= PagingAdmissionSourcesWireSize
+            ? new(BinaryPrimitives.ReadUInt64LittleEndian(bytes[PagingClassificationWireSize..]),
+                BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingClassificationWireSize + 8)..]),
+                BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingClassificationWireSize + 16)..]),
+                BinaryPrimitives.ReadUInt64LittleEndian(bytes[(PagingClassificationWireSize + 24)..]))
+            : null;
         if (writeThroughGroups is { Available: > 1 })
             throw new InvalidDataException("Invalid write-through availability.");
         if (flushOrder is { Mode: > 2 } || flushOrder is { CurrentEpoch: 0 } or { DrainingEpoch: 0 } ||
@@ -521,7 +532,8 @@ public sealed record CacheDiagnostics(ulong ApplicationFlushes, ulong DeferredFl
             PageFileGrowth = pageFileGrowth,
             SnapshotPreparations = snapshotPreparations,
             PowerRequests = powerRequests,
-            PagingClassification = pagingClassification
+            PagingClassification = pagingClassification,
+            PagingAdmissionSources = pagingAdmissionSources
         };
     }
 }
@@ -630,15 +642,15 @@ public sealed record CacheSnapshotPreparations(ulong Offloaded, ulong Fallbacks,
 /// Lifetime counts except the Last fields.</summary>
 public sealed record CachePowerRequests(ulong BarrierFailures, ulong Forwarded, ulong LastState, ulong LastStatus,
     ulong LastPowerDownTime);
-/// <summary>V34 (stabilization R11): the request field that supplied the file object of paging reads or writes, counted
-/// at dispatch for every paging request, routed or not (none when the lab DiagnosticMode 4 skips classification).
+/// <summary>File-object sources at dispatch (V34, unless skipped by lab DiagnosticMode 4)
+/// or for admitted paging writes (V35, counted independently at admission).
 /// OwnStack: the filter's own stack location (documented). Original: the request's original file object, a field the IRP
 /// reference reserves for the system (an unsplit paging request the file system passed down). MasterOriginal and
 /// MasterStack: for a request the file system split into associated requests, the master request's original file object
 /// or its current (the file system's) stack location. Requests without a file object are V10 NoFileObject.</summary>
 public sealed record CachePagingSources(ulong OwnStack, ulong Original, ulong MasterOriginal, ulong MasterStack)
 {
-    public ulong Total => OwnStack + Original + MasterOriginal + MasterStack;
+    public ulong Total => checked(OwnStack + Original + MasterOriginal + MasterStack);
     /// <summary>Decided through a field reserved for the system (either original file object).</summary>
     public ulong Reserved => Original + MasterOriginal;
     public CachePagingSources Since(CachePagingSources before)
@@ -655,8 +667,8 @@ public sealed record CachePagingSources(ulong OwnStack, ulong Original, ulong Ma
 /// SplitRequests: paging requests that are associated requests (split by the file system). UnflaggedSplits: associated
 /// reads and writes without the paging flag whose master request is paging I/O; the driver routes them as ordinary I/O
 /// and never classifies them. UnflaggedSplitReferenceHits: those inside a registered reference (paging-file) extent,
-/// that is split page-file I/O an active cache would treat as ordinary. PagingFileOutsideReference: requests recognised
-/// as paging-file I/O outside every registered reference extent (the page file grew after registration).</summary>
+/// sampled separately from paging-flagged requests. PagingFileOutsideReference: requests recognised
+/// as paging-file I/O outside every registered reference extent. The map can be stale or incomplete.</summary>
 public sealed record CachePagingClassification(CachePagingSources Reads, CachePagingSources Writes, ulong NotFileObjects,
     ulong SplitRequests, ulong UnflaggedSplits, ulong UnflaggedSplitReferenceHits, ulong PagingFileOutsideReference)
 {

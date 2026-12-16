@@ -359,15 +359,15 @@ accept the checkpoint's own boundary (`DurabilityCheckpointEvidence.Durable`); o
 still needs a clean end. Plan 228 adds the standalone `shared-block-writes` suite
 ([suites](#4-suites)) and changes no existing case; plans 226 and 227 belong to the
 unmerged cache-slot placement experiment. Plan 229 adds the standalone `ram-reset` suite
-(case `ram-reset-v229`, stabilization R4) and changes no existing case. Plan 230
-(stabilization R11, Diagnostics V34) versions two paging cases: `app-write-profile-v230`
-adds `app-write-profile/paging-writes-classified` (which request field supplied the file
-object of each mode's paging writes, the writes without one and the lower writes during
-the mode; it fails when a mode's paging writes were admitted to RAM with no counted
-source), and `system-paging-recognition-v230` adds `system-paging/classification-sources`
-(the same for page-ins and page-file writes under the pressure, split requests, and
-page-file requests outside the extents registered at the start; it fails when a split
-paging-file request arrives without the paging flag). A driver without V34 reports SKIP.
+(case `ram-reset-v229`, stabilization R4) and changes no existing case. Plan 230 added V34
+dispatch observations. Plan 234 (R11b) replaces its two paging cases with
+`app-write-profile-v234` and `system-paging-recognition-v234`. Diagnostics V35
+(1,736 bytes) adds four counts for paging writes admitted to RAM, grouped by the
+file-object source used at admission (own stack, original, master original or
+master stack). A V34 caller still gets version 34 and 1,704 bytes. V34 dispatch
+counts include requests that never reach admission. A driver without V35 leaves
+admission sources unavailable (SKIP). Missing modes or checks, disappearing fields
+and decreasing counters invalidate the evidence.
 Plan 233 adds isolated Fast admission to `shared-block-writes` (R2d) and retains the three plan 228 race IDs.
 Plan 232 replaces the reset case with a controlled interruption and direct queue counts.
 Plan 231 adds the standalone `disable-retry` suite (R6a) without changing the campaigns.
@@ -626,8 +626,8 @@ ones in use:
 | `system-paging-ordering` | Plan 212 (`system-paging-ordering-v212`): guarded C:, 2 GiB ordered Fast cache, seeded paging extents, two-minute locked-memory + 4 GiB pager workload, writer capped at two flushed writes/s and heartbeat. The observer alone has a recorded/restored 64 MiB hard working set minimum; workload processes retain ordinary paging. Each writer pass changes its byte patterns; at least all 128 initial files must be replaced | Explicit system identity/VM opt-in and output on another physical disk; observe safe bypasses while earlier saves are pending, zero safe overlaps, heartbeat ≤2 s, and verify each file's last acknowledged generation on the lower disk after release. Independent restoration preserves original saved profiles. Plan 207's identical rewrite patterns could not prove the new writes persisted. Plan 208's unbounded writer saturated the artificial 100 ms drain delay and stalled during a new paging range's full boundary; it remains failed evidence. The bounded rate preserves pressure, duration, coverage, heartbeat and latest-byte criteria; it does not qualify paging under a saturated flush backlog. |
 | `system-ordering-drain` | Plan 213 (`system-ordering-drain-v213`): focused guarded C: diagnosis, 2 GiB ordered Fast/Eager 2048 KiB × 8, five minutes of fresh flushed 4 KiB files, explicit cache flush and owned-payload deletion. Detailed queue timing is on. Separate 200 ms telemetry and 100 ms heartbeat workers both remain active through flush and cleanup | Explicit system identity/VM opt-in, off-disk results, NTFS with 6 GiB free, Verifier off, normal priority and 15 minutes uptime. Ready handshakes, full monotonic coverage and ≤2 s gaps apply to both observers; raw records and both coverage failures are retained. Original cache/options, saved profiles and timing restore independently. No reset, delay/fault hooks or off/on cost verdict; this diagnoses the final-write-out gap without changing the bounded paging workload. |
 | `system-paging-ordering-drain` | Plan 214 (`system-paging-ordering-drain-v214`): the final-write-out diagnostic preceded by five minutes of locked available RAM minus 1 GiB and a 4 GiB active pager. Both independent monitors run through allocation, pressure, writing, cache flush and deletion, with recorded/restored 64 MiB working set minimums | Same guarded C: identity and performance conditions. Records readiness, requested/allocated memory, active pager walks, phase clocks and actual page-file writes before the flushed-file phase. Both observers retain the unchanged two-second full-interval limit. Diagnostic only; separate case identity and no change to the bounded `system-paging-ordering-v212` fixture. The generic owned heartbeat accepts a validated stop-controlled duration up to four hours; the diagnostic uses one hour and stops/joins it on completion. |
-| `system-paging-recognition` | Plan 230 (`system-paging-recognition-v230`): guarded C:, no cache change except drop-clean. Registers the page files' current extents as an observe-only reference set, applies bounded private-memory pressure and starts ten copies of `qcache`. Fails on a request inside a page-file extent that recognition would admit (reference miss), on a recognised page-file request that went through the request worker, on a program file that reads back differently, and (plan 230, R11) on a split page-file request without the paging flag. Reports which request field supplied each paging read's and write's file object (own stack location, original file object, a split request's master), split requests and page-file requests outside the registered extents (growth). The pressure is capped at 60 s; the runner bounds the case at 300 s | Explicit system identity/VM opt-in and output on another physical disk. Correctness: run under Driver Verifier. Page-file growth happens only when the pressure exceeds the current page file; the outside-extent count shows whether it did |
-| `app-write-profile` | Plan 230 (`app-write-profile-v230`): a fresh 1 GiB Fast cache (Idle drain, 60 s idle, 1 h age) on a non-OS NTFS volume; 256 MiB each as buffered write + close, buffered write + flush and memory-mapped write + flush. Each mode must reach RAM (at least 90% admitted), cache payload must stay outside nonpaged pool, and every byte must be on the disk after release. Since plan 230 (R11) it reports per mode which request field supplied the paging writes' file object, those without one, split requests, and the lower writes during the mode (paging forwarded, other forwarded, drain), and fails if admitted paging writes have no counted source. The smallest check that buffered and mapped Fast writes are still admitted to RAM: lower writes stay near zero during each mode. Each mode waits at most 60 s for its bytes to arrive | Non-OS NTFS lab volume (Q:); no DiskSpd. Verifier off when the times are compared |
+| `system-paging-recognition` | Plan 234, guarded C: with drop-clean, observe-only page-file extents, bounded memory pressure and ten process launches. Check sampled dispatch misses, unflagged split overlaps, bypass counts (or ordered routing), program hashes and process exits. Report live paging write admissions separately. Case limit 300 s | Explicit system identity and VM opt-in, output on another physical disk, Driver Verifier on |
+| `app-write-profile` | Plan 234, fresh 1 GiB Fast cache (Idle 60 s, age 1 h). Write 256 MiB per mode (buffered close, buffered flush, mapped flush). Check the 90% aggregate RAM threshold per mode, paging admission counts by source, nonpaged pool and every file byte after release. Report settlement and lower writes separately | Non-OS NTFS lab volume (Q:), no DiskSpd. Verifier off for timing comparisons |
 | `system-*` | Guarded checks on the OS disk | Explicit acknowledgement and off-disk output |
 | `write-performance` | 72 fitting-file write cases: random 4K Q1/Q32, sequential 1M Q1/Q8, Off/Eager/Idle, timing off/on | `--budget-mib 2048`; ~35-55 min |
 | `cache-recall`, `cache-sustained`, `cache-map-cost`, `cache-concurrency` | Read recall, long mixed use with byte oracles, map polling cost, concurrent streams. Plan 129 primes the write profile before RAM-only write counters start; the scored window still requires zero lower I/O | `cache-sustained` defaults to a 30-minute soak |
@@ -651,6 +651,26 @@ ones in use:
 | `compare-drain` | Two fixed new-file workloads through explicit product drain; three repeats, two median/range rows per provider | Explicit `--provider`, `--product`, `--budget-mib 2048 --repeats 3`; no DiskSpd. Not with write ordering on: its preflight needs zero pending bytes after an explicit flush, which an ordered flush does not wait for (plan 217); use `flush-order-cost` |
 | `compare-drain-sustained` | Plan 158: one new 8 GiB file (four times the cache) through explicit product drain; three repeats | Same options as `compare-drain`; at least 12 GiB free |
 | `compare-drain-read` | Plan 161: a 4 KiB random Q1 reader on an uncached 8 GiB file, alone and 12 s after a sequential 1 MiB Q8 writer began keeping the product's 2 GiB cache full; three alternating alone/loaded pairs | Same provider options as `compare-drain` plus `--diskspd`; at least 20 GiB free. Loaded windows need pending data at both reader boundaries and ≥64 MiB written to the disk; alone windows ≤16 MiB |
+
+**Paging evidence (plan 234).** For each application mode compare volume-wide
+accepted bytes with 241,591,911 bytes (90% rounded up). The separate 60 s
+settlement target is 256 MiB of estimated arrivals (accepted plus paging write
+bytes minus admitted paging bytes). A timeout can meet the RAM threshold.
+Delayed writes and unrelated traffic can raise either total above the file size.
+Check the recorded elapsed time, timeout and observed bytes even on PASS.
+Diagnostics bracket each state read with unchanged paging byte and admission
+counters. Retry unstable samples at 10 ms intervals within 5 s for the baseline
+or the settlement deadline for polls. Require the four V35 source deltas to sum
+to the paging admission count delta in each mode.
+
+On C: verify the registered range count at both endpoints. The miss counter
+samples only paging-flagged reads and writes with valid ranges, a usable file
+object at or below APC_LEVEL and overlap with the registered snapshot.
+Unflagged children of paging requests have a separate overlap check. Neither
+check covers every unknown origin or a later change in extents. Outside-reference
+recognitions cannot establish growth or its absence. System counters are read
+individually under live traffic. Compare the reported admission and source
+intervals descriptively, without assuming matching endpoints or per-file identity.
 
 **Isolated Fast admission (R2d).** After the three Eager races,
 `shared-block-writes-v233-fast-admission` uses one new single-extent file,

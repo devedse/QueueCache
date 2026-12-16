@@ -46,7 +46,7 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 233, "plan 233 isolates Fast shared-block admission");
+        Check(VerificationPlan.Version == 234, "plan 234 separates paging dispatch, admission and settlement");
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&
@@ -312,49 +312,9 @@ internal static class VerificationRunnerTests
         Check(VerificationPlan.Integrity(new VerificationOptions("Q:", "ordering-faults"))
             .SequenceEqual([new IntegrityCase("ordering-faults", "ordering-faults")]), "fault ordering is one maintained non-OS case");
         Check(VerificationPlan.Integrity(new VerificationOptions("Q:", "app-write-profile"))
-            .SequenceEqual([new IntegrityCase("app-write-profile-v230", "app-write-profile")]),
-            "application write profile is one non-OS case; plan 230 adds paging classification sources");
-        var profileBefore = new QueueCache.Operations.AppWriteProfileScenarios.Counters(0, 0, 0, 0, 0);
-        var profileText = QueueCache.Operations.AppWriteProfileScenarios.Describe("buffered-close", 500, 1200,
-            profileBefore, profileBefore with { PagingWriteBytes = 256UL << 20, PagingForwardedWrites = 64 });
-        Check(profileText.Contains("RAM-admitted 0.0 MiB") && profileText.Contains("paging-marked writes 256.0 MiB") &&
-            profileText.Contains("512 MiB/s"), "application write profile reports admitted versus forwarded bytes");
-        var admittedPaging = profileBefore with { Accepted = 128UL << 20, PagingWriteBytes = 128UL << 20,
-            PagingAdmittedBytes = 128UL << 20 };
-        Check(QueueCache.Operations.AppWriteProfileScenarios.Arrived(profileBefore, admittedPaging) == 128UL << 20,
-            "admitted paging writes are not counted twice while waiting for a file to arrive");
-        // Plan 230 (stabilization R11, Diagnostics V34): which field supplied each mode's paging-write file object.
-        var zeroPagingSources = new QueueCache.Management.CachePagingSources(0, 0, 0, 0);
-        var sourcesBefore = new QueueCache.Management.CachePagingClassification(zeroPagingSources, zeroPagingSources, 0, 0, 0, 0, 0);
-        var classifiedBefore = profileBefore with { Classification = sourcesBefore, NoFileObjectWrites = 3 };
-        var classifiedAfter = classifiedBefore with { Accepted = 256UL << 20, PagingWriteBytes = 256UL << 20,
-            PagingAdmittedBytes = 256UL << 20, PagingWriteRequests = 260, NoFileObjectWrites = 5, GeneratedWrites = 1,
-            Classification = sourcesBefore with { Writes = new(0, 250, 8, 0), SplitRequests = 8 } };
-        var classifiedCheck = QueueCache.Operations.AppWriteProfileScenarios.VerifyClassification(
-            [("buffered-close", classifiedBefore, classifiedAfter), ("mapped-flush", classifiedBefore, classifiedAfter)]);
-        Check(classifiedCheck.Result == "PASS" && classifiedCheck.Detail.Contains("the original file object 250") &&
-            classifiedCheck.Detail.Contains("a split request's master 8 (original)") && classifiedCheck.Detail.Contains("without one 2") &&
-            classifiedCheck.Detail.Contains("drain 1"), "application paging writes report the field that classified them");
-        Check(QueueCache.Operations.AppWriteProfileScenarios.VerifyClassification(
-                [("buffered-close", profileBefore, admittedPaging)]).Result == "SKIP",
-            "drivers before V34 cannot claim classification sources");
-        Check(QueueCache.Operations.AppWriteProfileScenarios.VerifyClassification(
-                [("buffered-close", classifiedBefore, classifiedBefore)]).Result == "SKIP",
-            "no paging write counted at dispatch is not a pass");
-        try
-        {
-            QueueCache.Operations.AppWriteProfileScenarios.VerifyClassification(
-                [("buffered-flush", classifiedBefore, classifiedAfter with { Classification = sourcesBefore })]);
-            throw new Exception("Admitted paging writes without a counted file-object source were accepted.");
-        }
-        catch (IOException) { }
-        try
-        {
-            QueueCache.Operations.AppWriteProfileScenarios.VerifyClassification(
-                [("buffered-flush", classifiedAfter, classifiedBefore with { Classification = classifiedAfter.Classification })]);
-            throw new Exception("Decreasing paging counters were accepted.");
-        }
-        catch (IOException) { }
+            .SequenceEqual([new IntegrityCase("app-write-profile-v234", "app-write-profile")]),
+            "application write profile is one non-OS case; plan 234 separates dispatch from admission");
+        // Counter and settlement contracts run on every host in DiagnosticContracts.
         static byte[] NtfsRecord(long highestVcn)
         {
             var record = new byte[1024];
@@ -389,20 +349,8 @@ internal static class VerificationRunnerTests
         }
         catch (NotSupportedException) { }
         Check(VerificationPlan.Integrity(new VerificationOptions("C:", "system-paging-recognition"))
-            .SequenceEqual([new IntegrityCase("system-paging-recognition-v230", "system-paging-recognition")]),
-            "paging recognition is one guarded system case; plan 230 adds paging classification sources");
-        var admittedAll = new Dictionary<string, ulong> { ["buffered-close"] = 256UL << 20, ["mapped-flush"] = 250UL << 20 };
-        Check(QueueCache.Operations.AppWriteProfileScenarios.VerifyAdmission(true, admittedAll).Result == "PASS",
-            "application writes admitted to RAM pass");
-        Check(QueueCache.Operations.AppWriteProfileScenarios.VerifyAdmission(false, admittedAll).Result == "SKIP",
-            "older drivers cannot claim application admission");
-        try
-        {
-            QueueCache.Operations.AppWriteProfileScenarios.VerifyAdmission(true,
-                new Dictionary<string, ulong> { ["buffered-flush"] = 0 });
-            throw new Exception("Unadmitted application writes accepted.");
-        }
-        catch (IOException) { }
+            .SequenceEqual([new IntegrityCase("system-paging-recognition-v234", "system-paging-recognition")]),
+            "paging recognition is one guarded system case; plan 234 separates dispatch from admission");
         Check(QueueCache.Operations.AppWriteProfileScenarios.VerifyPoolIndependent(true, 100UL << 20, 110UL << 20, 1024UL << 20)
             .Result == "PASS", "a small nonpaged delta proves page-backed cache memory");
         try
@@ -436,18 +384,17 @@ internal static class VerificationRunnerTests
             throw new Exception("An unrecognised paging-file request was accepted.");
         }
         catch (IOException) { }
-        // Plan 230 (stabilization R11, Diagnostics V34): page-file and page-in sources, growth outside the registered
-        // extents, and split page-file requests without the paging flag (routed as ordinary I/O) failing the case.
+        // V34 dispatch sources and overlaps with the sampled reference ranges.
         var recognitionSources = new QueueCache.Management.CachePagingClassification(
             new(0, 10, 0, 0), new(0, 4, 0, 0), 0, 0, 0, 0, 0);
-        var grown = QueueCache.Operations.PagingRecognitionScenarios.Classification(recognitionSources,
+        var outside = QueueCache.Operations.PagingRecognitionScenarios.Classification(recognitionSources,
             recognitionSources with { Reads = new(0, 30, 2, 1), Writes = new(0, 24, 3, 0), SplitRequests = 6,
                 UnflaggedSplits = 4, PagingFileOutsideReference = 7 });
-        Check(grown.Result == "PASS" && grown.Detail.Contains("original file object 20, split master 2 (original) and 1 (stack)") &&
-            grown.Detail.Contains("split requests without the paging flag 4, inside a paging-file extent 0") &&
-            grown.Detail.Contains("outside the registered extents 7") && grown.Detail.Contains("static extent map"),
-            "paging recognition reports its classification sources and page-file growth");
-        Check(QueueCache.Operations.PagingRecognitionScenarios.Classification(null, recognitionSources).Result == "SKIP" &&
+        Check(outside.Result == "PASS" && outside.Detail.Contains("original file object 20, split master 2 (original) and 1 (stack)") &&
+            outside.Detail.Contains("split requests without the paging flag 4, overlapping registered extents 0") &&
+            outside.Detail.Contains("outside the registered extents 7") && outside.Detail.Contains("cannot establish page-file growth"),
+            "paging recognition reports dispatch sources and outside-reference observations");
+        Check(QueueCache.Operations.PagingRecognitionScenarios.Classification(null, null).Result == "SKIP" &&
             QueueCache.Operations.PagingRecognitionScenarios.Classification(recognitionSources, recognitionSources).Result == "SKIP",
             "an older driver or an idle window does not pass the classification check");
         try

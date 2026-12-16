@@ -583,6 +583,8 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                         if (test.Operation != "system-preflight")
                             caseChecks = JsonSerializer.Deserialize<CheckResult[]>(await File.ReadAllTextAsync(systemReply, deadline.Token))
                                 ?? throw new InvalidDataException("Missing system-file checks.");
+                        if (test.Operation == "system-paging-recognition")
+                            PagingRecognitionScenarios.ValidateChecks(caseChecks!);
                         return null;
                     }
                     if (test.CacheEnabled is { } enabled)
@@ -629,6 +631,8 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                             ?? throw new InvalidDataException("Missing file-only check results.");
                     if (test.Operation is DisableRetryScenario.Write or DisableRetryScenario.Flush)
                         DisableRetryScenario.ValidateChecks(test.Operation, caseChecks);
+                    if (test.Operation == "app-write-profile")
+                        AppWriteProfileScenarios.ValidateChecks(caseChecks!);
                     if (test.Operation == PagingReadProgressScenario.Suite)
                         PagingReadProgressScenario.ValidateChecks(caseChecks ?? throw new InvalidDataException("Missing paging-read checks."));
                     if (SharedBlockWritePlan.IsOperation(test.Operation))

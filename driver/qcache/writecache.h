@@ -234,10 +234,12 @@ struct QC_DIAGNOSTICS
     // without IRP_PAGING_IO whose master request has it (routed as ordinary I/O, never classified), and those of them
     // inside a registered reference extent; the driver counts the second after the first and reads it first, so a
     // snapshot never shows more. Last, requests recognised as paging-file I/O outside every registered reference extent
-    // (the page file grew after its extents were registered).
+    // (the reference is a snapshot and may be incomplete).
     ULONGLONG PagingReadSources[QcPagingSources], PagingWriteSources[QcPagingSources];
     ULONGLONG PagingNotFileObjects, PagingSplitRequests, UnflaggedPagingSplits, UnflaggedSplitReferenceHits;
     ULONGLONG PagingFileOutsideReference;
+    // V35: the source used by ApplicationPaging for each write admitted by FinishWrite.
+    ULONGLONG PagingAdmissionSources[QcPagingSources];
 };
 static constexpr ULONG QcDiagnosticsV1Size = 80;
 static constexpr ULONG QcDiagnosticsV2Size = 216;
@@ -272,7 +274,9 @@ static constexpr ULONG QcDiagnosticsV30Size = 1488;
 static constexpr ULONG QcDiagnosticsV31Size = 1536;
 static constexpr ULONG QcDiagnosticsV32Size = 1560;
 static constexpr ULONG QcDiagnosticsV33Size = 1600;
-static_assert(sizeof(QC_DIAGNOSTICS) == 1704);
+static constexpr ULONG QcDiagnosticsV34Size = 1704;
+static_assert(sizeof(QC_DIAGNOSTICS) == 1736);
+static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingAdmissionSources) == QcDiagnosticsV34Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingReadSources) == QcDiagnosticsV33Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingNotFileObjects) == QcDiagnosticsV33Size + 64);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingFileOutsideReference) == QcDiagnosticsV33Size + 96);
@@ -783,6 +787,7 @@ struct QC_CACHE
     volatile LONG64 PagingReadSources[QcPagingSources], PagingWriteSources[QcPagingSources];
     volatile LONG64 PagingNotFileObjects, PagingSplitRequests, UnflaggedPagingSplits, UnflaggedSplitReferenceHits;
     volatile LONG64 PagingFileOutsideReference;
+    volatile LONG64 PagingAdmissionSources[QcPagingSources];
 };
 FORCEINLINE bool QcTrackedUsageNotification(PIO_STACK_LOCATION stack)
 {
