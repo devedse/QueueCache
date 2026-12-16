@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       signed_release:
-        description: 'Also build a signed Stable release from the newest set in signed-drivers/ (master only)'
+        description: 'Also build and publish a signed Stable release from the newest set in signed-drivers/ (master only)'
         type: boolean
         default: false
 permissions:
@@ -144,7 +144,7 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           # Test-signed builds are pre-releases: master is beta, other branches alpha. Stable releases come only
-          # from the signed job below (docs/DEVELOPMENT.md, Updates).
+          # from the signed job below, started by hand (docs/DEVELOPMENT.md, Updates).
           if [ "$BRANCH" = master ]; then
             echo "tag=$VERSION-beta" >> "$GITHUB_OUTPUT"
             echo "name=QueueCache $VERSION beta — test-signed" >> "$GITHUB_OUTPUT"
@@ -170,49 +170,34 @@ jobs:
             release/**/*-attestation-unsigned.json
           fail_on_unmatched_files: true
   # A signed Stable release: the newest Microsoft-signed set in signed-drivers/ with this build's applications.
-  # On master only, when a push adds or changes a set there, or when started by hand with signed_release. No secret
-  # is involved: the drivers are already signed, and the assembler (via build/Build-SignedRelease.ps1) refuses them if the
-  # driver sources changed since they were built.
+  # Only when a maintainer runs the workflow by hand on master with signed_release ticked; pushes never build one,
+  # not even one that adds a set (signed-drivers/README.md). No secret is involved: the drivers are already signed,
+  # and the assembler (via build/Build-SignedRelease.ps1) refuses them if the driver sources changed since they were
+  # built.
   signed_release:
     needs: [generate_version_number, build]
-    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.signed_release))
+    if: github.event_name == 'workflow_dispatch' && inputs.signed_release
     runs-on: windows-2025-vs2026
     permissions:
       contents: read
       actions: read
     outputs:
-      built: ${{ steps.assemble.outputs.version != '' }}
       version: ${{ steps.assemble.outputs.version }}
       driverVersion: ${{ steps.assemble.outputs.driverVersion }}
     steps:
+      - name: Signed releases come from master only
+        if: github.ref != 'refs/heads/master'
+        shell: pwsh
+        run: throw "A signed Stable release is built only from master; this run is for $env:GITHUB_REF. Run the workflow on master."
       - uses: actions/checkout@v4
         with:
           # The assembler compares the driver sources with the commit the signed drivers were built from.
           fetch-depth: 0
-      - name: Did this push change a signed driver set?
-        id: trigger
-        shell: pwsh
-        env:
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          $build = $env:EVENT -eq 'workflow_dispatch'
-          if (-not $build) {
-            # A first push of a branch has no previous commit; then every set counts as changed.
-            $range = if ($env:BEFORE -match '^0+$') { @('--root', $env:GITHUB_SHA) } else { @($env:BEFORE, $env:GITHUB_SHA) }
-            $changed = @(git diff-tree -r --name-only --no-commit-id @range -- signed-drivers/ | Where-Object { $_ -match '^signed-drivers/[^/]+/' })
-            if ($LASTEXITCODE) { throw "git diff-tree failed ($LASTEXITCODE)" }
-            $build = $changed.Count -gt 0
-            Write-Host "Changed signed driver files: $($changed -join ', ')"
-          }
-          "build=$($build.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions/download-artifact@v4
-        if: steps.trigger.outputs.build == 'true'
         with:
           name: QueueCache-x64-Release-${{ needs.generate_version_number.outputs.version }}-unsigned
           path: application
       - name: Assemble the signed package and installer
-        if: steps.trigger.outputs.build == 'true'
         id: assemble
         shell: pwsh
         env:
@@ -227,7 +212,6 @@ jobs:
           if ($package.Count -ne 1) { throw 'Expected the one Release package of this run' }
           ./build/Build-SignedRelease.ps1 -ApplicationPackage $package[0].FullName -Compiler $compiler
       - uses: actions/upload-artifact@v4
-        if: steps.trigger.outputs.build == 'true'
         with:
           name: QueueCache-production-${{ steps.assemble.outputs.version }}
           path: |
@@ -237,7 +221,6 @@ jobs:
           if-no-files-found: error
   release_signed:
     needs: [signed_release]
-    if: needs.signed_release.outputs.built == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -251,9 +234,8 @@ jobs:
           tag_name: ${{ needs.signed_release.outputs.version }}
           target_commitish: ${{ github.sha }}
           name: QueueCache ${{ needs.signed_release.outputs.version }}
-          # A draft until a maintainer has tested the installer without test mode and publishes it; the updater
-          # skips drafts (docs/DEVELOPMENT.md, publisher procedure).
-          draft: true
+          # Published at once as the latest release: the updater's Stable channel offers it right away.
+          draft: false
           prerelease: false
           make_latest: true
           generate_release_notes: true

@@ -24,7 +24,7 @@ still to do. Open items link to their details.
 | [Standalone verification could leave a broker-managed cache paused](#standalone-verification-can-leave-a-broker-managed-cache-paused) | ✅ | Observed on 0.4.959.1 Lab. The build after 0.4.962.1 refuses such a volume at preflight, before it records or changes anything. |
 | [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
 | [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | File-object lifetime and unflagged splits remain open. The 0.4.947.1 VM sample had zero reference misses. Plan 234 separates dispatch from actual paging write admission and records settlement timeouts. |
-| [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | CI now builds a draft Stable release from a Microsoft-signed set committed under `signed-drivers/`. The first returned set (0.4.949.1) is stage 1 code and is not used; a current build's submission still has to be signed and its installer qualified (R13a) |
+| [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | A maintainer-started CI run builds and publishes a Stable release from the newest Microsoft-signed set under `signed-drivers/`. The current stage 2 drivers (0.4.968.1) are signed and committed; their installer still has to be qualified (R13a). The first returned set (0.4.949.1) is stage 1 code and is not used |
 | [Raw disk reads and writes bypass the cache](#raw-disk-reads-and-writes-bypass-the-cache-by-design) | ❌ | By design |
 | [Strict: scattered writes run at the disk's speed](#strict-scattered-writes-run-at-the-disks-speed-by-design) | ❌ | By design since 0.4.825.1 ([#16](https://github.com/devedse/QueueCache/issues/16): a flush no longer stops writing for minutes) |
 | [Low-priority programs read cached data up to 30% slower](#low-priority-programs-read-cached-data-slower-performance) | ❌ | Not planned (Windows scheduling) |
@@ -705,16 +705,19 @@ and certification are not done. Windows loads the driver only with test signing 
 and Secure Boot off ([getting started](../README.md#getting-started)).
 Release CI prepares a separate unsigned Windows 11 x64 attestation CAB for
 external signing, from [Distribution drivers](#distribution-builds-leave-out-the-lab-controls)
-without the lab controls; every build attaches it to its release. When the publisher commits
-the drivers Microsoft returns under `signed-drivers/<driver version>/`, the signed job on
-master turns them and that commit's applications into a production package and a draft
-Stable release, provided the driver sources did not change since the submission
+without the lab controls; every build attaches it to its release. The publisher commits
+the drivers Microsoft returns under `signed-drivers/<driver version>/`; when a maintainer
+runs the workflow by hand on master with *signed_release*, the signed job turns the newest
+set and master's applications into a production package and publishes it as the Stable
+release, provided the driver sources did not change since the submission
 ([trust path](#setup-checks-the-platform-and-has-a-production-trust-path),
 [signed-drivers/README.md](../signed-drivers/README.md)). The first returned package, for
 0.4.949.1 (16 December 2026), was built from the last stage 1 commit `818b883`: it lacks the
 R3a, R4a, R6a, R12a, R16 and R11b driver changes and the R12a variant marker the
-packaging checks now require, so it is kept out of `signed-drivers/` and a current build
-needs signing. Local package checks do not establish Partner Center acceptance, HLK
+packaging checks now require, so it is kept out of `signed-drivers/`. The second, for
+0.4.968.1 (the merged stage 2 master `ce57462`, same day), is committed as
+`signed-drivers/0.4.968.1/`: each SYS is the submitted binary with Microsoft's signature
+added. Local package checks do not establish Partner Center acceptance, HLK
 certification or Windows Server support. Setup never installs the submission-only cache
 filter INF.
 

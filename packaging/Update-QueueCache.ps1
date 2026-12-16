@@ -207,9 +207,9 @@ function Get-InstalledVersion
     return $installed
 }
 # How the installed build is signed, from the build-info.json in its installation folder: production, lab,
-# or $null when that cannot be read. Asked only when a Stable release has the installed version: a beta
-# build and the Stable release made from the same CI run share it, and the signed one should still replace
-# the test-signed one.
+# or $null when that cannot be read. Asked only when a Stable release has the installed version: a test-signed
+# build of the same CI run (its Lab package) shares it, and the signed one should still replace the test-signed
+# one.
 function Get-InstalledSigning
 {
     $folder = $null

@@ -443,8 +443,15 @@ try
     $signedJob = $signedJob.Substring(0, (Get-IndexOf $signedJob "`n  release_signed:"))
     $releaser = Read-Text 'build/Build-SignedRelease.ps1'
     Assert-That ($workflow -notmatch 'Assemble-ProductionPackage' -and @([regex]::Matches($workflow, 'Build-SignedRelease\.ps1 ')).Count -eq 1 -and
-        $signedJob -match '\./build/Build-SignedRelease\.ps1 ' -and $signedJob -match "if: github\.ref == 'refs/heads/master'" -and $signedJob -match 'fetch-depth: 0' -and
-        @([regex]::Matches($workflow, 'secrets\.')).Count -eq @([regex]::Matches($workflow, 'secrets\.GITHUB_TOKEN')).Count) 'CI assembles a production package only on master, from committed signed drivers, with no secret but its own token'
+        $signedJob -match '\./build/Build-SignedRelease\.ps1 ' -and $signedJob -match 'fetch-depth: 0' -and
+        @([regex]::Matches($workflow, 'secrets\.')).Count -eq @([regex]::Matches($workflow, 'secrets\.GITHUB_TOKEN')).Count) 'CI assembles a production package only from committed signed drivers, with no secret but its own token'
+    # Only a maintainer starts it (workflow_dispatch with signed_release, on master); no push builds or publishes one.
+    $guard = Get-IndexOf $signedJob "if: github.ref != 'refs/heads/master'"
+    Assert-That ($signedJob -match "`n    if: github\.event_name == 'workflow_dispatch' && inputs\.signed_release`n" -and $signedJob -notmatch "'push'" -and
+        $guard -lt (Get-IndexOf $signedJob 'actions/checkout@v4') -and $signedJob.Substring($guard) -match '^[^\n]+\n\s+shell: pwsh\n\s+run: throw ') 'A signed release is built only when started by hand on master'
+    $releaseJob = $workflow.Substring((Get-IndexOf $workflow "`n  release_signed:"))
+    Assert-That ($workflow -notmatch 'draft: true' -and $releaseJob -match "`n    needs: \[signed_release\]`n    runs-on:" -and $releaseJob -match 'draft: false' -and
+        $releaseJob -match 'make_latest: true') 'The signed release is published as the latest release, not as a draft'
     Assert-That ($releaser -notmatch '(?i)signtool|Set-AuthenticodeSignature|Import-Certificate|Import-PfxCertificate|New-SelfSignedCertificate|Cert:\\' -and
         $releaser -match '& "\$PSScriptRoot/Assemble-ProductionPackage\.ps1" -SubmissionCab \$cab -SignedDrivers \$drivers -ApplicationPackage \$ApplicationPackage') 'The signed release script signs and trusts nothing and runs the assembler'
     # Test builds are pre-releases (beta from master, alpha from branches) with their submission attached; only the

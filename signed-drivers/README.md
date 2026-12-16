@@ -17,13 +17,15 @@ signed-drivers/
 2. **Have it signed.** Submit that CAB in Partner Center (attestation signing, test-signing options
    unchecked) and download the signed result.
 3. **Commit it.** Create `signed-drivers/<version>/` with that `<version>`, put the downloaded zip in it
-   unchanged, and push to master. That push builds the Stable release `<new version>` as a **draft**: the
-   applications of that master commit with these drivers, which keep their own version.
-4. **Test and publish.** Install the draft's installer on a Windows 11 PC with test mode off, then publish
-   the draft on GitHub's Releases page. The updater ignores drafts, so nobody gets it before that.
+   unchanged, and push to master. The push builds only the usual beta release; it never builds a Stable one.
+4. **Release it.** When you want the Stable release, run the workflow by hand on master: Actions,
+   "GitHubActionsBuilds", Run workflow, branch `master`, tick *signed_release*. That run builds the Stable release
+   `<new version>` from master's applications and the newest set here (the drivers keep their own version) and
+   **publishes it at once** as the latest release, so the updater's Stable channel offers it right away. The run
+   makes no beta release.
 
-To make a new Stable draft later from the same drivers with newer application changes, run the workflow by
-hand on master: Actions, "GitHubActionsBuilds", Run workflow, tick *signed_release*.
+Run it again whenever master has application changes worth releasing; it reuses the newest set until you add
+another.
 
 ## What the signed build checks
 
@@ -35,8 +37,8 @@ hand on master: Actions, "GitHubActionsBuilds", Run workflow, tick *signed_relea
 - Windows accepts the signatures without test mode.
 - The drivers are the Distribution variant (no test controls).
 - **The driver sources are unchanged since the commit the drivers were built from.** When the drivers
-  change, the signed build fails with a message to sign the new build's driver package. A Stable release
-  can never pair new driver code with an old signature.
+  change, the signed build fails, before anything is published, with a message to sign the new build's driver
+  package. A Stable release can never pair new driver code with an old signature.
 
 ## Rules
 

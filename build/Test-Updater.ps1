@@ -343,8 +343,8 @@ $decision = Get-UpdateDecision $alphaCandidate ([version]'0.4.932.1') 'Alpha'
 Assert ($decision.Action -ceq 'Install' -and $decision.Message -ceq 'Updating QueueCache 0.4.932.1 to QueueCache 0.4.940.1 (alpha build, tag 0.4.940.1-alpha-feature-x), the newest build, beta and alpha builds included.') 'An alpha update names its tag.'
 $decision = Get-UpdateDecision $stableCandidate ([version]'0.4.932.1') 'Stable'
 Assert ($decision.Action -ceq 'Current' -and $decision.Message -ceq 'QueueCache 0.4.932.1 is already the newest stable build.') 'The installed newest stable build is current.'
-# A beta build and the Stable release of the same CI run share a version: the signed one replaces a known
-# test-signed installation, never anything unknown or already signed.
+# A test-signed build of the CI run that made a Stable release shares its version: the signed one replaces a
+# known test-signed installation, never anything unknown or already signed.
 $decision = Get-UpdateDecision $stableCandidate ([version]'0.4.932.1') 'Stable' 'lab'
 Assert ($decision.Action -ceq 'Install' -and $decision.Message -ceq 'QueueCache 0.4.932.1 is installed as a test-signed build. Installing QueueCache 0.4.932.1, the Microsoft-signed build of the same version.') 'A Stable release replaces a test-signed build of its own version.'
 foreach ($signing in @('production', $null, '', 'Lab'))
@@ -776,7 +776,7 @@ try
         Invoke-Run -Arguments @{ Channel = 'IncludeBeta' } -Interactive $interactive -Installed ([version]'0.4.941.1')
         Assert ($null -eq $script:failure -and (Get-Calls) -ceq "signing`n${list}1`ninstalled" -and @($script:lines | Where-Object { $_ -match 'newer than every published build' }).Count -eq 1) 'A version newer than every build is kept.'
     }
-    # A test-signed installation of the Stable version (a beta of the same CI run) is replaced, interactively only.
+    # A test-signed installation of the Stable version (from the same CI run) is replaced, interactively only.
     $script:pages = @{ 1 = @($alpha, $stable) }
     Invoke-Run -Arguments @{ Channel = 'Stable' } -Installed ([version]'0.4.932.1') -InstalledSigning 'lab'
     Assert ($null -eq $script:failure -and (Get-Calls) -ceq "${list}1`ninstalled`n$(Get-Install '0.4.932.1')" -and
