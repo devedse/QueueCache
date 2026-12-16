@@ -48,7 +48,7 @@ still to do. Open items link to their details.
 | [Found by review: when a settings change (Apply, Pause, Resume, the app's Cache settings, a saved profile at startup) could not empty the cache first, the error said its settings were unchanged without asking the driver, although the driver disables the cache before it drains: a failed drain write left it disabled and faulted with writes still in RAM, and a failed disk flush left it disabled and faulted](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | The build after 0.4.932.1: after any failure the same cache is read back under the same configuration lock and the error says whether it is confirmed unchanged, confirmed restored, changed (with its state, the bytes still in RAM and how to recover) or unknown; the app shows the same and never a paused cache with writes in RAM as idle (stabilization R6). On the VM with 0.4.947.1, a forced drain-write fault reported the changed outcome with the driver's state and the bytes kept, Retry wrote them back exactly, and forced rollback faults reported restored; the app's volume card was not checked |
 | [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Counted on the VM with 0.4.947.1: one thread per attached volume, 24 more per configured cache and 24 fewer per removal, no growth over 10 cycles, none left after lab faults 12 to 14 |
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). On the VM with 0.4.947.1, Windows started with `LabAllowedDriverKey` deleted (filter on every volume), and with `DiagnosticMode` 32 configuring was refused with that message; malformed selectors, class coverage off, modes 16 and 64 and the low-resources attach loop have not run |
-| [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; built since 0.4.947.1, but no device power request has reached the filter: the test VM offers neither S3 nor S4 and has no known way to power down a volume's device (R10) |
+| [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Verified on the VM on 0.4.962.1 under Driver Verifier with real device power requests to a Lab device (plan 237 `device-power`): a healthy drain, and a failed drain while another drain write was still held (R3a). A volume's own device power requests remain unobserved: S3 on a PC sent none (R10) |
 | Found by review (R16): a failed thread reference could leave a RAM disk worker using a freed adapter. A worker entering sleep could also miss the shutdown signal and hang removal. | ✅ | Stabilization branch: the adapter keeps each kernel handle through join and signals under the worker lock. Partial startup and adapter removal await VM verification. |
 | [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | 0.4.948.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, for possible resubmission; a write a worker is already copying completes normally (stabilization R4). 0.4.947.1 bugchecked under Driver Verifier on the first `IOCTL_STORAGE_RESET_BUS` of `ram-reset`: Storport called the reset routine at PASSIVE_LEVEL, which it assumed was DISPATCH_LEVEL. 0.4.948.1 raises the IRQL itself and passed `ram-reset` 5/5 under Driver Verifier: all 32 resets under load accepted, 14 resubmissions inferred from counters, every byte read back equal |
 | [Found on the VM under Driver Verifier: the volume filter's dispatch routine reserved 3.2 KiB of kernel stack on every request, also one it only passes down, most of it for management replies; on 0.4.947.1 a request through two cached volume stacks (a VHDX on a lab VHDX) overflowed the stack in `volumes/volume-detach`](#the-filter-no-longer-reserves-its-management-replies-on-every-requests-stack) | ✅ | 0.4.948.1: every management reply the filter completes itself (the diagnostics reply alone is 1,704 bytes, 144 more than in 0.4.932.1) is reserved only while that request runs; the dispatch frame is 304 bytes per pass, and `volumes` passed 6/6 under Driver Verifier, `volume-detach` included. No check measures stack depth through nested volume stacks |
@@ -1454,7 +1454,7 @@ power-down and then a shutdown request re-enabled the cache after shutdown.
   status, whatever the drain's result. After a failed drain the cache stays disabled and
   faulted with its unwritten data in RAM. Each failed batch can increment Errors.
   Suspension blocks Retry and Enable until D0.
-- **R3a follow-up (device trace still open).** A fault could let power overtake a
+- **R3a follow-up (device trace on 0.4.962.1, below).** A fault could let power overtake a
   selected write, a later sparse run or an offloaded flush. The routed power barrier
   now waits for those owners and any TRIM being sent, even on failure, before
   reading the final cache status. Pending flushes keep the request worker in use
@@ -1507,8 +1507,8 @@ balanced; the 0.4.932.1 text failed both refused power requests. Four mutations 
 new code (resume after a failed drain, the second power-down's state, forwarding only a
 healthy cache, keeping the resume at shutdown) each failed it. The management tests
 check the V33 decoder. The Windows build (warnings as errors) compiled it in 0.4.947.1,
-and the VM suites on 0.4.947.1 and 0.4.948.1 ran with it, but no device power request has
-reached the filter on the VM or a PC.
+and the VM suites on 0.4.947.1 and 0.4.948.1 ran with it, but no device power request had
+reached the filter on the VM or a PC until plan 237 (below).
 
 No known trigger on the test VM: its firmware offers neither S3 nor S4 (Proxmox hides S4
 by default, and only the host's root account can change that). Even sleep may not send a
@@ -1534,9 +1534,21 @@ case requires the drain's write, then the flush, then D3 to reach the device. Th
 failure case holds the first lower run of a sparse block and fails another drainer's
 write while that run is held (R3a). D3 must then reach the device only after the held
 run completes and the block's second run arrives, with no write outstanding and no
-flush. Retry after D0 must write the retained block. The suite has not run on Windows
-yet. It drives the device power branch on a device the run owns, not on a volume
-stack below a file system.
+flush. Retry after D0 must write the retained block.
+
+On 0.4.962.1 Lab (`c2bbe0d`) the VM passed it 1/1 under Driver Verifier `0x209bb` on
+the filter and `qcpowerlab.sys`, and restoration found nothing left. Healthy: the drain
+wrote 4 KiB at offset 0 (device order 4) and flushed (5), then D3 arrived (6). D0
+enabled the cache again. Failure: the other block's write arrived first (12) and
+waited. The first sparse run was then held (13), and the waiting write failed (14).
+Five seconds later D3 still had not arrived. After release (15), the second run
+(512 bytes at 0x4400) arrived (16), then D3 (17), with no write outstanding and no
+flush. The cache was faulted (`0xC0000185`, one error) and suspended, with the failed
+4 KiB in RAM. The filter forwarded all four requests and counted one failed barrier.
+D3 and D0 completed with status 0. D0 left the cache faulted, and Retry wrote the
+block and flushed. The bytes read back from the device matched. This drives the
+device power branch on a device the run owns, not on a volume stack below a file
+system. There is no failing control: no build without the R3a wait has run it.
 
 Whether a real volume receives device power requests stays an R10 question. Where
 `powercfg /a` offers Standby (S3), on a disposable lab
@@ -2042,6 +2054,13 @@ Use the ordinary NTFS lab volume for standalone cache tests. The runner needs
 to reject a broker-owned volume before a suite can change its cache.
 
 ### Correctness qualification
+
+**VM, 0.4.962.1 Lab (2026-12-16).** Plan 237 `device-power` completed 1/1 (healthy and
+failed-drain-outstanding-write) with Driver Verifier `0x209bb` on the staged filter and
+`qcpowerlab.sys`, loaded hashes matching the package. Restoration removed the device,
+its staged package and its service. Details under
+[the R3 entry](#a-failed-drain-no-longer-fails-a-device-power-request). The VM was then
+left on 0.4.962.1 with Verifier off.
 
 **Physical PC, 0.4.959.1 Lab (2026-12-16).** Windows 11 build 26300.9974 on a
 disposable network boot with Driver Verifier off. Both loaded driver hashes
