@@ -47,7 +47,7 @@ still to do. Open items link to their details.
 | [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Counted on the VM with 0.4.947.1: one thread per attached volume, 24 more per configured cache and 24 fewer per removal, no growth over 10 cycles, none left after lab faults 12 to 14 |
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). On the VM with 0.4.947.1, Windows started with `LabAllowedDriverKey` deleted (filter on every volume), and with `DiagnosticMode` 32 configuring was refused with that message; malformed selectors, class coverage off, modes 16 and 64 and the low-resources attach loop have not run |
 | [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; built since 0.4.947.1, but no device power request has reached the filter: the test VM offers neither S3 nor S4 and has no known way to power down a volume's device (R10) |
-| [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | 0.4.948.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). 0.4.947.1, the first build with the reset, bugchecked under Driver Verifier on the first `IOCTL_STORAGE_RESET_BUS` of `ram-reset`: Storport called the reset routine at PASSIVE_LEVEL, which it assumed was DISPATCH_LEVEL. 0.4.948.1 raises the IRQL itself and passed `ram-reset` 5/5 under Driver Verifier: all 32 resets under load accepted, 14 queued writes completed by a reset and sent again, every byte read back equal |
+| [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | 0.4.948.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, for possible resubmission; a write a worker is already copying completes normally (stabilization R4). 0.4.947.1 bugchecked under Driver Verifier on the first `IOCTL_STORAGE_RESET_BUS` of `ram-reset`: Storport called the reset routine at PASSIVE_LEVEL, which it assumed was DISPATCH_LEVEL. 0.4.948.1 raises the IRQL itself and passed `ram-reset` 5/5 under Driver Verifier: all 32 resets under load accepted, 14 resubmissions inferred from counters, every byte read back equal |
 | [Found on the VM under Driver Verifier: the volume filter's dispatch routine reserved 3.2 KiB of kernel stack on every request, also one it only passes down, most of it for management replies; on 0.4.947.1 a request through two cached volume stacks (a VHDX on a lab VHDX) overflowed the stack in `volumes/volume-detach`](#the-filter-no-longer-reserves-its-management-replies-on-every-requests-stack) | ✅ | 0.4.948.1: every management reply the filter completes itself (the diagnostics reply alone is 1,704 bytes, 144 more than in 0.4.932.1) is reserved only while that request runs; the dispatch frame is 304 bytes per pass, and `volumes` passed 6/6 under Driver Verifier, `volume-detach` included. No check measures stack depth through nested volume stacks |
 | [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). On the VM the 0.4.947.1 lab package reports Lab for both drivers and its suites with lab faults passed; no Distribution driver has been installed anywhere |
 | [Found by review: setup accepted any 64-bit-capable Windows, including Arm64 Windows, which runs x64 programs in emulation but cannot load x64 drivers, and any version and edition; it could install only test-signed lab drivers in test mode, and no build step could turn Microsoft-signed drivers into a package; the packages carried no check of their license notices](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | The build after 0.4.932.1: setup stops before it copies or changes anything unless Windows is native x64 Windows 11 24H2 (build 26100) or later; a production package also needs a client edition and never trusts a certificate. A package records its trust path (lab or production) and setup verifies Microsoft's driver signatures, chain and catalogs for production without test mode; `build/Assemble-ProductionPackage.ps1` builds that package from the drivers Partner Center returns, and every package must carry the license notices unchanged (stabilization R13). The 0.4.947.1 lab installer passed its platform check on the VM (native x64, build 28000) and logged the lab package; the refusals (Arm64, before 24H2, Windows Server) are untested, and no Microsoft-signed payload exists yet |
@@ -656,19 +656,21 @@ on a split page-file request without the paging flag.
 On the VM with 0.4.947.1, the first build with V34 (not repeated on 0.4.948.1):
 
 - `system-paging-recognition` on the guarded C: under Driver Verifier (plan 230) passed:
-  420 page-file requests went to the disk from dispatch, bypassing the request worker,
-  with no reference miss, no split request without the paging flag and no page-file
-  request outside the registered extents. The page file did not grow during the run.
+  420 recognized page-file requests bypassed the request worker,
+  with no miss against registered extents and no recognized page-file request outside
+  them. That does not rule out page-file growth or unknown origins. The counters
+  recorded 54 split requests and 190 requests without file objects.
   Paging reads took their file object 566 times from the original file object and 13
   times from the split request's master, paging writes 112 and 41 times.
-- `app-write-profile` on Q:, the smallest RAM-first check (Driver Verifier off), admitted
-  237.2 MiB (92.7%), 261.0 MiB and 268.0 MiB of 256 MiB in its three modes, with no lower
-  write during admission in any mode; every paging write took its file object from the
-  original file object.
+- The three `app-write-profile` modes on Q: (Verifier off) recorded volume-wide totals
+  of 237.2, 261.0 and 268.0 MiB for 256 MiB workloads, with no lower writes in the
+  sampled intervals. The first met the 90% threshold but timed out waiting for all
+  bytes after 60 seconds. Other traffic can contribute to these totals. Every observed
+  paging write used the original file object.
 
 Still open:
 
-1. No split page-file request without the paging flag appeared. If one does, classifying
+1. No unflagged split overlapped the registered reference. Classifying
    an associated request by its master is a policy change of its own: it would also move
    split application writes and reads onto the paging path.
 2. Removing the reserved field needs a documented source, or an extent map the driver
@@ -1129,7 +1131,7 @@ first disables and drains the cache. Up to 0.4.932.1, when that Disable failed, 
 error said "Its existing settings are unchanged" without asking the driver. The driver
 clears Enabled before it drains (`QcCacheBarrier`) and returns the failure afterwards:
 a failed drain write left the cache disabled and faulted with its writes still in RAM,
-and a failed lower flush left it disabled and faulted with nothing in RAM. A failed
+and a failed lower flush left it disabled and faulted with no dirty bytes. A failed
 restore after a later step reported a reading without comparing it, and a successful
 restore was not read back at all.
 
@@ -1158,23 +1160,25 @@ the volume, as a warning when unchanged or restored and as an error otherwise, r
 driver again at once, and rediscovers volumes when the outcome is unknown. A paused cache
 that still holds writes now reads **Paused, writes pending** in the app (needing
 attention), `qcache volume list` and `qcache status` (it was **Paused**), and the app
-shows a faulted cache with nothing in RAM as **Disk error** (it was **All writes on
+shows a faulted cache with no dirty bytes as **Disk error** (it was **All writes on
 disk**). The driver is unchanged: its state report was already right. A failed Disable
 does not advance the configuration generation, so management compares the settings
 themselves rather than the generation.
 
 Host tests, on Linux, with fake drivers: a Disable refused before any change, a Disable
 that cleared Enabled and then failed a drain write with 8 MiB kept, a lower flush failing
-with nothing in RAM, a failed readback, another cache instance, a moved generation, a
+with no dirty bytes, a failed readback, another cache instance, a moved generation, a
 changed volume size, a fault while the new settings start (the restore stops at the
 driver's refusal and does not enable again), a failed restore with and without a
 readback, and genuine restores; headless app checks for each outcome.
 
 On the VM with 0.4.947.1, on a lab volume: with lab fault 1 (drain write error) armed,
 `qcache policy apply` reported **changed**: disabled, faulted with 0xC0000185 and
-8,445,952 bytes still in RAM, as `qcache policy status --json` showed. Retry and a flush
-wrote them, and both 8 MiB files read back exactly. With lab fault 3 (lower flush error),
-pausing reported the faulted state with nothing in RAM. Lab fault 13 (a thread start
+8,445,952 bytes pending. The later JSON snapshot showed 8,437,760 dirty bytes and zero
+in flight. Retry and Flush succeeded and both 8 MiB file hashes matched. When lab fault 3
+failed the lower flush, no bytes were dirty, but 8 MiB of clean writes survived Retry
+and Flush. The test resumed through settings, skipping the paused overwrite and plain
+Enable sequence that can expose stale data (R6a). Lab fault 13 (a thread start
 failing during the change) gave **restored**, as did `policies/settings-rollback` (lab
 faults 6 and 7) in the focused campaign, where `stress-races` also passed.
 
@@ -1390,11 +1394,10 @@ power-down and then a shutdown request re-enabled the cache after shutdown.
   successful D0 enables it again if it was enabled.
 - The power request now always goes down, once, and completes with the lower drivers'
   status, whatever the drain's result. After a failed drain the cache stays disabled and
-  faulted (its error in the state, counted once in Errors) with its unwritten data in
-  RAM, and is suspended. A faulted cache starts no drain write or flush, and a suspended
-  one refuses Retry and Enable until D0, so it sends nothing more to the powered-down
-  device; drain writes already in flight when the drain failed finish, and their data
-  stays in RAM unless they succeed.
+  faulted with its unwritten data in RAM. Each failed batch can increment Errors.
+  Suspension blocks Retry and Enable until D0. On the first stabilization build a
+  worker could still submit its first write, a later sparse run or an ordered flush
+  after the failed barrier forwarded power (R3a). The VM could not test this timing.
 - D0 does not enable it again: only a power-down whose drain completed lets D0 restore
   the cache. The fault stays until an explicit Retry (`qcache policy retry`, or Retry in
   the app); `qcache policy flush` then writes the data out and flushes the disk, and
@@ -1517,12 +1520,10 @@ Storport while a worker could still use it.
   posting it under the queue lock and never touches it afterwards, so a write StartIo queues on
   another processor during the reset is either removed by it or, posted behind its scan,
   processed by the worker. Two resets at once would still complete each request once.
-- A write a worker already took is being copied (at PASSIVE_LEVEL, possibly on the
-  processor the reset runs on) and completes normally once copied; the reset never waits
-  for a worker and never completes a request a worker still uses. This reads the
-  contract's "if necessary" as allowing a request that completes on its own moments later;
-  Storport's `ResetDetected` description likewise leaves active requests to the miniport.
-  On 0.4.948.1 Storport accepted every reset under load (below).
+- On 0.4.948.1 a worker that had already taken a write could resume after reset
+  returned and overwrite newer data. The queue lock did not cover executing copies
+  or a StartIo posting behind the scan. The successful run below did not force
+  this interleaving or establish a storage boundary (R4a).
 - Large reads are never queued to a worker: StartIo copies them (also when idle workers
   help) and completes them before it returns. A read StartIo is copying on another processor
   during a reset is left alone and completes normally, like a write a worker holds; the reset
@@ -1554,9 +1555,9 @@ preempted by that queue's worker on its processor, which would then spin on the 
 
 **VM result on 0.4.948.1 (Driver Verifier flags `0x209bb`):** `ram-reset` passed 5/5. Under
 load Storport accepted 16 of 16 bus resets (longest 0.6 ms) and 16 of 16 break-reservation
-resets (longest 8.4 ms). The reset witness was not zero: the two controls' resets completed
-11 and 3 queued writes (11,534,336 and 3,145,728 bytes), which Windows sent again, and every
-byte read back equal.
+resets (longest 8.4 ms). Surplus write admissions of 11 MiB and 3 MiB suggest 14
+resubmitted 1 MiB writes. There was no per-request completion trace. All bytes
+matched in the final readback.
 
 On the host, a model (kept outside the repository) compiled the exact text of the new
 `ResetTransfers` with g++ against stub WDK calls and ran it under AddressSanitizer,
@@ -1876,7 +1877,7 @@ package's hashes and showed the Lab variant. Details are in each fix's section a
 | Focused campaign with `stress-races` on W: | 6/6 phases, 99 checks PASS, restored | Not repeated |
 | `flush-order` | 28/28 PASS | Not repeated |
 | `system-paging-recognition` on guarded C: (R11, plan 230) | PASS | Not repeated |
-| `app-write-profile` on Q: (R11, Verifier off) | PASS: at least 92.7% admitted, no lower write during admission | Not repeated |
+| `app-write-profile` on Q: (R11, Verifier off) | PASS: 90% threshold met in aggregate, first settlement timed out | Not repeated |
 | `ram-reset` (R4) | Bugcheck 0xC4 at the first bus reset | 5/5 PASS |
 | `volumes` | Bugcheck 0x7F (kernel stack overflow) in `volume-detach` | 6/6 PASS |
 | Thread count (R5, Verifier off) | One per volume, 24 more per cache, no growth over 10 cycles | Not repeated |
@@ -1894,6 +1895,12 @@ Not covered: device power requests (R3; the VM offers neither S3 nor S4), Setup'
 exits (R8), the race R2b guards (no lab hold), the other R9 settings, a Distribution build
 (R12), the production path and the platform refusals (R13), the updater's interactive
 prompt on Windows (R14), and sleep and hibernation (R10, deferred).
+
+Follow-up review of those builds identified four additional failure paths. They
+include stale data after Retry and plain Enable (R6a), delayed disk submissions at
+power-down (R3a), an executing RAM disk write surviving reset (R4a), and setup
+reporting a restored boot registration without verifying it (R8a). The original
+tests did not reproduce their consequences.
 
 **Issue #32, copies and shadow copies with a backlog (2026-11-01):** plans 221–225
 on 0.4.919.1 to 0.4.923.1. Plan 221 refuses copy offload on an enabled cache and plan
