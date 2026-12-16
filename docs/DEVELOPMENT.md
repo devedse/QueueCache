@@ -138,19 +138,22 @@ the desktop app's Virtual disks page or `qcache disk`:
 They share the cache's RAM budget. Image hosts must not have a Fast cache. See
 [managed disks](MANAGED_DISKS.md).
 
-The RAM disk provider (`qcramdisk`) is a Storport virtual miniport. Its StartIo completes
-every request before it returns (large reads split across idle workers first) except a
-write of 128 KiB or more that its adaptive policy hands to a worker, mostly while other
-writes are in flight: that one waits in a per-processor worker's queue, with its queue
-link in the SRB extension, and the worker that removes it copies and completes it. Since
-stabilization R4 a Storport bus reset (`ResetBus`, called holding the StartIo lock)
-removes the writes still waiting under the same queue locks and completes them with
-`SRB_STATUS_BUS_RESET`, so the class driver sends them again; removal from a queue is the
-only way to own a request, so each completes exactly once and nothing in Storport's SRB
-extension stays linked. A write a worker already took completes normally after its copy:
-a reset never waits for a worker. Storport's logical-unit and target resets still fail as
-unsupported, so its hierarchical reset ends at the bus reset. `ram-reset`
-([testing](TESTING.md#4-suites)) verifies it.
+The RAM disk provider (`qcramdisk`) is a Storport virtual miniport. Its StartIo
+completes every request before it returns (large reads split across idle workers first)
+except a write of 128 KiB or more that its adaptive policy hands to a worker, mostly
+while other writes are in flight: that one waits in a per-processor worker's queue, with
+its queue link in the SRB extension, and the worker that removes it copies and completes
+it. Since stabilization R4 a Storport bus reset (`ResetBus`) removes the writes still
+waiting under the same queue locks and completes them with `SRB_STATUS_BUS_RESET`, so
+the class driver sends them again; removal from a queue is the only way to own a
+request, so each completes exactly once and nothing in Storport's SRB extension stays
+linked. A virtual miniport gets no StartIo lock: Storport calls StartIo at any IRQL up
+to DISPATCH_LEVEL, possibly on several processors at once, and calls the reset below
+DISPATCH_LEVEL too (PASSIVE_LEVEL for `IOCTL_STORAGE_RESET_BUS`), so the reset raises
+itself to DISPATCH_LEVEL and relies only on the queue locks. A write a worker already
+took completes normally after its copy: a reset never waits for a worker. Storport's
+logical-unit and target resets still fail as unsupported, so its hierarchical reset ends
+at the bus reset. `ram-reset` ([testing](TESTING.md#4-suites)) verifies it.
 
 ```powershell
 qcache disk create --mode ram --size-mib 4096 --letter R

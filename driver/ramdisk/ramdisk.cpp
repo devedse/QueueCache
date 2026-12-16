@@ -55,9 +55,11 @@ BOOLEAN Initialize(PVOID extension)
     }
     return TRUE;
 }
-// Storport pauses the adapter's queues and calls this at DISPATCH_LEVEL holding the StartIo lock. StartIo
-// completes every request it does not queue to a worker, so the requests still waiting in worker queues are
-// the only ones received and not executing; they complete here with SRB_STATUS_BUS_RESET (ResetTransfers).
+// Storport pauses the adapter's queues and calls this at IRQL <= DISPATCH_LEVEL (PASSIVE_LEVEL for
+// IOCTL_STORAGE_RESET_BUS); a virtual miniport gets no StartIo lock, so StartIo may still run on another
+// processor. StartIo completes every request it does not queue to a worker, so the requests still waiting in
+// worker queues are the only ones received and not executing; they complete here with SRB_STATUS_BUS_RESET
+// (ResetTransfers, which raises to DISPATCH_LEVEL itself).
 BOOLEAN ResetBus(PVOID extension, ULONG pathId)
 {
     ResetTransfers(static_cast<ADAPTER*>(extension), pathId);

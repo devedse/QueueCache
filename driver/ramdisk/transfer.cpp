@@ -59,18 +59,24 @@ static void Finish(ADAPTER* adapter, REQUEST* request)
     StorPortNotification(RequestComplete, adapter, request->Srb);
     KeLowerIrql(irql);
 }
-// Storport bus reset (HwStorResetBus: DISPATCH_LEVEL, StartIo lock held, so no StartIo is admitting
-// or splitting a transfer). A SCSI transfer still waiting in a worker queue is completed here with
-// SRB_STATUS_BUS_RESET, which the class driver retries. Taking a request off its queue under the
-// worker's lock is the only way to own it, for a worker (WorkerMain) as for this reset: each request
-// is completed exactly once, by one of them, and its queue link (in the SRB extension) is gone before
-// Storport owns the SRB again. A request a worker already took is being copied and completes normally:
-// the copy waits for nothing, while a reset must not wait at DISPATCH_LEVEL for a worker that copies at
-// PASSIVE_LEVEL, possibly on this processor. Help requests (CopySplit, asynchronous Direct reads) are
-// not Storport requests and stay queued.
+// Storport bus reset (HwStorResetBus). For this virtual miniport Storport holds no StartIo lock and
+// the caller may be below DISPATCH_LEVEL: IOCTL_STORAGE_RESET_BUS runs it at PASSIVE_LEVEL on the
+// requesting thread (a Driver Verifier bugcheck on 0.4.947.1). Storport has paused its queues, but a
+// StartIo already running on another processor (any IRQL <= DISPATCH_LEVEL, no Storport lock) may still
+// admit, queue or split a transfer. A SCSI transfer still waiting in a worker queue is completed here
+// with SRB_STATUS_BUS_RESET, which the class driver retries. Taking a request off its queue under the
+// worker's lock is the only way to own it, for a worker (WorkerMain) as for this reset: each request is
+// completed exactly once, by one of them, and its queue link (in the SRB extension) is gone before
+// Storport owns the SRB again. StartIo fills a request before posting it under the same lock, and does
+// not touch it after posting; one posted behind this scan is processed by its worker. A request a worker
+// already took is being copied and completes normally: the copy waits for nothing, while a reset must not
+// wait at DISPATCH_LEVEL for a worker that copies at PASSIVE_LEVEL, possibly on this processor. Help
+// requests (CopySplit, asynchronous Direct reads) are not Storport requests and stay queued. Raised to
+// DISPATCH_LEVEL throughout: the queue locks are taken at DPC level, and Finish also completes there.
 void ResetTransfers(ADAPTER* adapter, ULONG pathId)
 {
-    NT_ASSERT(KeGetCurrentIrql() == DISPATCH_LEVEL);
+    NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    KIRQL irql; KeRaiseIrql(DISPATCH_LEVEL, &irql);
     LIST_ENTRY detached; InitializeListHead(&detached);
     for (ULONG i = 0; i < adapter->WorkerCount; ++i)
     {
@@ -100,6 +106,7 @@ void ResetTransfers(ADAPTER* adapter, ULONG pathId)
         srb->SrbStatus = SRB_STATUS_BUS_RESET; srb->DataTransferLength = 0;
         StorPortNotification(RequestComplete, adapter, srb);
     }
+    KeLowerIrql(irql);
 }
 static void CopyChunks(SPLIT* split, bool helper = false)
 {

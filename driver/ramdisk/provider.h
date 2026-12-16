@@ -108,7 +108,7 @@ void StartWorkers(ADAPTER* adapter);
 void StopWorkers(ADAPTER* adapter);
 bool UseWorker(ADAPTER* adapter, DISK* disk, ULONG bytes, bool write);
 void QueueTransfer(ADAPTER* adapter, REQUEST* request);
-void ResetTransfers(ADAPTER* adapter, ULONG pathId); // HwStorResetBus: DISPATCH_LEVEL, StartIo lock held.
+void ResetTransfers(ADAPTER* adapter, ULONG pathId); // HwStorResetBus: IRQL <= DISPATCH_LEVEL, no StartIo lock.
 void CopySplit(ADAPTER* adapter, QC_RAM_STORE* store, ULONGLONG offset, PUCHAR buffer, ULONG bytes, bool write);
 QC_RAM_LARGE_COPY LargeCopy;
 QC_RAM_LARGE_READ_ASYNC LargeReadAsync;

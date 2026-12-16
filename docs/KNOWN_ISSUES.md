@@ -47,7 +47,8 @@ still to do. Open items link to their details.
 | [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Host model checks only; not yet built by CI or run on the VM |
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). Host model checks only; not yet built by CI or run on the VM |
 | [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; not yet built by CI, and the test VM has no known way to power down a volume's device (R10) |
-| [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | The build after 0.4.932.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). Host checks only; not yet built by CI or run on the VM (`ram-reset`) |
+| [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | The build after 0.4.947.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). 0.4.947.1, the first build with the reset, bugchecked under Driver Verifier on the first `IOCTL_STORAGE_RESET_BUS` of `ram-reset`: Storport called the reset routine at PASSIVE_LEVEL, which it assumed was DISPATCH_LEVEL; the build after it raises the IRQL itself. Host checks only for that correction; `ram-reset` must run again on the VM |
+| [Found on the VM under Driver Verifier: the volume filter's dispatch routine reserved 3.2 KiB of kernel stack on every request, also one it only passes down, most of it for management replies; on 0.4.947.1 a request through two cached volume stacks (a VHDX on a lab VHDX) overflowed the stack in `volumes/volume-detach`](#the-filter-no-longer-reserves-its-diagnostics-reply-on-every-requests-stack) | ✅ | The build after 0.4.947.1: the diagnostics reply (1,704 bytes, 144 more than in 0.4.932.1) is reserved only while a diagnostics request runs; the other replies still reserve about 1.5 KiB. Not yet built by CI or run again on the VM |
 | [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). Host and script checks only; not yet built by CI, and no Distribution driver has run on the VM |
 | [Found by review: setup accepted any 64-bit-capable Windows, including Arm64 Windows, which runs x64 programs in emulation but cannot load x64 drivers, and any version and edition; it could install only test-signed lab drivers in test mode, and no build step could turn Microsoft-signed drivers into a package; the packages carried no check of their license notices](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | The build after 0.4.932.1: setup stops before it copies or changes anything unless Windows is native x64 Windows 11 24H2 (build 26100) or later; a production package also needs a client edition and never trusts a certificate. A package records its trust path (lab or production) and setup verifies Microsoft's driver signatures, chain and catalogs for production without test mode; `build/Assemble-ProductionPackage.ps1` builds that package from the drivers Partner Center returns, and every package must carry the license notices unchanged (stabilization R13). Host checks only; not yet built by CI, no installer has run, and no Microsoft-signed payload exists yet |
 | [Found by review: Update QueueCache installed the highest-numbered build, test builds from any development branch included, with no way to stay on regular releases; it read only the newest 100 releases](#update-queuecache-asks-whether-to-include-beta-builds) | ✅ | The build after 0.4.932.1: it asks for Stable only (default), Include beta builds or Cancel, or takes `-Channel`, uses Stable when nobody can answer, reads up to five pages and never downgrades (stabilization R14, narrow). Branch pre-releases are still published; stable-only publication, workflow permissions, installer signing and publisher verification are deferred to go-live. Host checks only; not yet run in Windows PowerShell 5.1 or on the VM |
@@ -1443,10 +1444,14 @@ but hands a write of 128 KiB or more to a per-processor worker thread when its a
 policy chooses one (mostly while other writes are in flight): StartIo returns, the request
 waits in the worker's queue (linked through its SRB extension) and the worker copies and
 completes it. [Microsoft's contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/storport/nc-storport-hw_reset_bus):
-Storport pauses the adapter's queues and calls `HwStorResetBus` at DISPATCH_LEVEL holding
-the StartIo lock, and the miniport completes the requests it received through StartIo
-during that routine, with `SRB_STATUS_BUS_RESET` if necessary. Storport resets the bus when a
-request times out and when a program asks (`IOCTL_STORAGE_RESET_BUS`,
+Storport pauses the adapter's queues and calls `HwStorResetBus`, and the miniport completes
+the requests it received through StartIo during that routine, with `SRB_STATUS_BUS_RESET` if
+necessary. That page says the call comes at DISPATCH_LEVEL holding the StartIo lock, but a
+virtual miniport has no StartIo lock: Storport calls its
+[`HwStorStartIo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/storport/nc-storport-hw_startio)
+at any IRQL up to DISPATCH_LEVEL without one, and on 0.4.947.1 it called the provider's reset
+routine at PASSIVE_LEVEL for `IOCTL_STORAGE_RESET_BUS` (see the verification below). Storport
+resets the bus when a request times out and when a program asks (`IOCTL_STORAGE_RESET_BUS`,
 `IOCTL_STORAGE_BREAK_RESERVATION`); its multi-tier reset first tries a logical-unit and a
 target reset, which the provider does not support. Up to 0.4.932.1 the reset routine
 returned success and did nothing, so writes waiting in a worker queue stayed outstanding
@@ -1455,7 +1460,7 @@ were not lost and nothing was completed twice: the workers never wait, so they c
 completed those writes, successfully, a moment later, and no request was handed back to
 Storport while a worker could still use it.
 
-**Fix (the build after 0.4.932.1):**
+**Fix (0.4.947.1, with its IRQL corrected in the build after 0.4.947.1):**
 
 - The reset removes every write still waiting in a worker queue, under that worker's queue
   lock, and completes it with `SRB_STATUS_BUS_RESET` without copying it; Windows' disk class
@@ -1466,16 +1471,24 @@ Storport while a worker could still use it.
   as for the reset, so each completes exactly once, and no queue link in Storport's SRB
   extension survives its completion. No interlocked state was added; the requests' path
   costs nothing more.
+- The reset raises itself to DISPATCH_LEVEL for its whole run (the build after 0.4.947.1),
+  takes the queue locks at that level and completes there, as a worker does; it works from any
+  caller at or below DISPATCH_LEVEL. It needs no StartIo lock: StartIo fills a request before
+  posting it under the queue lock and never touches it afterwards, so a write StartIo queues on
+  another processor during the reset is either removed by it or, posted behind its scan,
+  processed by the worker. Two resets at once would still complete each request once.
 - A write a worker already took is being copied (at PASSIVE_LEVEL, possibly on the
   processor the reset runs on) and completes normally once copied; the reset never waits
   for a worker and never completes a request a worker still uses. This reads the
   contract's "if necessary" as allowing a request that completes on its own moments later;
   Storport's `ResetDetected` description likewise leaves active requests to the miniport.
   The VM run has to confirm that Storport accepts it.
-- Large reads are copied before StartIo returns (also when idle workers help), and the
-  reset runs under the same StartIo lock, so no read, and no split of one, is ever in
-  progress during a reset. The helper requests of Direct access copies and asynchronous
-  Direct reads are not Storport requests: the reset leaves them queued.
+- Large reads are never queued to a worker: StartIo copies them (also when idle workers
+  help) and completes them before it returns. A read StartIo is copying on another processor
+  during a reset is left alone and completes normally, like a write a worker holds; the reset
+  skips the helper requests of a read being split. The helper requests of Direct access copies
+  and asynchronous Direct reads are not Storport requests either: the reset leaves them
+  queued.
 
 Not changed: the logical-unit and target reset requests still fail as unsupported, so a
 reset ends at the bus reset. `ScsiStopAdapter` and `ScsiRestartAdapter` only record a flag
@@ -1486,6 +1499,19 @@ statistics`) count a write each time StartIo admits it, so a write the reset com
 counts again when Windows resends it; the write generation also advances again. No new
 counter: the RAM disk statistics reply has a fixed size without a version, so adding one
 would break older management against a newer provider.
+
+**VM result on 0.4.947.1 (Driver Verifier flags `0x209bb`):** the first
+`IOCTL_STORAGE_RESET_BUS` of `ram-reset` bugchecked: 0xC4, parameter 1 `0x120015`,
+"KeAcquireSpinLockAtDpcLevel should only be called at IRQL >= DISPATCH_LEVEL", in
+`ResetTransfers` called by `ResetBus` from Storport's `RaidAdapterStorageResetBusIoctl` on the
+requesting thread. Storport's code in that dump takes the "StartIo lock" of this adapter
+through its interrupt lock, and a virtual adapter has no interrupt, so no lock is taken and
+the IRQL stays where the IOCTL arrived. The 0.4.947.1 reset assumed DISPATCH_LEVEL and the
+StartIo lock; without Verifier it could have held a queue lock at PASSIVE_LEVEL and been
+preempted by that queue's worker on its processor, which would then spin on the lock
+(inferred, not observed). Do not run `ram-reset` or other bus resets of a RAM disk on
+0.4.947.1. The build after it raises the IRQL in the reset itself (above); the `ram-reset`
+result is still outstanding.
 
 **Verification gap:** host checks only. A host model (kept outside the repository)
 compiled the exact text of the new `ResetTransfers` with g++ against stub WDK calls and ran
@@ -1498,16 +1524,23 @@ references balanced, and every help request was taken or withdrawn once; a seque
 left help requests and a request on another bus linked, in order. Seven mutations (no kind
 check, no bus check, completing before unlinking, scanning without the queue lock, a
 missing write-gate end or reference release, a double outstanding decrement) each failed
-it. The management tests check the `ram-reset` plan
+it. After the VM bugcheck the model was changed to match Storport's virtual-miniport
+behaviour: no StartIo lock, two StartIo threads queuing at PASSIVE_LEVEL, a reset caller at
+PASSIVE_LEVEL and another at DISPATCH_LEVEL at the same time, and checks that every request
+completes at DISPATCH_LEVEL and the caller's IRQL is restored. The corrected text passed three
+runs of 4,000,000 writes (about 80% completed by a reset) and a ThreadSanitizer run; the
+0.4.947.1 text, the corrected text without the raise, lowering the IRQL before completing and
+never lowering it each failed, as did three of the earlier mutations (no kind check, scanning
+without the queue lock, a missing reference release). The management tests check the `ram-reset` plan
 (plan 229): its single case, slot layout, reset request layouts and IOCTL codes, the byte
 oracle (a stale generation or another slot's data is found and named), the witness
 arithmetic, every verdict and the check list, and on Windows that a missing check or an
-unexercised reset fails the run. The Windows build (warnings as errors) has not compiled the
-new reset routine, and nothing has run on the VM. Which control reaches `HwStorResetBus`
-is undocumented for `IOCTL_STORAGE_RESET_BUS` on a Storport disk;
+unexercised reset fails the run. The Windows build of 0.4.947.1 compiled the reset routine;
+none has compiled the IRQL correction yet. `IOCTL_STORAGE_RESET_BUS` reaches
+`HwStorResetBus` directly (the 0.4.947.1 dump above);
 `IOCTL_STORAGE_BREAK_RESERVATION` is documented to end at the bus reset when the logical-unit
 and target resets fail, as they do here. Next, on the VM with Driver Verifier on
-`qcramdisk.sys` (flags `0x209bb`) and the build under test loaded:
+`qcramdisk.sys` (flags `0x209bb`) and a build after 0.4.947.1 loaded:
 
 1. `qcache developer verify Q: --suite ram-reset --output <evidence folder>`. Expect all five
    checks PASS; `resets-under-load` names, per control, the resets accepted and the write
@@ -1522,6 +1555,44 @@ and target resets fail, as they do here. Next, on the VM with Driver Verifier on
 3. Not covered by the suite: a reset during disk removal, stop/restart of the adapter
    (power transitions, R10), a second RAM disk on the same adapter during the resets, and
    Direct access (whose requests are not Storport requests).
+
+### The filter no longer reserves its diagnostics reply on every request's stack
+
+Found on the VM on 0.4.947.1 with Driver Verifier (flags `0x209bb` on the filter and the RAM
+disk provider): `volumes` case `volume-detach` stopped Windows with a double fault (bugcheck
+0x7F, parameter 1 `0x8`), a kernel stack overflow. Unwound frame by frame from the kernel
+dump: a sector-size query NTFS sent from a work item while mounting the case's new 1 GiB VHDX
+(on V:, itself a lab VHDX on Q:) went through two volume stacks, each with the filter, and
+completed inline at the bottom, where Verifier's pool tracking checked whether enough stack
+remained to capture a trace and faulted 16 bytes below the 24 KiB stack. The stack held
+23,592 bytes: ntoskrnl 7,272 (20 driver calls at 224 bytes each under Verifier, the
+completion and Verifier's pool tracking, the work item), QueueCache 6,496, Ntfs 2,512,
+volsnap 1,696, CLASSPNP 1,632, vhdmp 1,456, partmgr 864, fvevol 640, volmgr 544, disk 288,
+iorate and volume 96 each.
+
+QueueCache's share is `QcDispatch`'s frame, 3,248 bytes on each pass and the largest frame on
+that stack. The compiler gives the locals of the management-request branches inlined into
+`QcDispatch` their own space in its single frame, which every request reserves, also one the
+filter only passes down. `Forward` tail-calls the lower driver and adds nothing, and paging
+classification (`QcCacheRecordPagingIo`, 112 bytes) returns before a request is sent down.
+0.4.932.1's frame was 3,104 bytes; the 144 more are `QC_DIAGNOSTICS` growing from 1,560 to
+1,704 bytes for the stabilization R3 (V33) and R11 (V34) counters. With 0.4.932.1's frames
+this stack would have had 272 bytes left at the fault, enough for the check that faulted;
+whether the rest of the request would have fit cannot be read from the dump. Either build
+leaves this nesting at the edge of the stack under Verifier.
+
+**Fix (the build after 0.4.947.1):** the diagnostics reply is a separate function that is
+never inlined, so its 1,704 bytes are reserved only while a diagnostics request runs, which
+the filter completes and never sends down. The other management replies still reserve about
+1.5 KiB in `QcDispatch` (`QC_PERFORMANCE` 616 bytes, `QC_STATE_V3` 288, `QC_STATE_V2` 160,
+three `QC_STATE` of 128, `DEVICE_STATISTICS` 184); moving them out as well would bring the
+frame to a few hundred bytes (not done).
+
+**Verification gap:** not yet compiled. Measure the new frame in the built `qcachelab.sys`
+(the `sub rsp` at the start of `QcDispatch`: 0xC70 on 0.4.947.1, 0xBE0 on 0.4.932.1; expected
+near 0x5C8, and at most about 0x790 if the compiler shares no space between the remaining
+locals), then run `volumes` again under Driver Verifier. No check covers stack depth through
+nested volume stacks.
 
 ### Distribution builds leave out the lab controls
 

@@ -1007,6 +1007,74 @@ static NTSTATUS RamDirectControl(QC_EXTENSION* ext, PIRP irp, ULONG code)
     QcRamDirectState(&ext->RamDirect, static_cast<QC_RAM_DIRECT_STATE*>(irp->AssociatedIrp.SystemBuffer));
     return STATUS_SUCCESS;
 }
+// IOCTL_QCACHE_DIAGNOSTICS_V1, kept out of QcDispatch on purpose: the compiler gives each local of QcDispatch's
+// inlined branches its own space in QcDispatch's single frame, and that frame is on the stack for every request the
+// filter passes down, also while a volume stack nested below it (a VHDX on a cached volume) runs. QC_DIAGNOSTICS alone
+// is 1,704 bytes; inlined, it put QcDispatch's frame at 3,248 bytes per pass on 0.4.947.1 (Driver Verifier stack
+// overflow in the volumes suite, two passes on one stack).
+static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP irp, ULONG outputLength)
+{
+    if (outputLength < QcDiagnosticsV1Size)
+    {
+        IoReleaseRemoveLock(&ext->RemoveLock, irp);
+        return Complete(irp, STATUS_BUFFER_TOO_SMALL);
+    }
+    QC_DIAGNOSTICS diagnostics;
+    QcCacheDiagnostics(&ext->Cache, &diagnostics);
+    auto returned = outputLength >= sizeof(diagnostics) ? sizeof(diagnostics) :
+        outputLength >= QcDiagnosticsV33Size ? QcDiagnosticsV33Size :
+        outputLength >= QcDiagnosticsV32Size ? QcDiagnosticsV32Size :
+        outputLength >= QcDiagnosticsV31Size ? QcDiagnosticsV31Size :
+        outputLength >= QcDiagnosticsV30Size ? QcDiagnosticsV30Size :
+        outputLength >= QcDiagnosticsV29Size ? QcDiagnosticsV29Size :
+        outputLength >= QcDiagnosticsV28Size ? QcDiagnosticsV28Size :
+        outputLength >= QcDiagnosticsV27Size ? QcDiagnosticsV27Size :
+        outputLength >= QcDiagnosticsV26Size ? QcDiagnosticsV26Size :
+        outputLength >= QcDiagnosticsV25Size ? QcDiagnosticsV25Size :
+        outputLength >= QcDiagnosticsV24Size ? QcDiagnosticsV24Size :
+        outputLength >= QcDiagnosticsV23Size ? QcDiagnosticsV23Size :
+        outputLength >= QcDiagnosticsV22Size ? QcDiagnosticsV22Size :
+        outputLength >= QcDiagnosticsV21Size ? QcDiagnosticsV21Size :
+        outputLength >= QcDiagnosticsV20Size ? QcDiagnosticsV20Size :
+        outputLength >= QcDiagnosticsV19Size ? QcDiagnosticsV19Size :
+        outputLength >= QcDiagnosticsV18Size ? QcDiagnosticsV18Size :
+        outputLength >= QcDiagnosticsV17Size ? QcDiagnosticsV17Size :
+        outputLength >= QcDiagnosticsV16Size ? QcDiagnosticsV16Size :
+        outputLength >= QcDiagnosticsV15Size ? QcDiagnosticsV15Size :
+        outputLength >= QcDiagnosticsV14Size ? QcDiagnosticsV14Size :
+        outputLength >= QcDiagnosticsV13Size ? QcDiagnosticsV13Size :
+        outputLength >= QcDiagnosticsV12Size ? QcDiagnosticsV12Size :
+        outputLength >= QcDiagnosticsV11Size ? QcDiagnosticsV11Size :
+        outputLength >= QcDiagnosticsV10Size ? QcDiagnosticsV10Size :
+        outputLength >= QcDiagnosticsV9Size ? QcDiagnosticsV9Size :
+        outputLength >= QcDiagnosticsV8Size ? QcDiagnosticsV8Size :
+        outputLength >= QcDiagnosticsV7Size ? QcDiagnosticsV7Size :
+        outputLength >= QcDiagnosticsV6Size ? QcDiagnosticsV6Size :
+        outputLength >= QcDiagnosticsV5Size ? QcDiagnosticsV5Size :
+        outputLength >= QcDiagnosticsV4Size ? QcDiagnosticsV4Size :
+        outputLength >= QcDiagnosticsV3Size ? QcDiagnosticsV3Size :
+        outputLength >= QcDiagnosticsV2Size ? QcDiagnosticsV2Size : QcDiagnosticsV1Size;
+    diagnostics.Version = returned == QcDiagnosticsV1Size ? 1 : returned == QcDiagnosticsV2Size ? 2 :
+        returned == QcDiagnosticsV3Size ? 3 : returned == QcDiagnosticsV4Size ? 4 :
+        returned == QcDiagnosticsV5Size ? 5 : returned == QcDiagnosticsV6Size ? 6 :
+        returned == QcDiagnosticsV7Size ? 7 : returned == QcDiagnosticsV8Size ? 8 : returned == QcDiagnosticsV9Size ? 9 :
+        returned == QcDiagnosticsV10Size ? 10 : returned == QcDiagnosticsV11Size ? 11 :
+        returned == QcDiagnosticsV12Size ? 12 : returned == QcDiagnosticsV13Size ? 13 :
+        returned == QcDiagnosticsV14Size ? 14 : returned == QcDiagnosticsV15Size ? 15 :
+        returned == QcDiagnosticsV16Size ? 16 : returned == QcDiagnosticsV17Size ? 17 :
+        returned == QcDiagnosticsV18Size ? 18 : returned == QcDiagnosticsV19Size ? 19 :
+        returned == QcDiagnosticsV20Size ? 20 : returned == QcDiagnosticsV21Size ? 21 :
+        returned == QcDiagnosticsV22Size ? 22 : returned == QcDiagnosticsV23Size ? 23 :
+        returned == QcDiagnosticsV24Size ? 24 : returned == QcDiagnosticsV25Size ? 25 :
+        returned == QcDiagnosticsV26Size ? 26 : returned == QcDiagnosticsV27Size ? 27 :
+        returned == QcDiagnosticsV28Size ? 28 : returned == QcDiagnosticsV29Size ? 29 :
+        returned == QcDiagnosticsV30Size ? 30 : returned == QcDiagnosticsV31Size ? 31 :
+        returned == QcDiagnosticsV32Size ? 32 : returned == QcDiagnosticsV33Size ? 33 : 34;
+    diagnostics.Size = static_cast<ULONG>(returned);
+    RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &diagnostics, returned);
+    IoReleaseRemoveLock(&ext->RemoveLock, irp);
+    return Complete(irp, STATUS_SUCCESS, returned);
+}
 #endif
 
 NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
@@ -1233,69 +1301,7 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
             return Complete(irp, STATUS_SUCCESS, sizeof(state));
         }
         if (code == IOCTL_QCACHE_DIAGNOSTICS_V1)
-        {
-            auto outputLength = stack->Parameters.DeviceIoControl.OutputBufferLength;
-            if (outputLength < QcDiagnosticsV1Size)
-            {
-                IoReleaseRemoveLock(&ext->RemoveLock, irp);
-                return Complete(irp, STATUS_BUFFER_TOO_SMALL);
-            }
-            QC_DIAGNOSTICS diagnostics;
-            QcCacheDiagnostics(&ext->Cache, &diagnostics);
-            auto returned = outputLength >= sizeof(diagnostics) ? sizeof(diagnostics) :
-                outputLength >= QcDiagnosticsV33Size ? QcDiagnosticsV33Size :
-                outputLength >= QcDiagnosticsV32Size ? QcDiagnosticsV32Size :
-                outputLength >= QcDiagnosticsV31Size ? QcDiagnosticsV31Size :
-                outputLength >= QcDiagnosticsV30Size ? QcDiagnosticsV30Size :
-                outputLength >= QcDiagnosticsV29Size ? QcDiagnosticsV29Size :
-                outputLength >= QcDiagnosticsV28Size ? QcDiagnosticsV28Size :
-                outputLength >= QcDiagnosticsV27Size ? QcDiagnosticsV27Size :
-                outputLength >= QcDiagnosticsV26Size ? QcDiagnosticsV26Size :
-                outputLength >= QcDiagnosticsV25Size ? QcDiagnosticsV25Size :
-                outputLength >= QcDiagnosticsV24Size ? QcDiagnosticsV24Size :
-                outputLength >= QcDiagnosticsV23Size ? QcDiagnosticsV23Size :
-                outputLength >= QcDiagnosticsV22Size ? QcDiagnosticsV22Size :
-                outputLength >= QcDiagnosticsV21Size ? QcDiagnosticsV21Size :
-                outputLength >= QcDiagnosticsV20Size ? QcDiagnosticsV20Size :
-                outputLength >= QcDiagnosticsV19Size ? QcDiagnosticsV19Size :
-                outputLength >= QcDiagnosticsV18Size ? QcDiagnosticsV18Size :
-                outputLength >= QcDiagnosticsV17Size ? QcDiagnosticsV17Size :
-                outputLength >= QcDiagnosticsV16Size ? QcDiagnosticsV16Size :
-                outputLength >= QcDiagnosticsV15Size ? QcDiagnosticsV15Size :
-                outputLength >= QcDiagnosticsV14Size ? QcDiagnosticsV14Size :
-                outputLength >= QcDiagnosticsV13Size ? QcDiagnosticsV13Size :
-                outputLength >= QcDiagnosticsV12Size ? QcDiagnosticsV12Size :
-                outputLength >= QcDiagnosticsV11Size ? QcDiagnosticsV11Size :
-                outputLength >= QcDiagnosticsV10Size ? QcDiagnosticsV10Size :
-                outputLength >= QcDiagnosticsV9Size ? QcDiagnosticsV9Size :
-                outputLength >= QcDiagnosticsV8Size ? QcDiagnosticsV8Size :
-                outputLength >= QcDiagnosticsV7Size ? QcDiagnosticsV7Size :
-                outputLength >= QcDiagnosticsV6Size ? QcDiagnosticsV6Size :
-                outputLength >= QcDiagnosticsV5Size ? QcDiagnosticsV5Size :
-                outputLength >= QcDiagnosticsV4Size ? QcDiagnosticsV4Size :
-                outputLength >= QcDiagnosticsV3Size ? QcDiagnosticsV3Size :
-                outputLength >= QcDiagnosticsV2Size ? QcDiagnosticsV2Size : QcDiagnosticsV1Size;
-            diagnostics.Version = returned == QcDiagnosticsV1Size ? 1 : returned == QcDiagnosticsV2Size ? 2 :
-                returned == QcDiagnosticsV3Size ? 3 : returned == QcDiagnosticsV4Size ? 4 :
-                returned == QcDiagnosticsV5Size ? 5 : returned == QcDiagnosticsV6Size ? 6 :
-                returned == QcDiagnosticsV7Size ? 7 : returned == QcDiagnosticsV8Size ? 8 : returned == QcDiagnosticsV9Size ? 9 :
-                returned == QcDiagnosticsV10Size ? 10 : returned == QcDiagnosticsV11Size ? 11 :
-                returned == QcDiagnosticsV12Size ? 12 : returned == QcDiagnosticsV13Size ? 13 :
-                returned == QcDiagnosticsV14Size ? 14 : returned == QcDiagnosticsV15Size ? 15 :
-                returned == QcDiagnosticsV16Size ? 16 : returned == QcDiagnosticsV17Size ? 17 :
-                returned == QcDiagnosticsV18Size ? 18 : returned == QcDiagnosticsV19Size ? 19 :
-                returned == QcDiagnosticsV20Size ? 20 : returned == QcDiagnosticsV21Size ? 21 :
-                returned == QcDiagnosticsV22Size ? 22 : returned == QcDiagnosticsV23Size ? 23 :
-                returned == QcDiagnosticsV24Size ? 24 : returned == QcDiagnosticsV25Size ? 25 :
-                returned == QcDiagnosticsV26Size ? 26 : returned == QcDiagnosticsV27Size ? 27 :
-                returned == QcDiagnosticsV28Size ? 28 : returned == QcDiagnosticsV29Size ? 29 :
-                returned == QcDiagnosticsV30Size ? 30 : returned == QcDiagnosticsV31Size ? 31 :
-                returned == QcDiagnosticsV32Size ? 32 : returned == QcDiagnosticsV33Size ? 33 : 34;
-            diagnostics.Size = static_cast<ULONG>(returned);
-            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &diagnostics, returned);
-            IoReleaseRemoveLock(&ext->RemoveLock, irp);
-            return Complete(irp, STATUS_SUCCESS, returned);
-        }
+            return DiagnosticsReply(ext, irp, stack->Parameters.DeviceIoControl.OutputBufferLength);
         if (code == IOCTL_QCACHE_LAYOUT_MAP_V1)
         {
             const auto outputLength = stack->Parameters.DeviceIoControl.OutputBufferLength;
