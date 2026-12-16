@@ -65,7 +65,7 @@ struct WORKER
     KEVENT Work;
     BOOLEAN Sleeping;
     ULONG Processor;
-    PKTHREAD Thread;
+    HANDLE Thread; // Kernel handle retained until the worker exits.
     ADAPTER* Adapter;
 };
 struct ADAPTER

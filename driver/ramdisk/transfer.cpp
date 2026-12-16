@@ -215,13 +215,27 @@ static void WorkerMain(PVOID context)
 void StopWorkers(ADAPTER* adapter)
 {
     adapter->Closing = TRUE;
-    for (ULONG i = 0; i < adapter->WorkerCount; ++i) KeSetEvent(&adapter->Workers[i].Work, IO_NO_INCREMENT, FALSE);
     for (ULONG i = 0; i < adapter->WorkerCount; ++i)
     {
-        KeWaitForSingleObject(adapter->Workers[i].Thread, Executive, KernelMode, FALSE, nullptr);
-        ObDereferenceObject(adapter->Workers[i].Thread);
+        auto worker = &adapter->Workers[i];
+        // Serialize with the final Closing check and KeClearEvent before sleep.
+        KIRQL irql; KeAcquireSpinLock(&worker->Lock, &irql);
+        KeSetEvent(&worker->Work, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&worker->Lock, irql);
+    }
+    for (ULONG i = 0; i < adapter->WorkerCount; ++i)
+    {
+        auto& thread = adapter->Workers[i].Thread;
+        auto status = ZwWaitForSingleObject(thread, FALSE, nullptr);
+        NT_ASSERT(status == STATUS_SUCCESS);
+        status = ZwClose(thread);
+        NT_ASSERT(NT_SUCCESS(status)); UNREFERENCED_PARAMETER(status);
+        thread = nullptr;
     }
     adapter->WorkerCount = 0;
+#if DBG
+    for (const auto& worker : adapter->Workers) NT_ASSERT(!worker.Thread);
+#endif
     // Every posted help was processed before its worker exited; no split remains.
     if (adapter->AsyncSplits)
     {
@@ -249,12 +263,15 @@ void StartWorkers(ADAPTER* adapter)
         worker->Processor = i; worker->Adapter = adapter;
         OBJECT_ATTRIBUTES attributes; InitializeObjectAttributes(&attributes, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
         HANDLE handle;
-        if (!NT_SUCCESS(PsCreateSystemThread(&handle, THREAD_ALL_ACCESS, &attributes, nullptr, nullptr, WorkerMain, worker))) break;
-        const auto status = ObReferenceObjectByHandle(handle, SYNCHRONIZE, *PsThreadType, KernelMode, reinterpret_cast<PVOID*>(&worker->Thread), nullptr);
-        ZwClose(handle);
-        if (!NT_SUCCESS(status)) break;
+        if (!NT_SUCCESS(PsCreateSystemThread(&handle, SYNCHRONIZE, &attributes, nullptr, nullptr, WorkerMain, worker))) break;
+        // No fallible step between creation and ownership. A later failure leaves this prefix usable.
+        worker->Thread = handle;
         adapter->WorkerCount = i + 1;
     }
+#if DBG
+    for (ULONG i = 0; i < MaxWorkers; ++i)
+        NT_ASSERT((adapter->Workers[i].Thread != nullptr) == (i < adapter->WorkerCount));
+#endif
 }
 // Copy a large transfer in chunks; workers that are awake join in. Unclaimed help requests
 // are withdrawn, so the submitter never waits for a sleeping worker to wake.

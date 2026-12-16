@@ -577,6 +577,22 @@ DiskSpd: Microsoft DiskSpd (`amd64\diskspd.exe`) or CrystalDiskMark's bundled
 `CdmResource\DiskSpd\DiskSpd64.exe`, both in XML mode. Keep the same binary
 (the manifest records its hash) when comparing.
 
+### RAM disk worker ownership (R16)
+
+On an isolated Debug VM under Driver Verifier, use a kernel debugger to check
+three adapter starts. Let all workers start, then on separate starts take the
+creation failure branch **before** the first and then the second
+`PsCreateSystemThread` call in `StartWorkers`. Never skip accounting for a
+created thread. Expect the requested count, zero and one respectively. Check
+that each successful create has a matching kernel handle in the counted slots.
+
+Run `ram-disk` for each case. After restoration with no disks left, observe
+actual adapter removal in `FreeAdapter` (deleting a disk alone leaves the
+workers running). Check that idle workers wake, every created handle is
+waited on and closed once, and no handle remains before split storage is
+released. Record any cases where the debugger could not force partial startup
+or observe teardown as unverified. No driver fault control covers this path.
+
 ## 5. Reading results
 
 Wait for `FINISHED.txt` (a missing marker means interrupted or still running),
