@@ -2583,6 +2583,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
             return started;
     }
     AcquireCache(c);
+    BOOLEAN finishDisable = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
     switch (command.Action)
     {
@@ -2664,6 +2665,11 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
             status = STATUS_DEVICE_NOT_READY;
             break;
         }
+        // A failed Disable left clean copies indexed. Finish that barrier before paused
+        // writes can bypass the cache, or plain Enable could expose the old bytes again.
+        // The request worker owns routing and has waited out offloaded pins/copies.
+        // Only a successful drain and flush clear the clean lists. Active Retry keeps them.
+        finishDisable = !c->Enabled;
         ++c->Diagnostics.ControlBarriers;
         c->State.LastError = STATUS_SUCCESS;
         WakeDrainers(c);
@@ -2802,7 +2808,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
     if (command.Action == QcLabFlushOrder)
         SettleWorkers(c);
     if (NT_SUCCESS(status) && command.Action == QcRetry)
-        status = QcCacheBarrier(c, FALSE, QcControlBarrier, irp, command.Action);
+        status = QcCacheBarrier(c, finishDisable, QcControlBarrier, irp, command.Action);
     return status;
 }
 static NTSTATUS PrepareUsagePath(QC_CACHE* c, PIRP irp)

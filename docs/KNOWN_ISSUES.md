@@ -1185,6 +1185,15 @@ faults 6 and 7) in the focused campaign, where `stress-races` also passed.
 **Verification gap:** the app's volume card was not compared with the CLI, and **Paused,
 writes pending** did not appear in this run. Not repeated on 0.4.948.1.
 
+**Retry after a failed Disable (R6a).** A failed drain or flush could leave clean
+copies indexed while the cache was disabled. After a successful Retry, a direct
+write could bypass those copies. Plain Enable could then return old data or a
+later partial write could put it back on disk. Retry on a disabled cache now
+finishes the disabling barrier. Only after a successful drain and flush does it
+discard clean copies and advance the generation. Retry on an enabled cache keeps
+its clean data. Plan 231 adds `disable-retry` for both failures, a paused overwrite,
+plain Enable and neighboring-sector and disk readback. VM verification pending.
+
 ### Inactive volumes no longer start cache threads
 
 Found by review (stabilization R5); counted from the code, not measured. The filter

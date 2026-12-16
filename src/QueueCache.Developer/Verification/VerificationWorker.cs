@@ -1164,6 +1164,10 @@ public static class VerificationWorker
                 RunStorage.AtomicJson(job.Reply, sustainedChecks);
                 ReportFailures(sustainedChecks, Console.Error);
                 return sustainedChecks.Count > 0 && sustainedChecks.All(c => c.Result == "PASS") ? 0 : 1;
+            case DisableRetryScenario.Write or DisableRetryScenario.Flush:
+                var retryCheck = DisableRetryScenario.Run(target, device, job.WorkDirectory!, job.Operation, job.Reply);
+                RunStorage.AtomicJson(job.Reply, new[] { retryCheck });
+                return 0;
             case "ordering-faults":
                 var faultChecks = OrderingFaultScenarios.Run(target, device, job.WorkDirectory!);
                 RunStorage.AtomicJson(job.Reply, faultChecks);

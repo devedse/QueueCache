@@ -60,6 +60,8 @@ internal static class VerificationCommands
                                  reports which request field gave each paging request its file object (Diagnostics V34).
               policies           Sector regressions, sustained foreground/drain proof, six policies and disk-byte verification.
                                  No DiskSpd needed.
+              disable-retry      Fail Disable during a drain write and a flush, Retry, overwrite while paused, then plain
+                                 Enable and a neighboring sector write. Lab NTFS, 512-byte sectors. No DiskSpd.
               stress-races       Lab NTFS volume and its sibling at once: versioned 4K..4M writers, cancelled overlapped
                                  I/O, flush/resize/teardown/drop/delay/allocation-fault/refused-settings chaos and owned
                                  RAM disk churn; then fault + Retry at drain parallelism 1/2/4 and every byte read back.

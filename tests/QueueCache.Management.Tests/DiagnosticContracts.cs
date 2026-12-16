@@ -36,7 +36,8 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 230, "plan 230 versions app-write-profile and system-paging-recognition for paging classification sources (R11); 229 added the ram-reset suite (R4); 228 added shared-block-writes (R2); 226 and 227 belong to the unmerged placement experiment");
+        Check(VerificationPlan.Version == 231, "plan 231 adds disabled Retry coherence checks (R6a)");
+        RunDisableRetryContracts(Check, Reject);
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
         Check(VerificationPlan.Integrity(progressOptions).Single().Id == "paging-read-progress-v215" &&
@@ -1998,6 +1999,39 @@ internal static class DiagnosticContracts
     }
 
     /// <summary>Plan 120 busy-day suite: versioned sectors, version windows and the action schedule.</summary>
+    private static void RunDisableRetryContracts(Action<bool, string> check, Action<Action> reject)
+    {
+        var options = new VerificationOptions("Q:", "disable-retry");
+        VerificationPlan.Validate(options);
+        check(VerificationPlan.InjectsLabFaults(options.Suite) && VerificationPlan.Integrity(options) is
+            [{ Id: "disable-retry-v231-write", Operation: "disable-retry-write" },
+             { Id: "disable-retry-v231-flush", Operation: "disable-retry-flush" }], "both failed Disable cases are required");
+        var ready = new WriteCacheState(1 | 32 | 256 | 512, 0, 1UL << 30, 64UL << 20, 64UL << 20,
+            4096, 0, 60UL << 20, 3, 12288, 8192, 0, 4096, 0, 1, 8192)
+            { Instance = 7, CleanWriteBytes = 4096, CleanReadBytes = 4096 };
+        var failed = ready with { Flags = ready.Flags + 1, LastError = unchecked((int)0xC0000185), Errors = 1 };
+        var paused = failed with { Flags = 256 | 32, LastError = 0, Generation = 1, DirtyBytes = 0,
+            CleanReadBytes = 0, CleanWriteBytes = 0, OccupiedSlots = 0, DrainedBytes = 12288, Flushes = 2 };
+        const string write = DisableRetryScenario.Write, flush = DisableRetryScenario.Flush;
+        DisableRetryScenario.ValidateFault(write, ready, failed);
+        DisableRetryScenario.ValidateFault(flush, ready with { DirtyBytes = 0 }, failed with { DirtyBytes = 0 });
+        reject(() => DisableRetryScenario.ValidateFault(flush, ready, failed));
+        foreach (var bad in new[] { failed with { DirtyBytes = 0 }, failed with { CleanReadBytes = 0 },
+            failed with { CleanWriteBytes = 0 }, failed with { LastError = -1 }, failed with { Flags = ready.Flags } })
+            reject(() => DisableRetryScenario.ValidateFault(write, ready, bad));
+        DisableRetryScenario.ValidateRetry(failed, paused);
+        foreach (var bad in new[] { paused with { DirtyBytes = 4096 }, paused with { InFlightBytes = 4096 },
+            paused with { OccupiedSlots = 1 }, paused with { CleanReadBytes = 4096 }, paused with { CleanWriteBytes = 4096 },
+            paused with { DrainedBytes = 8192 }, paused with { Flushes = 1 }, paused with { Instance = 8 },
+            paused with { Flags = ready.Flags }, paused with { Generation = 0 } })
+            reject(() => DisableRetryScenario.ValidateRetry(failed, bad));
+        var result = new CheckResult(write, "PASS", "fixture");
+        DisableRetryScenario.ValidateChecks(write, [result]);
+        reject(() => DisableRetryScenario.ValidateChecks(write, []));
+        reject(() => DisableRetryScenario.ValidateChecks(write, [result, result]));
+        reject(() => DisableRetryScenario.ValidateChecks(flush, [result]));
+    }
+
     private static void RunStressContracts(Action<bool, string> check, Action<Action> reject)
     {
         var buffer = new byte[64 << 10];
@@ -2032,7 +2066,7 @@ internal static class DiagnosticContracts
         check(VerificationPlan.Integrity(new VerificationOptions("W:", "stress-races")) is [{ Id: "stress-races", Operation: "stress-races" }], "one integrity case");
         check(VerificationPlan.InjectsLabFaults("stress-races") && VerificationPlan.InjectsLabFaults("ordering-faults") &&
             !VerificationPlan.InjectsLabFaults("policies") && !VerificationPlan.InjectsLabFaults("pressure"),
-            "only the two fault-injecting suites may restore with a raised error count");
+            "only designated fault-injecting suites may restore with a raised error count");
         VerificationPlan.Validate(new VerificationOptions("W:", "stress-races", Repeats: 1, SoakSeconds: 600));
         foreach (var invalid in new[] { new VerificationOptions("W:", "stress-races", Repeats: 1, SoakSeconds: 30), new VerificationOptions("W:", "stress-races", Repeats: 2),
             new VerificationOptions("W:", "policies", SoakSeconds: 600) })

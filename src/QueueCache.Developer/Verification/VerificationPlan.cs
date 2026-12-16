@@ -46,12 +46,12 @@ public sealed record TreeDecisionCase(
 /// <summary>Versioned scenarios are data; they never choose filenames themselves.</summary>
 public static class VerificationPlan
 {
-    public const int Version = 230;
+    public const int Version = 231;
     public const string ParallelCopiesSuite = "parallel-copies";
     public const int StressDefaultSeconds = 240;
     /// <summary>Suites that raise the cache's lifetime error count on purpose through lab faults and recover each with
     /// Retry. Restoration accepts that count only for them, only while the cache is healthy, and records it.</summary>
-    public static bool InjectsLabFaults(string suite) => suite is "ordering-faults" or "stress-races" or "flush-order" or "flush-order-fua";
+    public static bool InjectsLabFaults(string suite) => suite is DisableRetryScenario.Suite or "ordering-faults" or "stress-races" or "flush-order" or "flush-order-fua";
     public static bool IsRamReadSuite(string suite) => suite is "ram-read-reference" or "ram-read-scheduling" or "ram-read-attribution" or "ram-read-coordination" or "ram-read-async" or "ram-read-async-lifecycle" or "ram-write-reference";
     public static bool IsLayoutSuite(string suite) =>
         suite is "cache-layout" or "cache-layout-reset" or "cache-layout-steady" or "cache-layout-full";
@@ -88,6 +88,7 @@ public static class VerificationPlan
         "paging-coherence",
         PagingReadProgressScenario.Suite,
         "ordering-faults",
+        DisableRetryScenario.Suite,
         "flush-order",
         "flush-order-cost",
         "flush-order-sustained",
@@ -244,6 +245,11 @@ public static class VerificationPlan
         "flush-order-fua" => [new("flush-order-fua-v201", "flush-order-fua")],
         "flush-order-fua-cost" => [new("flush-order-fua-cost", "flush-order-fua-cost")],
         "flush-order-fua-sustained" => [new("flush-order-fua-sustained", "flush-order-fua-sustained")],
+        DisableRetryScenario.Suite =>
+        [
+            new("disable-retry-v231-write", DisableRetryScenario.Write),
+            new("disable-retry-v231-flush", DisableRetryScenario.Flush)
+        ],
         "ordering-faults" => [new("ordering-faults", "ordering-faults")],
         "stress-races" => [new("stress-races", "stress-races")],
         "app-write-profile" => [new("app-write-profile-v230", "app-write-profile")],
@@ -519,8 +525,8 @@ public static class VerificationPlan
         if (options.Suite == PagingReadProgressScenario.Suite &&
             (options.BudgetMiB != PagingReadProgressScenario.BudgetMiB || options.DiskSpd is not null || options.CaseFilter is not null))
             throw new ArgumentException("paging-read-progress requires --budget-mib 256, a fresh disposable NTFS lab, and no DiskSpd/case filter.");
-        if (options.Suite == SharedBlockWritePlan.Suite && (options.DiskSpd is not null || options.CaseFilter is not null))
-            throw new ArgumentException($"{SharedBlockWritePlan.Suite} sizes its own cache and files and takes no DiskSpd or case filter.");
+        if (options.Suite is SharedBlockWritePlan.Suite or DisableRetryScenario.Suite && (options.DiskSpd is not null || options.CaseFilter is not null))
+            throw new ArgumentException($"{options.Suite} sizes its own cache and files and takes no DiskSpd or case filter.");
         if (options.Suite == RamResetPlan.Suite && (options.DiskSpd is not null || options.CaseFilter is not null))
             throw new ArgumentException($"{RamResetPlan.Suite} owns its RAM disk and workload and takes no DiskSpd or case filter.");
         if (!Suites.Contains(options.Suite))

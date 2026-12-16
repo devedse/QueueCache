@@ -622,10 +622,13 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                         test.Operation == "ram-read-reference" ? RamReadReferencePlan.CasesFor(options).Count * (options.DurationSeconds + 30) + 300 :
                         test.Operation == "stress-races" ? (options.SoakSeconds ?? VerificationPlan.StressDefaultSeconds) + 1800 : 900);
                     if (test.Operation is "cache-allocation" or "managed-cli" or "managed-provider" or "ram-disk" or "vhdx-backed" or "image-in-ram" or "checkpoint-reuse" or "trim-file" or "paging-coherence" or PagingReadProgressScenario.Suite or "concurrent-sectors" or "partial-read-accounting" or "ram-read-reference" or "ordering-faults" or "flush-order" or "flush-order-fua" or "flush-order-cost" or "stress-races" or "app-write-profile" or
+                        DisableRetryScenario.Write or DisableRetryScenario.Flush or
                         "volume-registration" or "volume-raw-disk-commands" or "volume-shared-disk" or "volume-resize" or "volume-snapshot" or "volume-detach" or "trim-cache" or
                         "parallel-copies-2048" or "parallel-copies-1024" or RamResetPlan.Operation || SharedBlockWritePlan.IsOperation(test.Operation))
                         caseChecks = JsonSerializer.Deserialize<CheckResult[]>(await File.ReadAllTextAsync(reply, deadline.Token))
                             ?? throw new InvalidDataException("Missing file-only check results.");
+                    if (test.Operation is DisableRetryScenario.Write or DisableRetryScenario.Flush)
+                        DisableRetryScenario.ValidateChecks(test.Operation, caseChecks);
                     if (test.Operation == PagingReadProgressScenario.Suite)
                         PagingReadProgressScenario.ValidateChecks(caseChecks ?? throw new InvalidDataException("Missing paging-read checks."));
                     if (SharedBlockWritePlan.IsOperation(test.Operation))
