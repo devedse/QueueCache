@@ -42,7 +42,7 @@ still to do. Open items link to their details.
 | Found by code review, never observed: when a volume's first length query failed, a request that had found the query in progress but had not yet started waiting could wait until a later query succeeded, possibly forever (the driver signalled a failed query's outcome and then withdrew the signal, which could also erase a later success's signal). If that request was the volume's request worker, the volume's queued I/O and its removal waited with it | ✅ | The build after 0.4.932.1: the query's state and its completion signal change together under one lock, so every request that joined a query returns when that query ends, successful or not, without repeating it; a later request retries a failed query, and the length, sector size and RAM-disk identity are stored before the volume is marked ready. The VM suites on 0.4.947.1 and 0.4.948.1 ran with it (`volumes` 6/6 on 0.4.948.1), but a failed first query was not forced: no lab hook forces the interleaving |
 | [Found by code review, never observed: on a volume with 512-byte sectors, an unbuffered write of 256 KiB or more that covered its first or last 4 KiB cache block only partly could lose its sectors in that block, leave a cache flush waiting for good, or write them into a reused block of other data, when a write to another sector of that block completed during its copy](#large-writes-no-longer-share-a-partly-covered-cache-block-with-an-offloaded-copy) | ✅ | The build after 0.4.932.1: only a write covering whole 4 KiB blocks copies on an offloaded thread; one with a partly covered edge block copies on the request worker, like every smaller write (stabilization R2). `shared-block-writes` passed 3/3 on the VM under Driver Verifier on 0.4.947.1 and 0.4.948.1: no partial-edge copy offloaded, every disk image exact; the race itself is not forced |
 | [Found by code review, never observed: a write sent straight to the disk (Strict write-through, a write too large for the cache, a paging write kept off the cache) released the cached clean copy of each 4 KiB block it touched, even while an offloaded read of other sectors of that block still used the copy; and a clean copy that such a read used when a newer write replaced it stayed findable, so older sectors could come back once the newer copy was released](#a-direct-write-no-longer-releases-a-cached-block-that-a-read-of-its-other-sectors-still-uses) | ✅ | The build after 0.4.932.1: a clean copy dropped or replaced while a read uses it leaves the block index at once and is released when the last such read finishes (stabilization R2b). Host model checks; the VM suites on 0.4.947.1 and 0.4.948.1 passed with it, but no test forces the timing |
-| [Found by review: when driver setup failed, even when it could not restore the previous driver registration, Setup still offered a restart (an unattended `/VERYSILENT` install without `/NORESTART` restarted at once) and exited 0, so the updater and unattended installs reported success; its message boxes ignored `/SUPPRESSMSGBOXES`, so an unattended install could wait for a click](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | The build after 0.4.932.1: driver setup runs before Setup decides on a restart; after a failure Setup neither offers nor performs one and exits 101, 105 or 109 (stabilization R8). The success path passed on the VM: the 0.4.947.1 lab installer, unattended with `/NORESTART`, exited 0 without restarting; the failure exits have not been exercised |
+| [Found by review: when driver setup failed, even when it could not restore the previous driver registration, Setup still offered a restart (an unattended `/VERYSILENT` install without `/NORESTART` restarted at once) and exited 0, so the updater and unattended installs reported success; its message boxes ignored `/SUPPRESSMSGBOXES`, so an unattended install could wait for a click](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | The build after 0.4.932.1: driver setup runs before Setup decides on a restart; after a failure Setup neither offers nor performs one and exits 101, 105 or 109 (stabilization R8). The success path passed on the VM: the 0.4.947.1 lab installer, unattended with `/NORESTART`, exited 0 without restarting; R8a adds verified rollback and distinct failure exits, still untested in compiled Setup |
 | [Found by review: when a settings change (Apply, Pause, Resume, the app's Cache settings, a saved profile at startup) could not empty the cache first, the error said its settings were unchanged without asking the driver, although the driver disables the cache before it drains: a failed drain write left it disabled and faulted with writes still in RAM, and a failed disk flush left it disabled and faulted](#a-failed-settings-change-reports-what-the-driver-reads-back) | ✅ | The build after 0.4.932.1: after any failure the same cache is read back under the same configuration lock and the error says whether it is confirmed unchanged, confirmed restored, changed (with its state, the bytes still in RAM and how to recover) or unknown; the app shows the same and never a paused cache with writes in RAM as idle (stabilization R6). On the VM with 0.4.947.1, a forced drain-write fault reported the changed outcome with the driver's state and the bytes kept, Retry wrote them back exactly, and forced rollback faults reported restored; the app's volume card was not checked |
 | [Found by review: every volume the filter attached to started 25 kernel threads (its request worker, sixteen offloaded-request threads and eight drainers), with or without a cache; each idle drainer woke ten times a second, and a failed thread creation failed the attach](#inactive-volumes-no-longer-start-cache-threads) | ✅ | The build after 0.4.932.1: a volume without a cache has only its request worker; the other 24 threads start when its cache is configured (or write ordering is selected) and stop when it is released (stabilization R5). Counted on the VM with 0.4.947.1: one thread per attached volume, 24 more per configured cache and 24 fewer per removal, no growth over 10 cycles, none left after lab faults 12 to 14 |
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). On the VM with 0.4.947.1, Windows started with `LabAllowedDriverKey` deleted (filter on every volume), and with `DiagnosticMode` 32 configuring was refused with that message; malformed selectors, class coverage off, modes 16 and 64 and the low-resources attach loop have not run |
@@ -70,7 +70,7 @@ still to do. Open items link to their details.
 | QueueCache's System log entry for a removed volume (`qcachelab` event 157) had no text, and was written for every removed volume, cached or not | ✅ | 0.4.796.1: only cached volumes; event 1 (writes were pending, with the byte count) or 2 (nothing pending), with text |
 | A refused image or evidence folder's error did not say how to fix it | ✅ | 0.4.796.1 (names the `icacls` command; never for a drive root) |
 | Setup failed, and the app listed no volumes, on a PC whose Storage Management provider lists no disks (seen on an iSCSI-booted Windows 11) | ✅ | Setup 0.4.781.1; app, CLI and cache targets 0.4.784.1 (disks and volumes are read natively, without `Get-Disk`/`Get-Volume`) |
-| A failed setup could leave the new boot-start filter registered without the rest of the installation | ✅ | 0.4.782.1 (the filter is registered last; the previous registration is restored on failure; forced on the VM with 0.4.788.1) |
+| A failed setup could leave the new boot-start filter registered without the rest of the installation | ✅ | 0.4.782.1 (the filter is registered last; one rollback succeeded on the VM with 0.4.788.1. See R8a for failure handling) |
 | Every install rewrote the desktop update files and shortcut, moving their icons | ✅ | 0.4.782.1 (written only when missing or changed) |
 | [Writing new files, including the drain to disk, was too slow (#15)](PERFORMANCE.md#drain-15-status) | ✅ | Native 0.4.776.1: Eager 2 MiB × 8, read-aware limit 2, asynchronous TRIM for new caches |
 | [Each TRIM waited for every drain write in flight, stalling writes for seconds](#trim-no-longer-waits-for-unrelated-drain-writes) | ✅ | Native 0.4.766.1 (overlapping writes only); asynchronous since 0.4.771.1, default with 0.4.776.1 |
@@ -1084,10 +1084,8 @@ would not tell the builds apart.
 
 ### Setup no longer restarts or reports success after driver setup fails
 
-Found by review (stabilization R8). `Install-Driver.ps1` exits 1 when driver setup
-fails with the previous driver registration unchanged or restored, and 5 when it fails
-and cannot restore it, so that the next restart may boot with a broken volume filter
-registration. Up to 0.4.932.1, Setup ran it at `ssPostInstall` and showed a message,
+Found by review (stabilization R8). Up to 0.4.932.1, Setup ran driver setup at
+`ssPostInstall` and showed a message,
 but `NeedRestart` always returned True: Setup still offered a restart, `/VERYSILENT`
 without `/NORESTART` restarted without asking, and Setup exited 0, so **Update
 QueueCache** and unattended installs reported success. Inno Setup calls `NeedRestart`
@@ -1100,33 +1098,30 @@ waited for a click, as did an unattended uninstall whose drain failed.
 (from the last `[Files]` entry), before Setup decides on a restart, with Cancel
 disabled. One outcome drives the message, the last page, `NeedRestart` and the exit
 code. After a failure Setup neither offers nor performs a restart, restarts no
-application it closed, and exits 101 (registration unchanged or restored), 105 (not
-restored: do not restart) or 109 (driver setup could not start or returned another
-code; never reported as kept or restored). Messages give way to `/SUPPRESSMSGBOXES`
-and name the log folder and, where the registration may be broken,
-`setup\Recover-Registration.ps1`; the backup, the logs and the tool stay in place.
-Success is unchanged: exit 0 and a restart prompt, with `/NORESTART` honoured.
-**Update QueueCache** explains each code and exits 1. The codes are listed in
-[development](DEVELOPMENT.md).
+application it closed, and reports a failure code. Messages respect `/SUPPRESSMSGBOXES`.
 
-`build/Test-SetupOutcome.ps1` checks the setup script as text (Inno Setup cannot run on
-Linux) and runs the updater's explanation of each code on mocked installer results. It
-ran on Linux in PowerShell 7.6. On the VM the compiled 0.4.947.1 lab installer ran
+**Follow-up (R8a).** A failed filter deletion could be ignored before deleting
+the service. PowerShell exit 1 could also look like a verified rollback. Setup now
+returns 101 only for script exit 41 (before activation or verified rollback),
+105 for unverified rollback (5) and 109 for unknown results including exit 1.
+For 105 or 109, do not restart until registration is checked.
+Rollback, uninstall and recovery check the complete typed filter list before
+removing or disabling the service and verify the resulting service values or
+absence. Recovery confirms both changes together and waits for hive unload
+before reporting success. See [setup results](DEVELOPMENT.md).
+
+PowerShell 7 host tests exercise these paths in memory, check the Inno Setup
+source and run the updater messages against synthetic results.
+On the VM the compiled 0.4.947.1 lab installer ran
 unattended (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TRUSTTESTCERTIFICATE`) with driver
 setup succeeding: exit code 0; its log records `Install-Driver.ps1` exiting with 3010
 (restart needed), the outcome "Setup exit code 0" and that Setup would not restart
 Windows automatically; the loaded drivers matched the package's hashes.
 
-**Verification gap:** the test has not run in Windows PowerShell 5.1. The compiled
-installer's failure paths have not run: driver setup failing (exit 1), failing its
-rollback (exit 5), returning another code and failing to start, interactively and with
-`/SILENT` and `/VERYSILENT` (with and without `/NORESTART`), checking Setup's exit code
-(101, 105, 109), messages, last page and log (`Need to restart Windows? No`) and that
-Windows does not restart. Nor has the success path run interactively, with `/SILENT`, or
-with `/VERYSILENT` without `/NORESTART`.
-A real rollback failure and recovery from the retained backup on an offline SYSTEM
-hive are not yet rehearsed. A driver setup killed with exit code 1 (for example by
-`taskkill /F`) still reads as the script's own exit 1.
+**Verification gap:** R8a still needs Windows PowerShell 5.1, compiled Setup
+(including silent failures and restart suppression), real rollback and uninstall
+failures, and recovery on an offline SYSTEM hive. The earlier success run did
+not exercise those paths.
 
 ### A failed settings change reports what the driver reads back
 
@@ -1784,8 +1779,8 @@ checked them (noted in R15).
   message). A production build also refuses Windows Server and `/TRUSTTESTCERTIFICATE`
   there. `Install-Driver.ps1` repeats the checks from Windows itself (`RtlGetVersion`,
   `IsWow64Process2`) before the update preflight and before anything it changes; its refusal
-  is exit 1 (Setup 101) with nothing registered. A lab build still installs on Windows
-  Server, for testing only. Removal is never refused.
+  is exit 41 (Setup 101) before registration. A lab build still installs on Windows
+  Server, for testing only. This check does not apply to removal.
 - Every package records its trust path in `build-info.json` (`signing`: `unsigned`, `lab` or
   `production`, with the matching variant); setup and the installer build take it from
   there and refuse anything else. The lab path is unchanged (test signing, the build's test

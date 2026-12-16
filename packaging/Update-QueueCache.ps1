@@ -24,15 +24,15 @@ function Get-InstallerFailure($ExitCode)
     $logs = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'QueueCache\Logs'
     if ($ExitCode -eq 101)
     {
-        return "Driver setup failed (installer code 101). The previous driver registration was kept or restored, so a restart loads the same storage filter as before. See $logs, fix the error and run the update again; do not enable caching until it succeeds."
+        return "Driver setup failed (installer code 101). Setup stopped before activation or verified the previous driver registration after rollback. See $logs, fix the error and run the update again; do not enable caching until it succeeds."
     }
     if ($ExitCode -eq 105)
     {
-        return "Driver setup failed and could not restore the previous driver registration (installer code 105). Do not restart: see $logs, then run the update again or run Recover-Registration.ps1 from the QueueCache setup folder with the backup the log names."
+        return "Driver setup could not verify rollback (installer code 105). Do not restart. Check $logs and the saved registration before using Recover-Registration.ps1 from the QueueCache setup folder in Safe Mode or offline."
     }
     if ($ExitCode -eq 109)
     {
-        return "Driver setup could not start or ended unexpectedly (installer code 109), so the driver registration may have changed. Do not restart before checking the installer's message and $logs."
+        return "Driver setup could not start or ended unexpectedly (installer code 109), so the driver registration may have changed. Do not restart until you have checked the registration. Look for setup logs in $logs."
     }
     return "Installer exited with code $ExitCode."
 }

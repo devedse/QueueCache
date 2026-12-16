@@ -444,7 +444,8 @@ function UpdatePath([bool]$Remove)
     }
     [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'Machine')
 }
-$volumeClassPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{71a27cdd-812a-11d0-bec7-08002be2092f}'
+. "$PSScriptRoot/Registration.ps1"
+$controlSet = 'SYSTEM\CurrentControlSet'
 function Get-QueueCacheClassFilters([string[]]$Existing)
 {
     # QueueCache filters volumes. UpperFilters are attached in list order (last
@@ -453,90 +454,29 @@ function Get-QueueCacheClassFilters([string[]]$Existing)
     # first, and its write-back passes through snapshots (volsnap) and the Volume
     # class lower filters (BitLocker, ReadyBoost) below it. Move only our entry;
     # preserve the relative order of every other filter.
-    $others = @($Existing | Where-Object { $_ -and $_ -ine 'qcachelab' })
+    $others = @(Get-OtherClassFilters $Existing)
     return [string[]]($others + 'qcachelab')
 }
-function Remove-QueueCacheClassFilter([string]$Path)
+function Remove-QueueCacheClassFilter($Before, $Service)
 {
-    # Remove only our entry; keep every other filter.
-    $filters = @((Get-ItemProperty $Path -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ -and $_ -ine 'qcachelab' })
-    if ($filters.Count)
+    Assert-FilterService $controlSet $Service
+    $remaining = $Before
+    if (Test-QueueCacheFilter $Before)
     {
-        New-ItemProperty $Path -Name UpperFilters -PropertyType MultiString -Value ([string[]]$filters) -Force | Out-Null
+        $remaining = [string[]]@(Get-OtherClassFilters $Before)
+        if (-not $remaining.Count) { $remaining = $null }
+        Set-ClassFilters $controlSet $Before $remaining
     }
-    else
+    else { Assert-FilterList (Get-ClassFilters $controlSet) $remaining }
+    if ($Service)
     {
-        Remove-ItemProperty $Path -Name UpperFilters -ErrorAction SilentlyContinue
+        # The loaded driver and binary stay in place. Only stop boot loading once the
+        # complete list, including removal of the last entry, has been read back.
+        Native sc.exe @('config', 'qcachelab', 'start=', 'demand')
+        $Service.Start = 3
     }
-}
-function Assert-RegistryMultiString([string]$Path, [string[]]$Expected)
-{
-    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
-    $kind = $key.GetValueKind('UpperFilters')
-    # Get-ItemPropertyValue emits REG_MULTI_SZ as one array object in Windows
-    # PowerShell 5.1. Wrapping its output in @() produces a nested array whose
-    # -join representation is "System.String[]", not the actual filter names.
-    [string[]]$actual = (Get-ItemProperty -LiteralPath $Path -Name UpperFilters -ErrorAction Stop).UpperFilters
-    Write-Output ("Class filters: expected={0}; actual={1}; type={2}" -f
-        (ConvertTo-Json -InputObject @($Expected) -Compress),
-        (ConvertTo-Json -InputObject @($actual) -Compress), $kind)
-    if ($kind -ne [Microsoft.Win32.RegistryValueKind]::MultiString -or $actual.Count -ne $Expected.Count)
-    {
-        throw 'Class filter verification failed: registry type or entry count differs.'
-    }
-    for ($i = 0; $i -lt $Expected.Count; $i++)
-    {
-        if (-not [string]::Equals($actual[$i], $Expected[$i], [StringComparison]::OrdinalIgnoreCase))
-        {
-            throw "Class filter verification failed: entry $i differs (including ordering)."
-        }
-    }
-}
-# Restores the registration recorded before this setup changed it, for the next boot, with the
-# semantics of Recover-Registration.ps1. A driver that is loaded now keeps running until then; the
-# registry only takes effect at the next boot. Never point the boot filter at a missing file.
-function Restore-PreviousRegistration([string[]]$Filters, $Service, [string]$BackupPath)
-{
-    $servicePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\qcachelab'
-    if ($null -ne $Service)
-    {
-        $previousDriver = Join-Path $env:windir (([string]$Service.ImagePath) -replace '^\\SystemRoot\\', '')
-        if (-not (Test-Path -LiteralPath $previousDriver))
-        {
-            throw "the previous driver $($Service.ImagePath) no longer exists, so the new registration was kept. Rerun setup, or restore it with Recover-Registration.ps1 -BackupFile $BackupPath."
-        }
-    }
-    [string[]]$previous = @($Filters | Where-Object { $_ })
-    if ($previous.Count)
-    {
-        New-ItemProperty $volumeClassPath -Name UpperFilters -PropertyType MultiString -Value $previous -Force | Out-Null
-        Assert-RegistryMultiString -Path $volumeClassPath -Expected $previous
-    }
-    else
-    {
-        Remove-ItemProperty $volumeClassPath -Name UpperFilters -ErrorAction SilentlyContinue
-    }
-    if ($null -eq $Service)
-    {
-        if (Test-Path $servicePath) { Native sc.exe @('delete', 'qcachelab') }
-    }
-    else
-    {
-        foreach ($name in @('ImagePath', 'Group', 'LabAllowedDriverKey'))
-        {
-            $value = $Service.$name
-            if ($null -eq $value) { Remove-ItemProperty -LiteralPath $servicePath -Name $name -ErrorAction SilentlyContinue }
-            else { New-ItemProperty -LiteralPath $servicePath -Name $name -PropertyType $(if ($name -eq 'ImagePath') { 'ExpandString' } else { 'String' }) -Value ([string]$value) -Force | Out-Null }
-        }
-        foreach ($name in @('Start', 'Type', 'ErrorControl', 'ClassCoverage'))
-        {
-            $value = $Service.$name
-            if ($null -eq $value) { Remove-ItemProperty -LiteralPath $servicePath -Name $name -ErrorAction SilentlyContinue }
-            else { New-ItemProperty -LiteralPath $servicePath -Name $name -PropertyType DWord -Value ([int]$value) -Force | Out-Null }
-        }
-    }
-    $systemHive = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM')
-    try { $systemHive.Flush() } finally { $systemHive.Dispose() }
+    Assert-FilterService $controlSet $Service
+    Assert-FilterList (Get-ClassFilters $controlSet) $remaining
 }
 $activating = $false
 try
@@ -548,7 +488,7 @@ try
     if (-not $Uninstall)
     {
         # Stabilization R13: which package this is and whether this PC can run it, before anything else.
-        # Removal is never refused.
+        # The platform check does not apply to removal.
         $metadata = Get-Content "$package\build-info.json" -Raw | ConvertFrom-Json
         $signing = Get-PackageSigning $metadata
         $setupNative = New-SetupNative
@@ -571,9 +511,12 @@ try
     Native $controller @('--managed-update-preflight')
     if ($Uninstall)
     {
+        $volumeFilters = Get-ClassFilters $controlSet
+        $previousService = Get-FilterService $controlSet
+        Assert-RegistrationTarget $volumeFilters $previousService
         Native $controller @('--managed-service-remove')
         Native $controller @('--managed-provider-remove')
-        $volumeInstalled = @((Get-ItemProperty $volumeClassPath -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters) -contains 'qcachelab'
+        $volumeInstalled = Test-QueueCacheFilter $volumeFilters
         if ($volumeInstalled)
         {
             # Driver remains loaded until reboot. Do not remove its service or binary.
@@ -602,17 +545,11 @@ try
                 }
             }
         }
-        Remove-QueueCacheClassFilter $volumeClassPath
-        # Nothing references the filter any more; keep the service and binary for recovery
-        # but stop loading it at boot. Installation sets boot start again.
-        if (Get-Service qcachelab -ErrorAction SilentlyContinue)
-        {
-            Native sc.exe @('config', 'qcachelab', 'start=', 'demand')
-        }
+        Remove-QueueCacheClassFilter $volumeFilters $previousService
         UpdatePath $true
         Unregister-ScheduledTask -TaskName 'QueueCache-Restore' -Confirm:$false -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $signInTask -Confirm:$false -ErrorAction SilentlyContinue
-        Write-Output 'Filters removed. Reboot to unload; driver binaries/service retained for recovery.'
+        Write-Output 'Verified that the Volume class no longer lists QueueCache. Restart to unload any running driver.'
         exit 3010
     }
     if ($signing -ceq 'lab')
@@ -664,18 +601,13 @@ try
     }
     # Capture recovery data BEFORE changing the service or any registration.
     # Keep it outside the installation directory so uninstall cannot remove it.
-    $servicePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\qcachelab'
-    $volumeFilters = @((Get-ItemProperty $volumeClassPath -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ })
-    $previousService = if (Test-Path $servicePath)
-    {
-        Get-ItemProperty $servicePath | Select-Object ImagePath, Start, Type, Group, ErrorControl, ClassCoverage, LabAllowedDriverKey
-    }
-    else
-    {
-        $null
-    }
+    $volumeFilters = Get-ClassFilters $controlSet
+    $previousService = Get-FilterService $controlSet
+    Assert-RegistrationTarget $volumeFilters $previousService
     $backup = "$stateRoot\Registration-before-$([guid]::NewGuid().ToString('N')).json"
-    [pscustomobject]@{ Version = 3; CreatedUtc = [DateTime]::UtcNow.ToString('O'); Service = $previousService; VolumeClassUpperFilters = $volumeFilters } |
+    [pscustomobject]@{ Version = 3; CreatedUtc = [DateTime]::UtcNow.ToString('O'); Service = $previousService
+        VolumeClassUpperFilters = [string[]]@($volumeFilters | Where-Object { $_ })
+        VolumeClassUpperFiltersPresent = $null -ne $volumeFilters } |
         ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $backup -Encoding UTF8
     Write-Output "Original registration saved to $backup"
     # An immutable version/hash filename can be staged while the old driver is
@@ -727,40 +659,47 @@ try
     Native $controller @('--managed-service-install')
     Unregister-ScheduledTask -TaskName 'QueueCache-Restore' -Confirm:$false -ErrorAction SilentlyContinue
     Register-SignInTask
-    $servicePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\qcachelab'
-    if (Test-Path $servicePath)
-    {
-        $service = Get-ItemProperty $servicePath
-        if ($service.Type -ne 1 -or $service.ImagePath -notmatch '^(\\SystemRoot\\)?System32\\drivers\\(qcachelab|QueueCache-[\w.-]+)\.sys$')
-        {
-            throw 'Unexpected existing service; refusing to replace it.'
-        }
-    }
+    # Do not activate from a stale snapshot.
+    Assert-FilterList (Get-ClassFilters $controlSet) $volumeFilters
+    Assert-FilterService $controlSet $previousService
+    $servicePath = "HKLM:\$controlSet\Services\qcachelab"
     # Activation, last: the boot-start filter service points at the staged driver and the Volume
     # class lists it. From here a failure restores the saved registration (see catch).
     $activating = $true
-    if (-not (Test-Path $servicePath))
+    if ($null -eq $previousService)
     {
         Native sc.exe @('create', 'qcachelab', 'type=', 'kernel', 'start=', 'demand', 'error=', 'normal', 'binPath=', $relative, 'DisplayName=', 'QueueCache')
         New-ItemProperty $servicePath -Name LabAllowedDriverKey -PropertyType String -Value 'unconfigured' | Out-Null
     }
     else
     {
-        # Preserve existing target and start type, including an explicitly selected boot target.
-        Native sc.exe @('config', 'qcachelab', 'binPath=', $relative, 'DisplayName=', 'QueueCache')
+        # Leave values outside the registration backup (including DisplayName) untouched.
+        Native sc.exe @('config', 'qcachelab', 'binPath=', $relative)
     }
     # Volume-class registration covers volumes created in future as well as existing
     # volumes after restart. Preserve every unrelated filter and its ordering.
     New-ItemProperty $servicePath -Name ClassCoverage -PropertyType DWord -Value 1 -Force | Out-Null
     Native sc.exe @('config', 'qcachelab', 'start=', 'boot', 'group=', 'Filter')
-    $filters = @((Get-ItemProperty $volumeClassPath -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ })
-    [string[]]$filters = Get-QueueCacheClassFilters $filters
-    New-ItemProperty $volumeClassPath -Name UpperFilters -PropertyType MultiString -Value ([string[]]$filters) -Force | Out-Null
-    Assert-RegistryMultiString -Path $volumeClassPath -Expected $filters
+    $installedService = [pscustomobject]@{
+        ImagePath = $relative
+        Group = 'Filter'
+        LabAllowedDriverKey = if ($previousService) { $previousService.LabAllowedDriverKey } else { 'unconfigured' }
+        Type = 1
+        ErrorControl = if ($previousService) { $previousService.ErrorControl } else { 1 }
+        ClassCoverage = 1
+        Start = 0
+    }
+    # SCM may store a SystemRoot-relative kernel driver path with the explicit prefix.
+    if ((Get-FilterService $controlSet).ImagePath -ieq "\SystemRoot\$relative") { $installedService.ImagePath = "\SystemRoot\$relative" }
+    Assert-FilterService $controlSet $installedService
+    [string[]]$filters = Get-QueueCacheClassFilters $volumeFilters
+    Set-ClassFilters $controlSet $volumeFilters $filters
     # Persist the registration and the staged driver before reporting success.
-    $systemHive = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM')
+    $systemHive = Open-RegistrationKey 'SYSTEM'
     try { $systemHive.Flush() } finally { $systemHive.Dispose() }
     FlushVolume ($env:SystemDrive.Substring(0, 1))
+    Assert-FilterList (Get-ClassFilters $controlSet) $filters
+    Assert-FilterService $controlSet $installedService
     Write-Output "Driver staged at $destination. Reboot to load automatic volume coverage. No cache task was enabled.$(if ($signing -ceq 'lab') { ' Test-signing prerequisites still apply.' })"
     exit 3010
 }
@@ -771,22 +710,26 @@ catch
     Write-Output $_.InvocationInfo.PositionMessage
     if ($_.Exception -is [ComponentModel.Win32Exception]) { Write-Output "Windows error $($_.Exception.NativeErrorCode)" }
     Write-Output $_.Exception.ToString()
-    if ($Uninstall) { exit 1 }
+    if ($Uninstall)
+    {
+        Write-Output 'Uninstall incomplete. Do not restart until the driver registration has been checked.'
+        exit 1
+    }
     if (-not $activating)
     {
-        Write-Output 'The driver registration was not changed; the next restart loads what it loaded before.'
-        exit 1
+        Write-Output 'Setup stopped before changing the boot filter registration.'
+        exit 41
     }
     try
     {
-        Restore-PreviousRegistration $volumeFilters $previousService $backup
-        Write-Output "The previous driver registration was restored from $backup; the next restart loads what it loaded before."
-        exit 1
+        Restore-PreviousRegistration $controlSet $volumeFilters $previousService
+        Write-Output "Verified the previous boot filter registration against the snapshot saved to $backup."
+        exit 41
     }
     catch
     {
         # Exit 5: setup tells the user not to restart before recovering.
-        Write-Output "ROLLBACK FAILED: $_"
+        Write-Output "ROLLBACK FAILED: $_. Do not restart. Check the registration and backup $backup before recovery."
         exit 5
     }
 }

@@ -340,11 +340,20 @@ The installer stages an immutable version/hash-named driver and retains the
 `qcachelab` service identity across upgrades. A reboot loads a changed driver.
 Setup asks before it restarts (`/VERYSILENT` restarts unless `/NORESTART` is given)
 and never silently configures a cache. Recovery and
-registration backups live under `%ProgramData%\QueueCache`; keep an external VM
-snapshot plus a copy of the selected backup and
-`setup\Recover-Registration.ps1` before boot/lifecycle testing. The recovery script
-does not require the driver or CLI and can target an offline SYSTEM hive; it never
-reboots automatically.
+registration backups live under `%ProgramData%\QueueCache`. Keep an external VM
+snapshot and copy the matching backup, `setup\Recover-Registration.ps1` and
+`setup\Registration.ps1` together before boot testing. Recovery needs neither the
+driver nor CLI. Use `-BackupFile <path> -ConfirmRestore` with the driver stopped
+or add `-OfflineSystemHive <path>` for an offline SYSTEM hive. One confirmation
+covers both changes. `-WhatIf` skips even mounting the hive. Recovery never reboots.
+
+Setup saves the Volume class filter list and seven service values in a v3 backup.
+New backups distinguish an empty list from an absent value. Older v3 backups with
+an empty list mean absent. Rollback and recovery refuse changes to other filters,
+check registry types and verify the full list and service, including absent values.
+An unverified removal blocks deletion or a change to demand start, including on
+uninstall. Offline verification covers the selected current control set only.
+Check the boot control set and referenced file on the target system before booting.
 
 **Setup results.** Setup runs `setup\Install-Driver.ps1` as soon as every file is
 copied (from the last `[Files]` entry), because Inno Setup decides whether to restart
@@ -358,15 +367,14 @@ page, neither offers nor performs a restart (also under `/VERYSILENT` without
 |---|---|
 | 0 | Installed. Restart to load the driver; `/NORESTART` only skips the restart |
 | 1–8 | Inno Setup's own codes: Setup stopped (1: also an [unsupported platform](#supported-platforms), refused before anything is copied; 2 and 5: cancelled; 7: the update preflight refused) |
-| 101 | Driver setup failed; the previous driver registration is unchanged or was restored (script exit 1) |
-| 105 | Driver setup failed and could not restore the previous registration (script exit 5). Do not restart: rerun setup, or restore it with `setup\Recover-Registration.ps1` and the backup the setup log names |
-| 109 | Driver setup could not start, or ended with a code it does not define. Unless it could not start, the registration state is unknown: do not restart before reading the log |
+| 101 | Driver setup stopped before boot filter activation or verified rollback (script exit 41) |
+| 105 | Rollback could not be verified (script exit 5). Do not restart. Inspect the log and matching backup before recovery |
+| 109 | Driver setup could not start or ended unexpectedly, including generic PowerShell exit 1. Do not restart until registration is checked |
 
-A failed driver setup leaves the installed files, the registration backup, the
-setup logs (`%ProgramData%\QueueCache\Logs\Setup-*.log`) and
-`setup\Recover-Registration.ps1` in place. **Update QueueCache** explains these codes
-and exits 1. `build/Test-SetupOutcome.ps1`, run by `build/Test-Packaging.ps1` and
-also on Linux, checks this contract.
+Look in `%ProgramData%\QueueCache\Logs\Setup-*.log`. An early failure may precede
+logging or backup. Setup retains the installed files and any backup and logs.
+**Update QueueCache** explains these codes and exits 1.
+`build/Test-SetupOutcome.ps1` and `build/Test-Registration.ps1` check this contract.
 
 ### Updates
 
@@ -440,8 +448,8 @@ message; a production build's `InitializeSetup` also refuses Windows Server and
 `/TRUSTTESTCERTIFICATE`, also with exit code 1 and a message. `setup\Install-Driver.ps1`
 repeats every check first (before the update preflight and before anything it changes),
 from Windows itself: `RtlGetVersion` for the build and product type, `IsWow64Process2` for the
-native machine. A refusal there is its exit 1 (Setup 101) with nothing registered. Removal is
-never refused. The platform does not restrict features: which features a first production
+native machine. A refusal there exits 41 (Setup 101) before registration. The platform
+check does not apply to removal. The platform does not restrict features: which features a first production
 release includes is an [open decision](#maintainer-decisions-before-a-production-release).
 
 ### Production packages and the publisher handoff
@@ -460,8 +468,8 @@ selects its trust path from the package's `signing`, never from the machine:
 | Signatures | Filter SYS signed with the package's test certificate | Each SYS has an embedded signature, and each SYS and CAT is `Valid` on this PC, issued for Windows hardware drivers (EKU `1.3.6.1.4.1.311.10.3.5`, or `.1` for attestation) and chained to Microsoft Root Certificate Authority 2010; each CAT lists its SYS and INF |
 | Certificates | `/TRUSTTESTCERTIFICATE` trusts the test certificate | None imported; `/TRUSTTESTCERTIFICATE` refused |
 
-All of these run before setup backs up or changes the registration, so a refusal exits 1
-with nothing changed. The production checks are functions of `packaging/Install-Driver.ps1`
+A failed check in the script exits 41 before setup backs up or changes the registration.
+The production checks are functions of `packaging/Install-Driver.ps1`
 that the build scripts load through `build/SetupChecks.ps1`, so the assembly, lab signing,
 the CAB check and setup apply the same rules. If Microsoft moves driver signing to another
 root, the root list in `Get-SignatureRefusal` must change with it.

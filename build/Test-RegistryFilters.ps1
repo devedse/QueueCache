@@ -10,11 +10,11 @@ if ($errors.Count)
     throw ($errors | Out-String)
 }
 $definitions = @($ast.FindAll({ param($node)
-            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Assert-RegistryMultiString', 'Get-QueueCacheClassFilters')
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-QueueCacheClassFilters'
         }, $false))
-if ($definitions.Count -ne 2)
+if ($definitions.Count -ne 1)
 {
-    throw 'Expected installer verifier and filter-order function.'
+    throw 'Expected installer filter-order function.'
 }
 foreach ($definition in $definitions)
 {
@@ -22,7 +22,11 @@ foreach ($definition in $definitions)
 }
 
 $testName = 'Software\QueueCache-RegistryTest-' + [guid]::NewGuid().ToString('N')
-$testPath = 'HKCU:\' + $testName
+. "$PSScriptRoot/../packaging/Registration.ps1"
+function Assert-RegistryMultiString($Expected)
+{
+    Assert-FilterList (Read-RegistrationValue $testKey UpperFilters MultiString) $Expected
+}
 $testKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testName)
 function Expect-Rejection([scriptblock]$Check)
 {
@@ -56,7 +60,7 @@ try
             throw 'Incorrect class-filter ordering.'
         }
         $testKey.SetValue('UpperFilters', $ordered, [Microsoft.Win32.RegistryValueKind]::MultiString)
-        Assert-RegistryMultiString $testPath $case.After
+        Assert-RegistryMultiString $case.After
     }
     foreach ($case in @(
             @{ Values = [string[]]@() },
@@ -66,21 +70,22 @@ try
         ))
     {
         $testKey.SetValue('UpperFilters', $case.Values, [Microsoft.Win32.RegistryValueKind]::MultiString)
-        Assert-RegistryMultiString $testPath $case.Values
+        Assert-RegistryMultiString $case.Values
     }
     $testKey.SetValue('UpperFilters', [string[]]@('partmgr', 'qcachelab'), [Microsoft.Win32.RegistryValueKind]::MultiString)
-    Assert-RegistryMultiString $testPath @('PARTMGR', 'QCACHELAB')
-    Expect-Rejection { Assert-RegistryMultiString $testPath @('qcachelab', 'partmgr') }
-    Expect-Rejection { Assert-RegistryMultiString $testPath @('partmgr') }
-    Expect-Rejection { Assert-RegistryMultiString $testPath @('partmgr', 'different') }
+    Expect-Rejection { Assert-RegistryMultiString @('PARTMGR', 'QCACHELAB') }
+    Expect-Rejection { Assert-RegistryMultiString @('qcachelab', 'partmgr') }
+    Expect-Rejection { Assert-RegistryMultiString @('partmgr') }
+    Expect-Rejection { Assert-RegistryMultiString @('partmgr', 'different') }
     # Regression: correct two-entry value must pass even if the old pipeline
     # comparison stringifies its one nested String[] element.
-    $oldRead = @(Get-ItemPropertyValue $testPath UpperFilters) -join '|'
+    $oldRead = @(Get-ItemPropertyValue "HKCU:\$testName" UpperFilters) -join '|'
     Write-Host "Old expression returned: $oldRead; corrected verifier passed."
     $testKey.SetValue('UpperFilters', 'qcachelab', [Microsoft.Win32.RegistryValueKind]::String)
-    Expect-Rejection { Assert-RegistryMultiString $testPath @('qcachelab') }
-    $testKey.DeleteValue('UpperFilters')
-    Expect-Rejection { Assert-RegistryMultiString $testPath @('qcachelab') }
+    Expect-Rejection { Assert-RegistryMultiString @('qcachelab') }
+    Set-RegistrationValue $testKey UpperFilters MultiString $null
+    Assert-RegistryMultiString $null
+    Expect-Rejection { Assert-RegistryMultiString @('qcachelab') }
     Write-Host "Registry verifier tests passed on PowerShell $($PSVersionTable.PSVersion). No disk registration changed."
 }
 finally

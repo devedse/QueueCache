@@ -77,14 +77,14 @@ if ($errors.Count)
 }
 $exits = @($installerAst.FindAll({ param($node) $node -is [Management.Automation.Language.ExitStatementAst] }, $true) |
         ForEach-Object { "$($_.Pipeline)" } | Sort-Object -Unique)
-if (($exits -join ',') -cne '1,3010,5')
+if (($exits -join ',') -cne '1,3010,41,5')
 {
     throw "Install-Driver.ps1 exit codes changed ($($exits -join ', ')); map each in SetUpDriver and Update-QueueCache.ps1."
 }
 $branches = [ordered]@{
     Started = '(?s)if not RunDriverSetup\(False, Code\) then\n  begin\n(.*?)\n  end\n  else\n'
-    Succeeded = '(?s)if \(Code = 0\) or \(Code = 3010\) then\n      DriverSetupExitCode := 0\n    else if Code = 1 then'
-    Kept = '(?s)else if Code = 1 then\n    begin\n      DriverSetupExitCode := DriverSetupFailedExitCode;\n(.*?)\n    end'
+    Succeeded = '(?s)if \(Code = 0\) or \(Code = 3010\) then\n      DriverSetupExitCode := 0\n    else if Code = 41 then'
+    Kept = '(?s)else if Code = 41 then\n    begin\n      DriverSetupExitCode := DriverSetupFailedExitCode;\n(.*?)\n    end'
     RollbackFailed = '(?s)else if Code = 5 then\n    begin\n      DriverSetupExitCode := DriverRollbackFailedExitCode;\n(.*?)\n    end'
     Unknown = '(?s)\n    else\n    begin\n(?:      //[^\n]*\n)?      DriverSetupExitCode := DriverSetupUnknownExitCode;\n(.*?)\n    end;\n  end;'
 }
@@ -103,10 +103,11 @@ if ($text.Started -notmatch 'DriverSetupExitCode := DriverSetupUnknownExitCode;'
     throw 'A driver setup that could not start must be reported as unknown.'
 }
 # Failure guidance names the log folder, and where the registration may be broken, says not to
-# restart and names the recovery tool. Only the script's own exit 1 may claim the old registration.
+# restart and names the recovery tool. Only the script's own exit 41 may claim the old registration.
 if ($driverSetup -notmatch "Logs := ExpandConstant\('\{commonappdata\}\\QueueCache\\Logs'\);" -or
     $driverSetup -notmatch "Recovery := ExpandConstant\('\{app\}\\setup\\Recover-Registration\.ps1'\);" -or
-    $text.Kept -notmatch "\+ Logs \+" -or $text.Kept -notmatch 'same storage filter as before')
+    $text.Kept -notmatch "\+ Logs \+" -or $text.Kept -notmatch 'before activation or verified the previous driver registration' -or
+    $driverSetup -match 'Code = 1 then|same storage filter as before')
 {
     throw 'Driver setup failure messages must name the log folder and recovery tool.'
 }
@@ -117,6 +118,12 @@ foreach ($branch in @('RollbackFailed', 'Unknown'))
     {
         throw "The $branch message must say not to restart, name the logs and recovery tool, and claim nothing about the registration."
     }
+}
+if ((Get-Routine 'function InitializeUninstall(): Boolean;') -notmatch 'if RunDriverSetup\(True, Code\) then Result := \(Code = 0\) or \(Code = 3010\);' -or
+    $setup -notmatch 'if not Result then SuppressibleMsgBox\(''Driver removal did not complete.*Do not restart' -or
+    $setup -notmatch '(?m)^Source: "Registration.ps1"; DestDir: "\{app\}\\setup"; Flags: ignoreversion$')
+{
+    throw 'Keep recovery helpers installed and stop uninstall on any unverified result.'
 }
 # /SUPPRESSMSGBOXES does not suppress MsgBox: an unattended install would wait for a click.
 if ($setup -match '\bMsgBox\(' -or $setup -notmatch '(?m)^RestartApplications=no$')
@@ -173,8 +180,8 @@ function Expect-Result($Process, $Pattern, [string]$Case)
 }
 Expect-Result ([pscustomobject]@{ ExitCode = 0 }) $null 'exit 0'
 Expect-Result ([pscustomobject]@{ ExitCode = 3010 }) $null 'exit 3010'
-Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverSetupFailedExitCode }) '^Driver setup failed \(installer code 101\)\. The previous driver registration was kept or restored' 'exit 101'
-Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverRollbackFailedExitCode }) '^Driver setup failed and could not restore .*\(installer code 105\)\. Do not restart: .*Recover-Registration\.ps1' 'exit 105'
+Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverSetupFailedExitCode }) '^Driver setup failed \(installer code 101\)\. Setup stopped before activation or verified the previous driver registration' 'exit 101'
+Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverRollbackFailedExitCode }) '^Driver setup could not verify rollback \(installer code 105\)\. Do not restart\. .*Recover-Registration\.ps1' 'exit 105'
 Expect-Result ([pscustomobject]@{ ExitCode = $codes.DriverSetupUnknownExitCode }) '^Driver setup could not start or ended unexpectedly \(installer code 109\).*Do not restart' 'exit 109'
 foreach ($code in @(1, 2, 3, 4, 5, 6, 7, 8, 9, 100, 1641, -1, -196608))
 {

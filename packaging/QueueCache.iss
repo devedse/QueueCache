@@ -43,6 +43,7 @@ RestartApplications=no
 [Files]
 Source: "{#PackageDir}\controller\*"; DestDir: "{tmp}\QueueCachePreflight"; Flags: dontcopy recursesubdirs createallsubdirs
 Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "Registration.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "Recover-Registration.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "Update-QueueCache.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "Update QueueCache.cmd"; DestDir: "{app}\setup"; Flags: ignoreversion
@@ -93,8 +94,8 @@ Type: files; Name: "{app}\setup\Install-Interactive.ps1"
 // when a restart is due) and 1-8 when it stopped; docs/DEVELOPMENT.md lists them, and
 // Update-QueueCache.ps1 explains each of these.
 const
-  DriverSetupFailedExitCode = 101;    // Install-Driver.ps1 exit 1: registration unchanged or restored
-  DriverRollbackFailedExitCode = 105; // Install-Driver.ps1 exit 5: previous registration not restored
+  DriverSetupFailedExitCode = 101;    // Install-Driver.ps1 exit 41: before activation or verified rollback
+  DriverRollbackFailedExitCode = 105; // Install-Driver.ps1 exit 5: rollback unverified
   DriverSetupUnknownExitCode = 109;   // driver setup did not start, or returned another code
 
 var
@@ -140,7 +141,7 @@ function InitializeSetup(): Boolean;
 var Refusal: String;
 begin
   DriverSetupExitCode := DriverSetupUnknownExitCode;
-  DriverSetupFailure := 'Driver setup did not run. Run setup again, and do not enable caching until driver setup succeeds.';
+  DriverSetupFailure := 'Driver setup did not run. Check the driver registration before restarting. Run setup again before enabling caching.';
   // Before anything is copied; returning False exits Setup with code 1.
   Refusal := PlatformRefusal();
   if Refusal <> '' then
@@ -190,8 +191,8 @@ begin
 end;
 
 // Runs Install-Driver.ps1 and waits for it. Returns False when Windows could not start it; Code is
-// then the Windows error. Otherwise Code is the script's exit code: 0/3010 done; 1 failed with the
-// driver registration unchanged or restored; 5 failed and could not restore it.
+// then the Windows error. Otherwise Code is the script's exit code: 0/3010 done; 41 failed with the
+// driver registration unchanged or restored; 5 could not verify rollback.
 function RunDriverSetup(Uninstall: Boolean; var Code: Integer): Boolean;
 var Parameters: String;
 begin
@@ -219,29 +220,29 @@ begin
   begin
     Log('Install-Driver.ps1 could not be started: Windows error ' + IntToStr(Code) + '.');
     DriverSetupExitCode := DriverSetupUnknownExitCode;
-    DriverSetupFailure := 'Driver setup could not be started: ' + SysErrorMessage(Code) + ' (Windows error ' + IntToStr(Code) + '). The driver registration was not changed, so the next restart loads the same storage filter as before. Run setup again. Applications are installed, but do not enable caching until setup succeeds.';
+    DriverSetupFailure := 'Driver setup could not be started: ' + SysErrorMessage(Code) + ' (Windows error ' + IntToStr(Code) + '). Do not restart until you have checked the driver registration. Run setup again before enabling caching.';
   end
   else
   begin
     Log('Install-Driver.ps1 exited with code ' + IntToStr(Code) + '.');
     if (Code = 0) or (Code = 3010) then
       DriverSetupExitCode := 0
-    else if Code = 1 then
+    else if Code = 41 then
     begin
       DriverSetupExitCode := DriverSetupFailedExitCode;
-      DriverSetupFailure := 'Driver setup did not complete, so the next restart loads the same storage filter as before. See ' + Logs + ' for the error, fix it and run setup again. Applications are installed, but do not enable caching until setup succeeds.';
+      DriverSetupFailure := 'Driver setup stopped before activation or verified the previous driver registration after rollback. See ' + Logs + ' for the error, fix it and run setup again. Applications are installed, but do not enable caching until setup succeeds.';
     end
     else if Code = 5 then
     begin
       DriverSetupExitCode := DriverRollbackFailedExitCode;
-      DriverSetupFailure := 'Driver setup failed and could not restore the previous driver registration. Do not restart yet: see ' + Logs + ', then rerun setup or run ' + Recovery + ' with the backup the log names.';
+      DriverSetupFailure := 'Driver setup could not verify rollback. Do not restart. Check ' + Logs + ' and the saved registration before using ' + Recovery + ' in Safe Mode or offline.';
       Critical := True;
     end
     else
     begin
-      // Never assume the registration is intact: the script defines no other code.
+      // Includes generic PowerShell failure (1), which cannot prove rollback.
       DriverSetupExitCode := DriverSetupUnknownExitCode;
-      DriverSetupFailure := 'Driver setup ended with unexpected exit code ' + IntToStr(Code) + ', so whether the previous driver registration is intact is unknown. Do not restart yet: see ' + Logs + ', then rerun setup or run ' + Recovery + ' with the backup the log names.';
+      DriverSetupFailure := 'Driver setup ended with unexpected exit code ' + IntToStr(Code) + ', so whether the previous driver registration is intact is unknown. Do not restart. Check for logs in ' + Logs + ' and verify the registration. Use ' + Recovery + ' only with a matching backup.';
       Critical := True;
     end;
   end;
@@ -291,5 +292,5 @@ begin
   CloseDesktopApp();
   Result := False;
   if RunDriverSetup(True, Code) then Result := (Code = 0) or (Code = 3010);
-  if not Result then SuppressibleMsgBox('Driver detach/drain failed. Application removal has been stopped to preserve recovery tools.', mbError, MB_OK, IDOK);
+  if not Result then SuppressibleMsgBox('Driver removal did not complete. Application removal stopped to preserve recovery tools. Do not restart until you have checked the driver registration.', mbError, MB_OK, IDOK);
 end;

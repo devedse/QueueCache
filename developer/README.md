@@ -61,7 +61,7 @@ recreate those wrappers as another runner.
 Registration backups and logs are stored under `%ProgramData%\QueueCache` before
 setup changes registration. `packaging/Recover-Registration.ps1` restores an exact
 version-3 backup (Volume class list and service values) without the driver or CLI, either in Safe Mode or against an
-offline SYSTEM hive. Copy that script and the selected backup outside the guest
+offline SYSTEM hive. Copy that script, its sibling `Registration.ps1` and the selected backup outside the guest
 before boot experiments. It requires `-ConfirmRestore`, supports `-WhatIf`, refuses
 to rewrite registration under a running QueueCache driver, and never reboots.
 

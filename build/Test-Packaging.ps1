@@ -14,7 +14,7 @@ foreach ($project in @('LabTests', 'WriteTests', 'FileTests'))
         throw "Standalone test executable project remains: $project"
     }
 }
-foreach ($name in @('Install-Driver.ps1', 'Recover-Registration.ps1', 'Update-QueueCache.ps1'))
+foreach ($name in @('Registration.ps1', 'Install-Driver.ps1', 'Recover-Registration.ps1', 'Update-QueueCache.ps1'))
 {
     $path = Join-Path $root "packaging/$name"
     $tokens = $null; $parseErrors = $null
@@ -83,6 +83,12 @@ finally
 {
     $icon.Dispose()
 }
+& "$env:windir/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/Test-Registration.ps1"
+if ($LASTEXITCODE)
+{
+    throw 'Windows PowerShell 5.1 registration rollback regression failed.'
+}
+& "$PSScriptRoot/Test-Registration.ps1"
 & "$env:windir/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/Test-RegistryFilters.ps1"
 if ($LASTEXITCODE)
 {

@@ -39,10 +39,32 @@ values. This desktop-only change does not require another driver benchmark matri
 
 Windows CI also builds the drivers (warnings are errors), runs the CLI contract
 checks in `build/Test-Cli.ps1`, test-signs the package and builds the installer.
-`build/Test-Packaging.ps1` includes `build/Test-SetupOutcome.ps1`, which checks that a
-failed driver setup withholds Setup's restart and returns the documented exit codes,
-and runs the updater's explanation of each code; it also runs on Linux
-(`pwsh -File build/Test-SetupOutcome.ps1`). It also includes `build/Test-Updater.ps1`
+`build/Test-Packaging.ps1` runs the following R8a checks in Windows PowerShell 5.1
+and PowerShell 7. Both also run on Linux.
+
+```powershell
+pwsh -File build/Test-Registration.ps1
+pwsh -File build/Test-SetupOutcome.ps1
+```
+
+The first uses an in-memory registry and fake service manager. Check activation,
+failed flush with and without verified rollback, unreadable and mistyped values,
+missing versus empty lists, filter ordering, pending service deletion, uninstall,
+declined and dry-run recovery and offline hive unload failure. The second checks
+Inno Setup as text, including restart suppression and silent messages, and executes
+the updater's explanations. Windows CI separately exercises multi-string handling
+in a disposable HKCU key with `build/Test-RegistryFilters.ps1`.
+
+For compiled Setup, use an isolated installer fixture with a stub driver script.
+Check script exits 3010, 41, 5 and 1 map to Setup 0, 101, 105 and 109. Also check
+a launch failure gives 109. Repeat interactively and with `/SILENT` and
+`/VERYSILENT`, using `/SUPPRESSMSGBOXES` unattended. Check failures both with
+and without `/NORESTART` for no restart, no prompt unattended and the correct
+log and final page. Use `/NORESTART` for success. Rehearse recovery on a disposable
+SYSTEM hive copy and check the complete typed registration after remounting.
+Keep a real failed rollback and uninstall as separate Windows checks.
+
+Packaging also runs `build/Test-Updater.ps1`
 (stabilization R14; Windows PowerShell 5.1 and PowerShell 7, also on Linux), which runs the
 updater's channel choice, release selection, pagination, installed-version decision and
 existing download checks on synthetic release lists, with GitHub, the download, the
