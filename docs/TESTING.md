@@ -216,6 +216,10 @@ the drivers several times over.
 
 - Elevated terminal; nothing else testing or benchmarking; close the QueueCache
   tray app if the run changes caches it shows.
+- Use an ordinary disposable data volume for suites that capture and restore a
+  volume cache, including `quick` and `shared-block-writes`. A volume whose cache
+  belongs to a QueueCache-managed disk can pass the case and fail restoration.
+  Suites that create their own managed fixtures use the broker for those fixtures.
 - Wait for the installed `QueueCache.ManagedDisks` service to reach Running before
   applying a temporary runtime profile, including for correctness runs. Its delayed
   startup initializes managed disks and reapplies saved profiles before reporting

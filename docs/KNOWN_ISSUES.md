@@ -21,6 +21,7 @@ still to do. Open items link to their details.
 | [Fast mode without write ordering: a crash can damage the file system](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash) | ❌ | By design: write ordering stays off by default because programs that flush very often slow down. Qualified for NTFS data drives; the C: results are in the next row. See the fixed #13 row |
 | [Write ordering on C:](https://github.com/devedse/QueueCache/issues/32) | ❌ | Qualification tests done; all seven ordered C: cut kinds have passed; the scope decision is open. Bounded live correctness passed on 0.4.897.1 to 0.4.909.1. The cost comparison found that a TRIM waiting behind a large save-point backlog held C: for 262 s (fixed in plan 216, validated), then that an explicit cache flush behind the same backlog held every C: request for 386 s; plan 217 lets that flush wait without holding other requests (validated on 0.4.909.1). The fresh cost comparison then passed: normal use 1.3% slower, memory pressure no slower, longest pause 0.32 s. Power cuts with ordering on (0.4.910.1/0.4.912.1): 6 of 7 passed with NTFS clean and untouched files exact; the page-file growth cut was not made in five attempts, because Windows did not grow the page file while the slowed write-out was behind. Plans 219/220 (0.4.917.1) let page-file growth and its first writes proceed without holding C:; then the growth cut and the page-file cut passed and the cost comparison passed again (normal use and pressure no slower, longest pause 0.56 s). The same early-churn cut with ordering off damaged NTFS on C:. Plans 221–224 let a copy and a shadow copy (restore points, backups, `chkdsk /scan`) go ahead without holding C: behind the backlog (before, a shadow copy failed after about 6 minutes with C: held); `chkdsk /f`, defragmentation and a restart still wait for it ([probes](#fast-mode-without-write-ordering-can-damage-the-file-system-in-a-crash)). The release regression passed on 0.4.912.1, 0.4.917.1 and the final build 0.4.923.1. The [final off-versus-on comparison](PERFORMANCE.md#c-ordering-final-32) found CrystalDiskMark writes 27% to 98% lower and flushed data taking 7× to 57× as long to reach the disk. Earlier coverage failures are retained. The app offers it only with a matching V28 driver. |
 | [The ordering test started on a disk that rejects file-level TRIM (R18)](#file-level-trim-on-the-test-disk-r18) | ✅ | 0.4.958.1 checks file-level TRIM before running and captures the lower error for queued requests. The VM's Q: disk still rejects this operation. Use the NTFS lab VHDX. |
+| [Standalone verification can leave a broker-managed cache paused](#standalone-verification-can-leave-a-broker-managed-cache-paused) | ❌ | Observed on 0.4.959.1 Lab. Use a disposable NTFS volume outside QueueCache's managed disk catalog for ordinary cache suites. |
 | [High-watermark pressure check stopped the plan-189 release campaign](#high-watermark-pressure-check-stopped-the-plan-189-release-campaign) | ❌ | Not reproduced, [#30](https://github.com/devedse/QueueCache/issues/30): two standalone runs and the complete plan-192 release campaign (11/11 phases, 106/106 cases, restored) passed it with exact counters; the original cause is unproven |
 | [Paging recognition reads a field Windows reserves](#paging-recognition-reads-a-field-windows-reserves) | ❌ | File-object lifetime and unflagged splits remain open. The 0.4.947.1 VM sample had zero reference misses. Plan 234 separates dispatch from actual paging write admission and records settlement timeouts. |
 | [The driver and installer are test-signed](#the-driver-is-test-signed) | ❌ | Production signing and qualification of the returned package remain open (R13a) |
@@ -1511,9 +1512,21 @@ reached the filter on the VM or a PC.
 
 No known trigger on the test VM: its firmware offers neither S3 nor S4 (Proxmox hides S4
 by default, and only the host's root account can change that). Even sleep may not send a
-device power request to a volume: in the one S3 test
-on a real PC (0.4.784.1) a Fast cache kept 512 MiB unwritten through sleep, which a
-device power-down would have written out. No lab command powers down one volume's device; adding one (for
+device power request to a volume. In an S3 test on a real PC (0.4.784.1), a Fast
+cache kept 512 MiB unwritten through sleep. On 0.4.959.1 Lab, a Fast cache over a
+scratch NTFS VHDX kept a 64 MiB test file unwritten through 53 seconds of S3.
+Windows resumed on the same boot. No device power requests, power barriers, or
+lower writes or flushes were counted during sleep. The file hash matched after
+wake and again after an explicit flush and reattachment. The volume's device
+power path and failed-drain ordering remain unverified.
+
+On the same PC and build, an existing NTFS volume on a Samsung T7 USB SSD
+also resumed from S3 with a clean Strict cache still active on the same volume
+instance. The device power request and barrier counters stayed at zero. An
+8 MiB test file flushed before sleep matched after wake, including with the
+cache removed. This setup also left the device power path unexercised.
+
+No lab command powers down one volume's device; adding one (for
 example a lab control asking the volume's own stack for D3 and then D0 with
 `PoRequestPowerIrp`) is new runner work under R10, after checking that the volume's power
 policy owner tolerates it. Where `powercfg /a` offers Standby (S3), on a disposable lab
@@ -2003,7 +2016,30 @@ Both loaded Lab driver hashes matched the CI package. Driver Verifier
 
 Correctness checks and their evidence. Performance evidence is in [performance](PERFORMANCE.md).
 
+### Standalone verification can leave a broker-managed cache paused
+
+On 0.4.959.1 Lab, `quick` accepted an NTFS volume whose cache was owned by a
+QueueCache-managed VHDX. Its file-integrity case passed, then restoration flushed
+and disabled the cache. The settings API correctly refused to reapply a
+configuration without the managed disk's owner ID. The run ended
+`RESTORATION_FAILED`, with the cache paused and no dirty or in-flight bytes.
+`verify-recover` encountered the same ownership check. An administrator can
+manage the paused cache through the disk broker. In this disposable case the
+broker stopped the clean image and removed its test definition. The same image
+was then attached as an ordinary VHDX and `quick` passed with restoration.
+
+Use the ordinary NTFS lab volume for standalone cache tests. The runner needs
+to reject a broker-owned volume before a suite can change its cache.
+
 ### Correctness qualification
+
+**Physical PC, 0.4.959.1 Lab (2026-12-16).** Windows 11 build 26300.9974 on a
+disposable network boot with Driver Verifier off. Both loaded driver hashes
+matched the package. On an ordinary scratch NTFS VHDX, plan 236 completed
+`quick` 1/1 and `shared-block-writes` 4/4 with settings restored. Fast, Strict,
+and ordered Fast preserved exact bytes through the cache and after draining.
+The Deferred Fast case admitted 262,656 bytes without a lower I/O attempt
+during admission.
 
 **Stabilization review R2–R14, 0.4.947.1 and 0.4.948.1 (2026-12-15/16):** 0.4.947.1
 (`786d7bf`) carries the reviewed fixes; 0.4.948.1 (`b399e74`) adds the corrections for the
