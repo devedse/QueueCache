@@ -38,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 236, "plan 236 records lower ordered TRIM failure details");
+        Check(VerificationPlan.Version == 237, "plan 237 adds the owned Lab device power check");
         RunDisableRetryContracts(Check, Reject);
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
@@ -1157,6 +1157,7 @@ internal static class DiagnosticContracts
         CompareDrainReadContracts.Run(Check, Reject);
         SharedBlockWriteContracts.Run(Check, Reject);
         RamResetContracts.Run(Check, Reject);
+        DevicePowerContracts.Run(Check, Reject);
         DrainLockContracts.Run(Check, Reject);
         RunTreeDecisionContracts(Check, Reject);
         RunReadTailDecisionContracts(Check, Reject);

@@ -298,6 +298,21 @@ public static class VerificationWorker
             Console.Error.Flush();
         }
         Stage("job loaded; validating target");
+        // Stabilization R3/R3a: no volume; the run's own Lab power device (DevicePowerScenario).
+        if (job.Operation is DevicePowerPlan.Suite or DevicePowerPlan.Restore)
+        {
+            if (job.Suite != DevicePowerPlan.Suite || job.Volume.Length != 0 || job.Recovery is null)
+                throw new ArgumentException("device-power workers take no volume and need the run's journal.");
+            if (job.Operation == DevicePowerPlan.Restore)
+            {
+                await DevicePowerScenario.RestoreAsync(job.Reply);
+                return 0;
+            }
+            var powerChecks = await DevicePowerScenario.RunAsync(job.Recovery, job.Reply);
+            RunStorage.AtomicJson(job.Reply, powerChecks);
+            ReportFailures(powerChecks, Console.Error);
+            return powerChecks.Count > 0 && powerChecks.All(check => check.Result == "PASS") ? 0 : 1;
+        }
         if (SystemPreflightGuard.IsSystemDurability(job.Volume, job.Operation == "compare-target" ? job.Suite! : job.Operation) ||
             SystemPreflightGuard.ChangesSystemCache(job.Suite))
         {

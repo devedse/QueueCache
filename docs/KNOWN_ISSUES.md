@@ -1526,10 +1526,20 @@ instance. The device power request and barrier counters stayed at zero. An
 8 MiB test file flushed before sleep matched after wake, including with the
 cache removed. This setup also left the device power path unexercised.
 
-No lab command powers down one volume's device; adding one (for
-example a lab control asking the volume's own stack for D3 and then D0 with
-`PoRequestPowerIrp`) is new runner work under R10, after checking that the volume's power
-policy owner tolerates it. Where `powercfg /a` offers Standby (S3), on a disposable lab
+Plan 237 adds `qcache developer verify --suite device-power` for the filter's device
+power branch. The run creates a 1 MiB Lab RAM device (`qcpowerlab`, Lab packages only)
+with the cache filter above it. It asks Windows' power manager for D3 and then D0 on
+that device while Windows stays awake, and removes the device afterwards. The healthy
+case requires the drain's write, then the flush, then D3 to reach the device. The
+failure case holds the first lower run of a sparse block and fails another drainer's
+write while that run is held (R3a). D3 must then reach the device only after the held
+run completes and the block's second run arrives, with no write outstanding and no
+flush. Retry after D0 must write the retained block. The suite has not run on Windows
+yet. It drives the device power branch on a device the run owns, not on a volume
+stack below a file system.
+
+Whether a real volume receives device power requests stays an R10 question. Where
+`powercfg /a` offers Standby (S3), on a disposable lab
 volume with a Fast cache whose drain is Deferred with a long age limit, so written data
 stays in RAM, and `qcache lab-fault <volume> 0` after each case:
 

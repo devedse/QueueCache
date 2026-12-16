@@ -1,0 +1,51 @@
+; QueueCache Lab power device. Lab packages only; `qcache developer verify --suite device-power` installs it on a
+; root device it creates and removes again after the run. Never part of a Distribution package.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=10/03/2026,0.1.0.0
+CatalogFile=qcpowerlab.cat
+PnpLockdown=1
+
+[Manufacturer]
+; DDInstall.Filters needs Windows 10 version 1903 (build 18362) or later.
+%Provider%=Models,NTamd64.10.0...18362
+[Models.NTamd64.10.0...18362]
+%Fixture%=Install,ROOT\QueueCachePowerLab
+
+[Install.NT]
+CopyFiles=DriverCopy
+[DriverCopy]
+qcpowerlab.sys
+[DestinationDirs]
+DriverCopy=13
+
+[Install.NT.Services]
+AddService=qcpowerlab,0x00000002,Service
+[Service]
+DisplayName=%Fixture%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\qcpowerlab.sys
+
+; Only this device gets the filter. Setup installs the qcachelab service and keeps its volume-class registration.
+[Install.NT.Filters]
+AddFilter=qcachelab,,CacheFilter
+[CacheFilter]
+FilterPosition=Upper
+
+[Install.NT.HW]
+AddReg=DeviceSecurity
+[DeviceSecurity]
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[SourceDisksNames]
+1=%Provider%,,,
+[SourceDisksFiles]
+qcpowerlab.sys=1
+[Strings]
+Provider="QueueCache"
+Fixture="QueueCache Lab power device"

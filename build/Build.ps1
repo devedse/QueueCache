@@ -89,6 +89,21 @@ try
             "/bl:artifacts/ramdisk-$Variant-$Configuration.binlog")
         New-Item -ItemType Directory -Path "$stage/ramdisk" | Out-Null
         Copy-Item "artifacts/ramdisk/$Variant/$Configuration/qcramdisk.sys", "artifacts/ramdisk/$Variant/$Configuration/qcramdisk.pdb" "$stage/ramdisk"
+        if ($Variant -eq 'Lab')
+        {
+            # Stabilization R3/R3a: the Lab power device that `qcache developer verify --suite device-power` installs on a
+            # root device of its own and removes again. Lab packages only; build/Sign-Lab.ps1 signs it and makes its catalog.
+            Invoke-Checked $msbuild @('driver/powerlab/QueueCache.PowerLab.vcxproj', '/m', '/t:Rebuild',
+                "/p:Configuration=$Configuration", '/p:Platform=x64', "/p:BuildVersion=$Version", '/p:QueueCacheVariant=Lab',
+                "/bl:artifacts/powerlab-$Configuration.binlog")
+            New-Item -ItemType Directory -Path "$stage/powerlab" | Out-Null
+            Copy-Item "artifacts/powerlab/$Configuration/qcpowerlab.sys", "artifacts/powerlab/$Configuration/qcpowerlab.pdb", 'driver/powerlab/qcpowerlab.inf' "$stage/powerlab"
+            & "$PSScriptRoot/Test-DriverVariant.ps1" -Driver "$stage/powerlab/qcpowerlab.sys" -Variant Lab
+            $wdkBin = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/bin/10.0.28000.0"
+            $infDate = [DateTime]::UtcNow.ToString('MM/dd/yyyy', [cultureinfo]::InvariantCulture)
+            Invoke-Checked "$wdkBin/x64/stampinf.exe" @('-f', "$stage/powerlab/qcpowerlab.inf", '-d', $infDate, '-v', $Version)
+            Invoke-Checked "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/tools/10.0.28000.0/x64/infverif.exe" @('/v', "$stage/powerlab/qcpowerlab.inf")
+        }
         # Both /t:Rebuild invocations succeeded. MSBuild's version is not cl.exe's
         # version, and this build collects no separate C++ analysis report.
         $driverBuild = [ordered]@{ msbuildVersion = (Get-Item -LiteralPath $msbuild).VersionInfo.ProductVersion

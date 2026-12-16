@@ -267,6 +267,14 @@ against the requested variant. Thus `Build-DriverPackages.ps1`, `Test-PackageLay
 reject an unspecified, wrong or mixed set. `build/Test-BuildVariant.ps1` checks this,
 also on Linux.
 
+Lab packages also hold the Lab power device, `powerlab\qcpowerlab.{sys,inf,cat}`
+(`driver/powerlab`, built only as Lab into `artifacts/powerlab/<configuration>`; stabilization
+R3/R3a). It is not a product driver and setup does not install it. Only
+`qcache developer verify --suite device-power` does: it creates a root device for it,
+installs the package with the cache filter as the device's upper filter, and removes the
+device, the staged package and the service after the run. `Test-PackageLayout.ps1` refuses
+it in any package that is not Lab.
+
 Clients tell the variant from the volume filter's state flag 8192
 (`WriteCacheState.DistributionBuild`; every driver before R12 had the lab controls, so
 none sets it) and, for both drivers, from `qcache developer driver loaded` (`Variant`:

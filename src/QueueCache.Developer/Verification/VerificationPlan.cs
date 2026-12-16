@@ -46,7 +46,7 @@ public sealed record TreeDecisionCase(
 /// <summary>Versioned scenarios are data; they never choose filenames themselves.</summary>
 public static class VerificationPlan
 {
-    public const int Version = 236;
+    public const int Version = 237;
     public const string ParallelCopiesSuite = "parallel-copies";
     public const int StressDefaultSeconds = 240;
     /// <summary>Suites that raise the cache's lifetime error count on purpose through lab faults and recover each with
@@ -89,6 +89,7 @@ public static class VerificationPlan
         PagingReadProgressScenario.Suite,
         "ordering-faults",
         DisableRetryScenario.Suite,
+        DevicePowerPlan.Suite,
         "flush-order",
         "flush-order-cost",
         "flush-order-sustained",
@@ -237,6 +238,7 @@ public static class VerificationPlan
         "cache-concurrency" => [new("concurrent-neighbor-sectors", "concurrent-sectors")],
         SharedBlockWritePlan.Suite => SharedBlockWritePlan.Cases(),
         RamResetPlan.Suite => RamResetPlan.Cases(),
+        DevicePowerPlan.Suite => [new(DevicePowerPlan.CaseId, DevicePowerPlan.Suite)],
         "partial-read-accounting" => [new("partial-read-accounting", "partial-read-accounting")],
         var suite when IsRamReadSuite(suite) => [new("ram-read-reference", "ram-read-reference")],
         "flush-order" => [new("flush-order-v236", "flush-order")],
@@ -522,6 +524,9 @@ public static class VerificationPlan
     /// </summary>
     public static void Validate(VerificationOptions options)
     {
+        if (options.Suite == DevicePowerPlan.Suite &&
+            (options.Volume.Length != 0 || options.DiskSpd is not null || options.CaseFilter is not null))
+            throw new ArgumentException("device-power uses only its Lab fixture and takes no volume, DiskSpd or case filter.");
         if (options.Suite == PagingReadProgressScenario.Suite &&
             (options.BudgetMiB != PagingReadProgressScenario.BudgetMiB || options.DiskSpd is not null || options.CaseFilter is not null))
             throw new ArgumentException("paging-read-progress requires --budget-mib 256, a fresh disposable NTFS lab, and no DiskSpd/case filter.");

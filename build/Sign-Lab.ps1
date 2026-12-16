@@ -43,9 +43,24 @@ $inf2cat = "$root/.packages/Microsoft.Windows.WDK.x64.10.0.28000.3231/c/bin/10.0
 if ($LASTEXITCODE) { throw "RAM provider catalog generation failed: $LASTEXITCODE" }
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/ramdisk/qcramdisk.cat"
 if ($LASTEXITCODE) { throw "RAM provider catalog signing failed: $LASTEXITCODE" }
+# Stabilization R3/R3a: the Lab power device (`verify --suite device-power`), signed and catalogued like the RAM provider.
+if (-not (Test-Path -LiteralPath "$stage/powerlab/qcpowerlab.sys") -or -not (Test-Path -LiteralPath "$stage/powerlab/qcpowerlab.inf"))
+{
+    throw 'A Lab package must hold the Lab power device (powerlab/qcpowerlab.sys and .inf).'
+}
+$powerLab = $true
+if ($powerLab)
+{
+    & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/powerlab/qcpowerlab.sys"
+    if ($LASTEXITCODE) { throw "Lab power device signing failed: $LASTEXITCODE" }
+    & $inf2cat "/driver:$stage/powerlab" "/os:10_GE_X64,10_25H2_X64"
+    if ($LASTEXITCODE) { throw "Lab power device catalog generation failed: $LASTEXITCODE" }
+    & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint "$stage/powerlab/qcpowerlab.cat"
+    if ($LASTEXITCODE) { throw "Lab power device catalog signing failed: $LASTEXITCODE" }
+}
 # Check image identity and Inf2Cat membership only. The lab signer is untrusted.
 . "$PSScriptRoot/SetupChecks.ps1"
-foreach ($driver in 'driver/qcachelab.sys', 'ramdisk/qcramdisk.sys')
+foreach ($driver in @('driver/qcachelab.sys', 'ramdisk/qcramdisk.sys') + @(if ($powerLab) { 'powerlab/qcpowerlab.sys' }))
 {
     Assert-SignedImage -Submitted "$source/$driver" -Signed "$stage/$driver"
 }
@@ -53,6 +68,11 @@ $catalog = "$stage/ramdisk/qcramdisk.cat"
 if (-not (Test-BuildCatalogMember $catalog "$stage/ramdisk/qcramdisk.sys") -or -not (Test-BuildCatalogMember $catalog "$stage/ramdisk/qcramdisk.inf"))
 {
     throw 'The RAM provider catalog does not list its signed driver and INF.'
+}
+if ($powerLab -and (-not (Test-BuildCatalogMember "$stage/powerlab/qcpowerlab.cat" "$stage/powerlab/qcpowerlab.sys") -or
+        -not (Test-BuildCatalogMember "$stage/powerlab/qcpowerlab.cat" "$stage/powerlab/qcpowerlab.inf")))
+{
+    throw 'The Lab power device catalog does not list its signed driver and INF.'
 }
 $metadata.driverSigned = $true
 $metadata.signing = 'lab'

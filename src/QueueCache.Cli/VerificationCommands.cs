@@ -62,6 +62,9 @@ internal static class VerificationCommands
                                  No DiskSpd needed.
               disable-retry      Fail Disable during a drain write and a flush, Retry, overwrite while paused, then plain
                                  Enable and a neighboring sector write. Lab NTFS, 512-byte sectors. No DiskSpd.
+              device-power       R3/R3a: creates a 1 MiB Lab RAM device under the cache filter, asks Windows for D3 and D0
+                                 on it after a healthy drain and after a failed drain with a write still held, then removes
+                                 it. No volume argument or DiskSpd. Lab packages only.
               stress-races       Lab NTFS volume and its sibling at once: versioned 4K..4M writers, cancelled overlapped
                                  I/O, flush/resize/teardown/drop/delay/allocation-fault/refused-settings chaos and owned
                                  RAM disk churn; then fault + Retry at drain parallelism 1/2/4 and every byte read back.
@@ -219,7 +222,7 @@ internal static class VerificationCommands
             system-ordering-drain diagnoses five minutes of flushed-file writing on C: and final cache flush/cleanup, with independent heartbeat and full telemetry; --budget-mib 2048, Verifier off and 15 minutes uptime are required.
             system-files reports live unbuffered bytes; it does not alone prove persistence under an active Fast cache.
             """);
-        var volume = new Argument<string>("volume");
+        var volume = new Argument<string?>("volume") { Arity = ArgumentArity.ZeroOrOne };
         var suite = new Option<string?>("--suite") { Description = "Single batch; defaults to quick. Mutually exclusive with --campaign." };
         suite.AcceptOnlyFromAmong(VerificationPlan.Suites);
         var campaign = new Option<string?>("--campaign") { Description = "Run maintained suites sequentially: smoke, focused, experiment, performance or release-performance." };
@@ -266,7 +269,11 @@ internal static class VerificationCommands
                 throw new ArgumentException("--campaign and --suite are mutually exclusive, including --suite quick.");
             if (selectedCampaign is null && (p.GetValue(labNtfs) is not null || p.GetValue(labRefs) is not null || p.GetValue(focusSuite) is not null || p.GetValue(pauseBacking)))
                 throw new ArgumentException("Lab/focus/pause options require --campaign.");
-            var selected = new VerificationOptions(p.GetValue(volume)!, p.GetValue(suite) ?? "quick", p.GetValue(output)!,
+            var selectedSuite = p.GetValue(suite) ?? "quick";
+            var selectedVolume = p.GetValue(volume);
+            if (selectedVolume is null && selectedSuite != DevicePowerPlan.Suite)
+                throw new ArgumentException("Specify the volume to verify.");
+            var selected = new VerificationOptions(selectedVolume ?? "", selectedSuite, p.GetValue(output)!,
             p.GetValue(disk), p.GetValue(budget) ?? (selectedCampaign is null ? 1024 : 2048), p.GetValue(repeats), p.GetValue(duration), p.GetValue(deadline), p.GetValue(preparationFlush), p.GetValue(caseFilter),
             p.GetValue(systemInstance), p.GetValue(systemBytes), p.GetValue(recoverableVm), p.GetValue(oracle),
             p.GetValue(disposableInstance), p.GetValue(disposableBytes), p.GetValue(managedOracle), p.GetValue(managedTransition), p.GetValue(soak),

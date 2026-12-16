@@ -76,6 +76,15 @@ if ($Variant -or (Test-Path -LiteralPath $metadataPath))
     {
         & "$PSScriptRoot/Test-DriverVariant.ps1" -Driver $drivers -Variant $metadata.variant
     }
+    # Stabilization R3/R3a: the Lab power device (verify --suite device-power) ships in Lab packages only.
+    if (Test-Path -LiteralPath (Join-Path $package 'powerlab'))
+    {
+        if ($metadata.variant -cne 'Lab')
+        {
+            throw "Only a Lab package may hold the Lab power device; this one is $($metadata.variant)."
+        }
+        & "$PSScriptRoot/Test-DriverVariant.ps1" -Driver (Join-Path $package 'powerlab/qcpowerlab.sys') -Variant Lab
+    }
     # Stabilization R13 (notices from R15): the license notices travel with the package, byte for byte as
     # this source tree has them, with no license file the tree does not have.
     $root = Split-Path $PSScriptRoot -Parent

@@ -253,7 +253,8 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
         totalCases = expected.Count;
         progressLabel = $"Preflight | 0/{totalCases} completed";
         Log("Run directory: " + storage.DirectoryPath);
-        Log($"Suite {options.Suite}; target {options.Volume}; overall limit: {(options.DeadlineMinutes == 0 ? "unlimited" : options.DeadlineMinutes + " minutes")}. Per-operation timeouts remain enabled.");
+        var targetDescription = options.Suite == DevicePowerPlan.Suite ? "Lab power device" : options.Volume;
+        Log($"Suite {options.Suite}; target {targetDescription}; overall limit: {(options.DeadlineMinutes == 0 ? "unlimited" : options.DeadlineMinutes + " minutes")}. Per-operation timeouts remain enabled.");
         if (!IsSystemSuite(options.Suite))
             Log($"Preparation flush deadline: {options.PreparationFlushSeconds}s; measurement windows and independent restoration deadline unchanged.");
         else
@@ -310,6 +311,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
         var captured = false;
         var removalUnresolved = false;
         var systemCaptured = false;
+        var powerFixtureOwned = false;
         FileStream? diskLease = null;
         Semaphore? systemLease = null;
         var ownsSystemLease = false;
@@ -364,6 +366,16 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                 else
                     storage.Write("restoration.json", new { Required = false, Reason = "System suite does not change cache configuration or hooks." });
             }
+            else if (options.Suite == DevicePowerPlan.Suite)
+            {
+                Directory.CreateDirectory(LeaseDirectory);
+                // One Lab power device per PC, so one device-power run at a time.
+                diskLease = new FileStream(Path.Combine(LeaseDirectory, "device-power.lock"),
+                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                powerFixtureOwned = true;
+                storage.Write("restoration.json", new { Required = true, Status = "PENDING", Restored = false,
+                    Reason = "The run installs the Lab power device and must remove it." });
+            }
             else if (options.Suite == "trim-file")
             {
                 var identity = await Worker(new("capture-file", options.Volume, storage.PathFor("target.json")), deadline.Token);
@@ -384,14 +396,14 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                 if (CampaignBaseline is not null) VerificationCampaignEvidence.ValidateConfiguration(CampaignBaseline, original);
                 target = original.Target;
             }
-            if (!IsSystemSuite(options.Suite) && !comparison)
+            if (!IsSystemSuite(options.Suite) && !comparison && options.Suite != DevicePowerPlan.Suite)
             {
                 var leases = LeaseDirectory;
                 Directory.CreateDirectory(leases);
                 if (!CampaignOwnsDiskLease)
                     diskLease = new FileStream(Path.Combine(leases, LeaseKey(target) + ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            captured = !comparison && options.Suite != "trim-file" && !IsSystemSuite(options.Suite);
+            captured = !comparison && options.Suite is not ("trim-file" or DevicePowerPlan.Suite) && !IsSystemSuite(options.Suite);
             if (options.Suite is "cache-read-misses" or "cache-read-bookkeeping" or "tree-decision" or "read-tail-decision")
             {
                 originalCopyFlags = original.CopyFlags
@@ -431,7 +443,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                 else
                     storage.Write("workloads.json", new { Directory = workDirectory, Retained = true, Oracle = storage.PathFor("oracle.json") });
             }
-            else if (options.Suite is not ("system-preflight" or "system-post-restart" or "system-paging-recognition"))
+            else if (options.Suite is not ("system-preflight" or "system-post-restart" or "system-paging-recognition" or DevicePowerPlan.Suite))
             {
                 workDirectory = Path.Combine(target.Root, Path.GetFileName(storage.DirectoryPath));
                 storage.Write("workloads.json", new { Directory = workDirectory, Retained = true });
@@ -440,6 +452,18 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
             foreach (var test in integrity)
                 await Case(test.Id, async () =>
                 {
+                    if (test.Operation == DevicePowerPlan.Suite)
+                    {
+                        // Installs the device, runs both cycles and removes it again: up to about two minutes.
+                        var powerReply = await Worker(Job(test.Operation) with
+                        {
+                            Recovery = storage.PathFor(DevicePowerPlan.Journal)
+                        }, deadline.Token, 300);
+                        caseChecks = JsonSerializer.Deserialize<CheckResult[]>(await File.ReadAllTextAsync(powerReply, deadline.Token))
+                            ?? throw new InvalidDataException("Missing device power checks.");
+                        DevicePowerPlan.ValidateChecks(caseChecks);
+                        return null;
+                    }
                     if (comparison)
                     {
                         var plan = ComparisonPlan.CasesFor(options.Suite, options.Repeats, options.GrowthMarkers);
@@ -779,6 +803,29 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                     restorationFailure = ex.ToString(); Log("SYSTEM RESTORATION ERROR: " + restorationFailure);
                     if (SystemPreflightGuard.ChangesSystemCache(options.Suite))
                         storage.Write("restoration.json", new { Required = true, Status = "RESTORATION_FAILED", Restored = false, Error = restorationFailure });
+                }
+            }
+            // The case removes the device it installed; restoration removes one it left and requires none to remain.
+            if (powerFixtureOwned && !File.Exists(storage.PathFor(DevicePowerPlan.Journal)))
+                storage.Write("restoration.json", new { Required = false, Reason = "The run stopped before it installed the Lab power device." });
+            if (powerFixtureOwned && File.Exists(storage.PathFor(DevicePowerPlan.Journal)))
+            {
+                progressLabel = $"Removing the Lab power device | {storage.Results.Count}/{totalCases} recorded";
+                try
+                {
+                    OwnedProcess.EnsureStopped(storage.DirectoryPath);
+                    await Worker(Job(DevicePowerPlan.Restore) with
+                    {
+                        Recovery = storage.PathFor(DevicePowerPlan.Journal),
+                        Reply = storage.PathFor("restored.json")
+                    }, CancellationToken.None, 120);
+                    storage.Write("restoration.json", new { Required = true, Status = "RESTORED", Restored = true, At = DateTimeOffset.UtcNow });
+                }
+                catch (Exception ex)
+                {
+                    restorationFailure = ex.ToString();
+                    Log("LAB POWER DEVICE RESTORATION ERROR: " + restorationFailure);
+                    storage.Write("restoration.json", new { Required = true, Status = "RESTORATION_FAILED", Restored = false, Error = restorationFailure });
                 }
             }
             diskLease?.Dispose();
