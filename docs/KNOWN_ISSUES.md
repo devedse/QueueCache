@@ -1110,6 +1110,15 @@ removing or disabling the service and verify the resulting service values or
 absence. Recovery confirms both changes together and waits for hive unload
 before reporting success. See [setup results](DEVELOPMENT.md).
 
+**Fast system-drive upgrades (R17).** Fast can defer a filesystem flush.
+Before changing boot registration, setup now flushes each drive holding the
+controller, backup or staged driver, then verifies the files. It checks the
+SYSTEM hive flush and repeats the system drive flush after activation or
+rollback. Each filesystem flush is followed by an explicit QueueCache flush
+and counter check where attached. Ambiguous drive or filter state stops setup.
+Only mocks have exercised these boundaries. Recovery after interrupted upgrades
+remains unverified.
+
 PowerShell 7 host tests exercise these paths in memory, check the Inno Setup
 source and run the updater messages against synthetic results.
 On the VM the compiled 0.4.947.1 lab installer ran

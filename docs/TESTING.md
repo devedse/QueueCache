@@ -39,7 +39,7 @@ values. This desktop-only change does not require another driver benchmark matri
 
 Windows CI also builds the drivers (warnings are errors), runs the CLI contract
 checks in `build/Test-Cli.ps1`, test-signs the package and builds the installer.
-`build/Test-Packaging.ps1` runs the following R8a checks in Windows PowerShell 5.1
+`build/Test-Packaging.ps1` runs the following R8a and R17 checks in Windows PowerShell 5.1
 and PowerShell 7. Both also run on Linux.
 
 ```powershell
@@ -54,6 +54,24 @@ declined and dry-run recovery and offline hive unload failure. The second checks
 Inno Setup as text, including restart suppression and silent messages, and executes
 the updater's explanations. Windows CI separately exercises multi-string handling
 in a disposable HKCU key with `build/Test-RegistryFilters.ps1`.
+
+For R17, the registration fixture traces each filesystem flush, filter query,
+explicit QueueCache flush and counter readback before the first boot service
+change. It covers a fresh install, separate controller and backup drives,
+corrupt staging files, ambiguous attachment and volume changes. Only
+`cache-status` exit 4 with the driver absent or stopped in the service manager
+allows skipping the explicit flush. After activation and rollback the fixture
+checks that the SYSTEM hive flush succeeds before the system volume flushes.
+Expect script exit 41 for failed staging or verified rollback and 5 if rollback
+persistence cannot be verified.
+
+On a disposable Windows fixture, repeat a fresh install and upgrade with Fast
+active on the system drive during the upgrade. Check the setup transcript for
+each staging drive and the final SYSTEM volume, including advancing QueueCache
+flush counts wherever attached. Test interruption before and after the boot
+reference changes separately. Inspect the offline hive, referenced image hash,
+controller and backup after each interruption. Mock calls cannot prove recovery
+after power loss.
 
 For compiled Setup, use an isolated installer fixture with a stub driver script.
 Check script exits 3010, 41, 5 and 1 map to Setup 0, 101, 105 and 109. Also check

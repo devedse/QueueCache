@@ -35,6 +35,8 @@ function New-SetupNative
     & $declare 'ntdll.dll' 'NtQuerySystemInformation' ([int]) @([int], [IntPtr], [uint32], [IntPtr])
     & $declare 'kernel32.dll' 'CreateFileW' ([IntPtr]) @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr])
     & $declare 'kernel32.dll' 'FlushFileBuffers' ([bool]) @([IntPtr])
+    & $declare 'kernel32.dll' 'GetVolumeNameForVolumeMountPointW' ([bool]) @([string], [Text.StringBuilder], [uint32])
+    & $declare 'advapi32.dll' 'RegFlushKey' ([int]) @([Microsoft.Win32.SafeHandles.SafeRegistryHandle])
     & $declare 'kernel32.dll' 'CloseHandle' ([bool]) @([IntPtr])
     & $declare 'ntdll.dll' 'RtlGetVersion' ([int]) @([IntPtr])
     & $declare 'kernel32.dll' 'GetCurrentProcess' ([IntPtr]) ([Type[]]@())
@@ -446,6 +448,111 @@ function UpdatePath([bool]$Remove)
 }
 . "$PSScriptRoot/Registration.ps1"
 $controlSet = 'SYSTEM\CurrentControlSet'
+# R17: the controller addresses drive letters. Never flush the apparent drive of
+# a junction, mounted folder or other redirected path in place of its actual host.
+function Get-SetupDrive([string]$Path)
+{
+    if ($Path -notmatch '^[A-Za-z]:\\' -or [IO.DriveInfo]::new($Path.Substring(0, 3)).DriveType -ne 'Fixed')
+    {
+        throw "Setup needs a local fixed drive for $Path."
+    }
+    for ($item = [IO.Path]::GetFullPath($Path); $item; $item = [IO.Path]::GetDirectoryName($item))
+    {
+        if ([IO.File]::GetAttributes($item) -band [IO.FileAttributes]::ReparsePoint)
+        {
+            throw "Cannot verify the storage behind a reparse point: $item."
+        }
+    }
+    return $Path.Substring(0, 2).ToUpperInvariant()
+}
+function Get-SetupVolumeId([string]$Drive)
+{
+    $name = [Text.StringBuilder]::new(64)
+    if (-not $setupNative::GetVolumeNameForVolumeMountPointW("$Drive\", $name, $name.Capacity) -or
+        $name.ToString() -notmatch '^\\\\\?\\Volume\{[0-9a-f-]{36}\}\\\z')
+    {
+        throw "Cannot identify setup volume $Drive."
+    }
+    return $name.ToString()
+}
+function Assert-FilterStopped
+{
+    # Get-Service can omit drivers. A failed query or a transition is not evidence of absence.
+    $drivers = [System.ServiceProcess.ServiceController]::GetDevices()
+    try
+    {
+        foreach ($driver in $drivers)
+        {
+            if ($driver.ServiceName -eq 'qcachelab' -and $driver.Status -ne 'Stopped')
+            {
+                throw 'QueueCache may be loaded but did not answer the volume query.'
+            }
+        }
+    }
+    finally { foreach ($driver in $drivers) { $driver.Dispose() } }
+}
+function Get-SetupCacheState([string]$Drive)
+{
+    $json = & $controller cache-status $Drive --json
+    if ($LASTEXITCODE -eq 4 -and $null -eq $json)
+    {
+        Assert-FilterStopped
+        return $null
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Cannot query QueueCache on $Drive (exit $LASTEXITCODE)." }
+    $state = ($json -join "`n") | ConvertFrom-Json
+    foreach ($field in 'Faulted', 'Removed', 'Suspended')
+    {
+        if ($state.$field -isnot [bool] -or $state.$field) { throw "Cannot confirm QueueCache $field is clear on $Drive." }
+    }
+    foreach ($field in 'Instance', 'Flushes', 'LastError')
+    {
+        if (($state.$field -isnot [int] -and $state.$field -isnot [long]) -or $state.$field -lt 0)
+        {
+            throw "Invalid QueueCache $field on $Drive."
+        }
+    }
+    if ($state.Instance -eq 0 -or $state.LastError -ne 0) { throw "Unverified or faulted QueueCache on $Drive." }
+    return $state
+}
+function Sync-SetupVolume([string]$Drive)
+{
+    $id = Get-SetupVolumeId $Drive
+    if ($setupVolumes.ContainsKey($Drive) -and $setupVolumes[$Drive].Id -ne $id) { throw "Volume changed at $Drive." }
+    FlushVolume $Drive.Substring(0, 1)
+    # Fast may acknowledge the filesystem flush from RAM. Always issue the explicit
+    # barrier to an answering filter, even if paused. New writes may follow it.
+    $before = Get-SetupCacheState $Drive
+    if ($setupVolumes.ContainsKey($Drive) -and $setupVolumes[$Drive].Instance -ne $before.Instance)
+    {
+        throw "QueueCache attachment changed on $Drive."
+    }
+    $setupVolumes[$Drive] = @{ Id = $id; Instance = $before.Instance }
+    if ($null -ne $before)
+    {
+        $result = & $controller flush $Drive
+        if ($LASTEXITCODE -ne 0 -or -not $result) { throw "QueueCache flush failed on $Drive (exit $LASTEXITCODE)." }
+        $after = Get-SetupCacheState $Drive
+        if ($after.Instance -ne $before.Instance -or $after.Flushes -le $before.Flushes)
+        {
+            throw "Cannot verify a completed QueueCache flush on $Drive."
+        }
+        Write-Output "$Drive filesystem flushed, QueueCache flushes $($before.Flushes) -> $($after.Flushes)."
+    }
+    else { Write-Output "$Drive filesystem flushed, no QueueCache driver loaded." }
+    if ((Get-SetupVolumeId $Drive) -ne $id) { throw "Volume changed while flushing $Drive." }
+}
+function Sync-BootRegistration($Filters, $Service)
+{
+    # RegistryKey.Flush on a newly opened key may do nothing and does not
+    # report RegFlushKey's return code. Check Windows' result before the volume.
+    $key = Open-RegistrationKey 'SYSTEM'
+    try { $code = $setupNative::RegFlushKey($key.Handle) } finally { $key.Dispose() }
+    if ($code -ne 0) { throw [ComponentModel.Win32Exception]::new($code, 'Cannot flush the SYSTEM hive') }
+    Sync-SetupVolume $systemDrive
+    Assert-FilterList (Get-ClassFilters $controlSet) $Filters
+    Assert-FilterService $controlSet $Service
+}
 function Get-QueueCacheClassFilters([string[]]$Existing)
 {
     # QueueCache filters volumes. UpperFilters are attached in list order (last
@@ -565,6 +672,7 @@ try
             throw 'This driver is test-signed. Enable Windows test-signing with Secure Boot disabled, reboot, then rerun setup. No security settings were changed.'
         }
     }
+    $controllerHash = $null
     foreach ($line in Get-Content "$package\SHA256SUMS.txt")
     {
         $parts = $line -split '  ', 2
@@ -581,7 +689,9 @@ try
         {
             throw "Checksum mismatch: $($parts[1])"
         }
+        if ($path -eq $controller) { $controllerHash = $parts[0] }
     }
+    if (-not $controllerHash) { throw 'Controller missing from checksum manifest.' }
     Assert-PackageDrivers $package $metadata
     $source = "$package\driver\qcachelab.sys"
     if ($signing -ceq 'lab')
@@ -605,37 +715,28 @@ try
     $previousService = Get-FilterService $controlSet
     Assert-RegistrationTarget $volumeFilters $previousService
     $backup = "$stateRoot\Registration-before-$([guid]::NewGuid().ToString('N')).json"
-    [pscustomobject]@{ Version = 3; CreatedUtc = [DateTime]::UtcNow.ToString('O'); Service = $previousService
+    $registration = [pscustomobject]@{ Version = 3; CreatedUtc = [DateTime]::UtcNow.ToString('O'); Service = $previousService
         VolumeClassUpperFilters = [string[]]@($volumeFilters | Where-Object { $_ })
         VolumeClassUpperFiltersPresent = $null -ne $volumeFilters } |
-        ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $backup -Encoding UTF8
+        ConvertTo-Json -Depth 8
+    Set-Content -LiteralPath $backup -Value $registration -Encoding UTF8 -NoNewline
     Write-Output "Original registration saved to $backup"
     # An immutable version/hash filename can be staged while the old driver is
     # loaded. SCM uses the new ImagePath on the next boot; no live replacement.
     $hash = (Get-FileHash -LiteralPath $source).Hash
     $relative = "System32\drivers\QueueCache-$($metadata.version)-$($hash.Substring(0,12)).sys"
     $destination = Join-Path $env:windir $relative
-    if (Test-Path -LiteralPath $destination)
-    {
-        if ((Get-FileHash -LiteralPath $destination).Hash -ne $hash)
-        {
-            throw 'Existing staged driver hash mismatch.'
-        }
-    }
-    else
+    if (-not (Test-Path -LiteralPath $destination))
     {
         Copy-Item -LiteralPath $source -Destination $destination
     }
+    if ((Get-FileHash -LiteralPath $destination).Hash -ne $hash) { throw 'Staged driver verification failed.' }
     # The driver's System log events take their text from its message table (qcachemsg.mc). Point
     # the qcachelab event source at the staged file; older events keep their IDs, so stay readable.
     $eventSource = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\System\qcachelab'
     New-Item -Path $eventSource -Force | Out-Null
     New-ItemProperty -LiteralPath $eventSource -Name EventMessageFile -PropertyType ExpandString -Value "%SystemRoot%\System32\IoLogMsg.dll;%SystemRoot%\$relative" -Force | Out-Null
     New-ItemProperty -LiteralPath $eventSource -Name TypesSupported -PropertyType DWord -Value 7 -Force | Out-Null
-    if ((Get-FileHash -LiteralPath $destination).Hash -ne $hash)
-    {
-        throw 'Staged driver verification failed.'
-    }
     # Everything the next boot does not load comes first, so a failure (or a crash) here leaves
     # Windows booting exactly as before. Installing the RAM provider starts its root adapter
     # immediately; with no new boot filter registered yet, a crash there cannot leave a boot-start
@@ -659,6 +760,18 @@ try
     Native $controller @('--managed-service-install')
     Unregister-ScheduledTask -TaskName 'QueueCache-Restore' -Confirm:$false -ErrorAction SilentlyContinue
     Register-SignInTask
+    # Persist all staging volumes before changing either boot reference.
+    $setupVolumes = @{}
+    $systemDrive = Get-SetupDrive "$env:windir\System32\config\SYSTEM"
+    if ((Get-SetupDrive $destination) -ne $systemDrive) { throw 'Driver and SYSTEM hive volumes differ.' }
+    $drives = @((Get-SetupDrive $controller), (Get-SetupDrive $backup), $systemDrive)
+    foreach ($drive in $drives | Select-Object -Unique) { Sync-SetupVolume $drive }
+    if ((Get-FileHash -LiteralPath $controller).Hash -ne $controllerHash) { throw 'Controller verification failed.' }
+    if (-not [string]::Equals((Get-Content -LiteralPath $backup -Raw -Encoding UTF8), $registration, [StringComparison]::Ordinal))
+    {
+        throw 'Registration backup verification failed.'
+    }
+    if ((Get-FileHash -LiteralPath $destination).Hash -ne $hash) { throw 'Staged driver verification failed.' }
     # Do not activate from a stale snapshot.
     Assert-FilterList (Get-ClassFilters $controlSet) $volumeFilters
     Assert-FilterService $controlSet $previousService
@@ -694,12 +807,7 @@ try
     Assert-FilterService $controlSet $installedService
     [string[]]$filters = Get-QueueCacheClassFilters $volumeFilters
     Set-ClassFilters $controlSet $volumeFilters $filters
-    # Persist the registration and the staged driver before reporting success.
-    $systemHive = Open-RegistrationKey 'SYSTEM'
-    try { $systemHive.Flush() } finally { $systemHive.Dispose() }
-    FlushVolume ($env:SystemDrive.Substring(0, 1))
-    Assert-FilterList (Get-ClassFilters $controlSet) $filters
-    Assert-FilterService $controlSet $installedService
+    Sync-BootRegistration $filters $installedService
     Write-Output "Driver staged at $destination. Reboot to load automatic volume coverage. No cache task was enabled.$(if ($signing -ceq 'lab') { ' Test-signing prerequisites still apply.' })"
     exit 3010
 }
@@ -723,6 +831,7 @@ catch
     try
     {
         Restore-PreviousRegistration $controlSet $volumeFilters $previousService
+        Sync-BootRegistration $volumeFilters $previousService
         Write-Output "Verified the previous boot filter registration against the snapshot saved to $backup."
         exit 41
     }

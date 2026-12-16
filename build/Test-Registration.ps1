@@ -23,6 +23,7 @@ function Expect-Failure([scriptblock]$Action, $Pattern)
 # Model typed reads, writes that report success without taking effect, and failed enumeration.
 class MemoryKey
 {
+    [hashtable]$Handle
     [hashtable]$Values = @{}
     [hashtable]$Kinds = @{}
     [MemoryKey]$Service
@@ -101,6 +102,7 @@ function New-ItemProperty($Path, $Name, $PropertyType, $Value, [switch]$Force)
 }
 function Native($Program, $Arguments)
 {
+    if ($Arguments -contains 'binPath=') { $trace.Add('activate') }
     if ($Arguments[0] -eq 'create')
     {
         $service = $services.CreateSubKey('qcachelab')
@@ -128,27 +130,153 @@ function Assert-PreviousDriver($Service)
 {
     if ($missingDriver) { throw 'Previous driver missing.' }
 }
-function FlushVolume { if ($afterActivation) { & $afterActivation } }
+# Exercise the real staging, controller calls and checked hive flush without
+# opening files, querying Windows drivers or running an external program.
+class FixtureNative
+{
+    static [int] RegFlushKey($Handle)
+    {
+        $Handle.Trace.Add('hive')
+        $Handle.Hives++
+        if ($Handle.Fault -eq "hive$($Handle.Hives)") { return 5 }
+        return 0
+    }
+}
+$setupNative = [FixtureNative]
+function Get-SetupDrive($Path)
+{
+    if ($Path -like '*\config\SYSTEM' -or $Path -eq $destination) { return 'X:' }
+    if ($Path -eq $controller) { return $controllerDrive }
+    if ($Path -eq $backup) { return $backupDrive }
+    throw "Unexpected staging path $Path."
+}
+function Get-SetupVolumeId($Drive)
+{
+    if ($failure -eq 'remap' -and $trace.Count) { return 'different' }
+    return "id-$Drive"
+}
+function Get-FixtureDrivers
+{
+    $trace.Add('drivers')
+    if ($failure -eq 'unreadable') { throw 'Cannot enumerate drivers.' }
+    if ($failure -eq 'fresh' -and -not $services.Service) { return }
+    $driver = [pscustomobject]@{ ServiceName = 'qcachelab'; Status = $(if ($failure -eq 'fresh') { 'Stopped' } else { 'Running' }) }
+    $driver | Add-Member ScriptMethod Dispose {}
+    return $driver
+}
+function FlushVolume($Letter)
+{
+    $trace.Add("fs$Letter")
+    if ($failure -eq "fs$Letter") { throw 'Staging volume flush failed.' }
+    if ($services.Handle.Hives -eq 2 -and $failure -eq 'rollbackFS') { throw 'Rollback volume flush failed.' }
+    if ($services.Handle.Hives -eq 1 -and $afterActivation) { & $afterActivation }
+}
+function Invoke-FixtureController($Command, $Drive, $Option)
+{
+    $script:LASTEXITCODE = 0
+    $phase = $services.Handle.Hives
+    if ($Command -eq 'cache-status' -and $Option -eq '--json')
+    {
+        $trace.Add("query$Drive")
+        if ($failure -in 'fresh', 'ambiguous', 'unreadable') { $script:LASTEXITCODE = 4; return }
+        if ($failure -eq 'query') { $script:LASTEXITCODE = 1; return }
+        $state = @{ Instance = 1; Flushes = $services.Handle.Flushes; LastError = 0; UnsafeDefer = $true
+            Faulted = $false; Removed = $false; Suspended = $false }
+        if ($failure -eq 'missing') { $state.Remove('Flushes') }
+        if ($failure -eq 'faulted') { $state.Faulted = $true }
+        if ($failure -eq 'reattach' -and $state.Flushes) { $state.Instance = 2 }
+        if ($failure -eq 'changed' -and $phase) { $state.Instance = 2 }
+        return ($state | ConvertTo-Json)
+    }
+    if ($Command -ne 'flush' -or $Option) { throw 'Unexpected controller command.' }
+    $trace.Add("flush$Drive")
+    if ($failure -eq "flush$phase" -or ($failure -eq 'both' -and $phase -gt 0))
+    {
+        $script:LASTEXITCODE = 4
+        return
+    }
+    if ($failure -ne 'unchanged') { $services.Handle.Flushes++ }
+    return 'flushed'
+}
 
 # Retain the actual failure handler. Return its process exit code to the test.
 $installer = (Get-Content "$PSScriptRoot/../packaging/Install-Driver.ps1" -Raw) -replace "`r`n", "`n"
-$start = $installer.IndexOf('function Get-QueueCacheClassFilters')
+$start = $installer.IndexOf('function Assert-FilterStopped')
 $end = $installer.IndexOf('$activating = $false')
-. ([scriptblock]::Create($installer.Substring($start, $end - $start)))
-$start = $installer.IndexOf('    # Do not activate from a stale snapshot.')
+$helpers = $installer.Substring($start, $end - $start).Replace('[System.ServiceProcess.ServiceController]::GetDevices()', 'Get-FixtureDrivers')
+Assert-That ($helpers -notmatch '::GetDevices') 'Isolate driver enumeration before running the fixture.'
+. ([scriptblock]::Create($helpers))
+$start = $installer.IndexOf('    # Persist all staging volumes')
 $end = $installer.LastIndexOf("`nfinally`n")
-$body = $installer.Substring($start, $end - $start).Replace('$env:SystemDrive.Substring(0, 1)', "'X'") -replace '\bexit (\d+)', 'return $1'
+$body = $installer.Substring($start, $end - $start) -replace '\bexit (\d+)', 'return $1'
 Assert-That ($body -notmatch '::LocalMachine|\bexit\b') 'Isolate setup before running the fixture.'
 $activation = [scriptblock]::Create('try {' + $body)
-function Invoke-Activation([int]$Expected, [scriptblock]$AfterActivation)
+function Invoke-Activation([int]$Expected, [scriptblock]$AfterActivation, [string]$Failure,
+    [string]$ControllerDrive = 'X:', [string]$BackupDrive = 'X:')
 {
+    $script:trace = [Collections.Generic.List[string]]::new()
+    $services.Handle = @{ Trace = $trace; Hives = 0; Fault = $failure; Flushes = 0 }
+    $controller = 'Invoke-FixtureController'
+    $backup = 'fixture.json'
+    $registration = 'snapshot'
+    $destination = 'fixture.sys'
+    $controllerHash = 'controller'
+    $hash = 'image'
+    function Get-FileHash($LiteralPath)
+    {
+        if ($LiteralPath -eq $controller) { $value = $controllerHash }
+        elseif ($LiteralPath -eq $destination) { $value = $hash }
+        else { throw 'Unexpected hash request.' }
+        if ($failure -eq $value) { $value = 'bad' }
+        return @{ Hash = $value }
+    }
+    function Get-Content($LiteralPath, [switch]$Raw, $Encoding)
+    {
+        if ($LiteralPath -ne $backup -or -not $Raw) { throw 'Unexpected backup request.' }
+        if ($failure -eq 'backup') { return 'truncated' }
+        return $registration
+    }
     $activating = $false
     $relative = 'System32\drivers\QueueCache-1.0.sys'
     $volumeFilters = Get-ClassFilters $controlSet
     $previousService = Get-FilterService $controlSet
     $result = @(& $activation)
-    Assert-That ($result[-1] -eq $Expected) "Expected $Expected from setup. Got $result"
+    Assert-That ($result[-1] -eq $Expected) "Expected $Expected from setup ($failure). Got $result"
+    if ($Expected -eq 5) { Assert-That (-not ($result -match 'Verified the previous')) 'Reported unverified rollback.' }
 }
+function Assert-Trace($Expected)
+{
+    Assert-That (($trace -join ' ') -ceq $Expected) "Expected '$Expected', got '$trace'."
+}
+
+# R17. Only the no-filter result with an independently stopped driver skips
+# QueueCache. Each loaded volume needs a completed flush after the filesystem.
+Reset-Fixture
+Invoke-Activation 3010 -Failure fresh
+Assert-Trace 'fsX queryX: drivers activate hive fsX queryX: drivers'
+$systemFlush = 'fsX queryX: flushX: queryX:'
+Invoke-Activation 3010 -ControllerDrive 'Y:' -BackupDrive 'Z:'
+Assert-Trace "fsY queryY: flushY: queryY: fsZ queryZ: flushZ: queryZ: $systemFlush activate hive $systemFlush"
+foreach ($case in 'fsX', 'fsY', 'fsZ', 'query', 'ambiguous', 'unreadable', 'missing', 'faulted', 'flush0', 'unchanged',
+    'reattach', 'remap', 'controller', 'backup', 'image')
+{
+    Reset-Fixture
+    Invoke-Activation 41 -Failure $case -ControllerDrive 'Y:' -BackupDrive 'Z:'
+    Assert-That ($trace -notcontains 'activate' -and -not $classKey.Changes -and -not $services.Service) "Activated after staging failure $case."
+}
+Reset-Fixture
+Invoke-Activation 41 -Failure hive1
+Assert-Trace "$systemFlush activate hive hive $systemFlush"
+Invoke-Activation 41 -Failure flush1
+Assert-Trace "$systemFlush activate hive fsX queryX: flushX: hive $systemFlush"
+Invoke-Activation 5 -Failure both
+Assert-Trace "$systemFlush activate hive fsX queryX: flushX: hive fsX queryX: flushX:"
+Invoke-Activation 5 { throw 'Volume flush failed' } -Failure hive2
+Assert-Trace "$systemFlush activate hive fsX hive"
+Invoke-Activation 5 { throw 'Volume flush failed' } -Failure rollbackFS
+Assert-Trace "$systemFlush activate hive fsX hive fsX"
+Invoke-Activation 5 -Failure changed
+Assert-Trace "$systemFlush activate hive fsX queryX: hive fsX queryX:"
 
 $similarName = 'qcache' + [char]0x00ad + 'lab'
 Assert-FilterList (Get-QueueCacheClassFilters @('QCACHELAB', $similarName)) @($similarName, 'qcachelab')

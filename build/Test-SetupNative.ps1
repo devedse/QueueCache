@@ -17,11 +17,11 @@ if ($ast.FindAll({ param($node) $node -is [Management.Automation.Language.Comman
 }
 $definitions = @($ast.FindAll({ param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('New-SetupNative', 'TestSigningActive', 'FlushVolume',
-                'Get-WindowsPlatform', 'Get-PlatformRefusal', 'Get-SignatureFacts', 'Get-SignatureRefusal')
+                'Get-SetupDrive', 'Get-SetupVolumeId', 'Get-WindowsPlatform', 'Get-PlatformRefusal', 'Get-SignatureFacts', 'Get-SignatureRefusal')
         }, $false))
-if ($definitions.Count -ne 7)
+if ($definitions.Count -ne 9)
 {
-    throw 'Expected the installer''s native declarations, test-signing check, volume flush, platform check and signature checks.'
+    throw 'Expected the installer''s native declarations, test-signing check, volume identity and flush, platform check and signature checks.'
 }
 foreach ($definition in $definitions)
 {
@@ -60,6 +60,13 @@ if ($facts.Status -cne 'Valid' -or -not $facts.ChainBuilt -or @($facts.Chain).Co
     (Get-SignatureRefusal 'dotnet' $facts) -notlike "dotnet is signed by *not with Microsoft's Windows hardware driver signature*")
 {
     throw "Unexpected signature facts for $($signed): $($facts | ConvertTo-Json -Compress)"
+}
+
+# R17: resolve a file on the system drive without opening or flushing a volume.
+$drive = Get-SetupDrive "$env:windir\System32\config\SYSTEM"
+if ($drive -ne $env:SystemDrive -or -not (Get-SetupVolumeId $drive))
+{
+    throw 'Cannot identify the SYSTEM hive volume.'
 }
 
 # A letter without a volume: the Unicode path must reach CreateFileW and its Windows error the exception.
