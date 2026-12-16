@@ -729,7 +729,10 @@ runs the workflow by hand on master with *signed_release*, the signed job turns 
 set and master's applications into a production package and publishes it as the Stable
 release, provided the driver sources did not change since the submission
 ([trust path](#setup-checks-the-platform-and-has-a-production-trust-path),
-[signed-drivers/README.md](../signed-drivers/README.md)). The first returned package, for
+[signed-drivers/README.md](../signed-drivers/README.md)). If driver inputs changed,
+**Verify signed driver compatibility** blocks assembly and lists the changed paths and
+replacement CAB in the run summary. The assembler repeats the same source check.
+The first returned package, for
 0.4.949.1 (16 December 2026), was built from the last stage 1 commit `818b883`: it lacks the
 R3a, R4a, R6a, R12a, R16 and R11b driver changes and the R12a variant marker the
 packaging checks now require, so it is kept out of `signed-drivers/`. The second, for

@@ -193,6 +193,13 @@ jobs:
         with:
           # The assembler compares the driver sources with the commit the signed drivers were built from.
           fetch-depth: 0
+      - name: Verify signed driver compatibility
+        id: compatibility
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.generate_version_number.outputs.version }}
+        run: ./build/Build-SignedRelease.ps1 -CheckCompatibilityFor $env:VERSION
       - uses: actions/download-artifact@v4
         with:
           name: QueueCache-x64-Release-${{ needs.generate_version_number.outputs.version }}-unsigned
@@ -201,7 +208,7 @@ jobs:
         id: assemble
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
+          SUBMISSION_CAB: ${{ steps.compatibility.outputs.cab }}
         run: |
           $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $compiler)) {
@@ -210,7 +217,7 @@ jobs:
           }
           $package = @(Get-ChildItem application -Filter '*.zip')
           if ($package.Count -ne 1) { throw 'Expected the one Release package of this run' }
-          ./build/Build-SignedRelease.ps1 -ApplicationPackage $package[0].FullName -Compiler $compiler
+          ./build/Build-SignedRelease.ps1 -ApplicationPackage $package[0].FullName -SubmissionCab $env:SUBMISSION_CAB -Compiler $compiler
       - uses: actions/upload-artifact@v4
         with:
           name: QueueCache-production-${{ steps.assemble.outputs.version }}

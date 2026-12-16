@@ -438,13 +438,20 @@ try
     $workflow = Read-Text '.github/workflows/githubactionsbuilds.yml'
     $assembler = Read-Text 'build/Assemble-ProductionPackage.ps1'
     # CI builds a signed release only from drivers Microsoft already signed (signed-drivers/), on master, through
-    # build/Build-SignedRelease.ps1, which leaves every check to the assembler; it holds no secret but its own token.
+    # build/Build-SignedRelease.ps1, which repeats the compatibility check in the assembler; it holds no secret but its own token.
     $signedJob = $workflow.Substring((Get-IndexOf $workflow "`n  signed_release:"))
     $signedJob = $signedJob.Substring(0, (Get-IndexOf $signedJob "`n  release_signed:"))
     $releaser = Read-Text 'build/Build-SignedRelease.ps1'
-    Assert-That ($workflow -notmatch 'Assemble-ProductionPackage' -and @([regex]::Matches($workflow, 'Build-SignedRelease\.ps1 ')).Count -eq 1 -and
+    Assert-That ($workflow -notmatch 'Assemble-ProductionPackage' -and @([regex]::Matches($workflow, 'Build-SignedRelease\.ps1 ')).Count -eq 2 -and
         $signedJob -match '\./build/Build-SignedRelease\.ps1 ' -and $signedJob -match 'fetch-depth: 0' -and
         @([regex]::Matches($workflow, 'secrets\.')).Count -eq @([regex]::Matches($workflow, 'secrets\.GITHUB_TOKEN')).Count) 'CI assembles a production package only from committed signed drivers, with no secret but its own token'
+    $check = Get-IndexOf $signedJob '- name: Verify signed driver compatibility'
+    $download = Get-IndexOf $signedJob 'actions/download-artifact@v4'
+    $assembly = Get-IndexOf $signedJob './build/Build-SignedRelease.ps1 -ApplicationPackage'
+    Assert-That ((Get-IndexOf $signedJob 'fetch-depth: 0') -lt $check -and $check -lt $download -and $download -lt $assembly -and
+        $signedJob.Substring($check, $download - $check) -match 'Build-SignedRelease\.ps1 -CheckCompatibilityFor \$env:VERSION' -and
+        $signedJob -match 'steps\.compatibility\.outputs\.cab' -and $signedJob -match '-SubmissionCab \$env:SUBMISSION_CAB' -and
+        $signedJob -notmatch 'continue-on-error') 'Compatibility must block assembly before application download and pass the checked CAB forward'
     # Only a maintainer starts it (workflow_dispatch with signed_release, on master); no push builds or publishes one.
     $guard = Get-IndexOf $signedJob "if: github.ref != 'refs/heads/master'"
     Assert-That ($signedJob -match "`n    if: github\.event_name == 'workflow_dispatch' && inputs\.signed_release`n" -and $signedJob -notmatch "'push'" -and
@@ -483,16 +490,18 @@ try
             throw ($errors | Out-String)
         }
         $definitions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @(
-                        'Read-SubmissionManifest', 'Assert-SubmittedFiles', 'Assert-ReturnedDrivers', 'Assert-ApplicationPackage',
+                        'Assert-SubmittedFiles', 'Assert-ReturnedDrivers', 'Assert-ApplicationPackage',
                         'Assert-DriverSources', 'New-ProductionMetadata', 'New-ProductionStage', 'Get-FileRecords') }, $false))
-        if ($definitions.Count -ne 8)
+        if ($definitions.Count -ne 7)
         {
-            throw 'Expected the assembler''s eight checks and steps.'
+            throw 'Expected the assembler''s seven checks and steps.'
         }
         foreach ($definition in $definitions)
         {
             . ([scriptblock]::Create($definition.Extent.Text))
         }
+
+        . "$PSScriptRoot/DriverCompatibility.ps1"
 
         # A submission as CI makes it: eight files, a CAB and its manifest.
         $submitted = Join-Path $scratch 'submitted'
@@ -690,8 +699,65 @@ try
         Assert-DriverSources $repo $signedCommit $signedCommit
         Assert-DriverSources $repo $signedCommit $appOnly
         Assert-DriverSources $repo $signedCommit $labOnly
+        # Run the actual workflow entry point in the fixture checkout. Only the GitHub CLI is simulated.
+        function Test-CompatibilityStep([string]$ExpectedFailure)
+        {
+            $fixtureCab = $cab
+            function gh
+            {
+                if ($args[0] -eq 'release' -and $args[1] -eq 'list') { return '0.4.1.1-beta' }
+                if ($args[0] -ne 'release' -or $args[1] -ne 'download') { throw 'Unexpected gh command' }
+                $destination = $args[[array]::IndexOf($args, '-D') + 1]
+                Copy-Item -LiteralPath $fixtureCab, ([IO.Path]::ChangeExtension($fixtureCab, '.json')) -Destination $destination
+            }
+            $output = Join-Path $scratch 'compatibility-output'
+            $summary = Join-Path $scratch 'compatibility-summary'
+            $log = Join-Path $scratch 'compatibility-log'
+            Remove-Item -LiteralPath $output, $summary, $log -Force -ErrorAction SilentlyContinue
+            $oldOutput, $oldSummary, $oldActions = $env:GITHUB_OUTPUT, $env:GITHUB_STEP_SUMMARY, $env:GITHUB_ACTIONS
+            try
+            {
+                $env:GITHUB_OUTPUT = $output
+                $env:GITHUB_STEP_SUMMARY = $summary
+                $env:GITHUB_ACTIONS = 'true'
+                $runCheck = { & "$repo/build/Build-SignedRelease.ps1" -CheckCompatibilityFor '0.4.2.1' -Repository 'fixture/repo' 6> $log }
+                if ($ExpectedFailure)
+                {
+                    Assert-Rejected $runCheck $ExpectedFailure 'The dedicated compatibility step'
+                    Assert-That (-not (Test-Path $output)) 'A failed check must not pass a CAB to assembly'
+                }
+                else
+                {
+                    & $runCheck
+                    $checkedCab = (Get-Content -LiteralPath $output -Raw).Trim() -replace '^cab=', ''
+                    Assert-That ((Read-SubmissionManifest $checkedCab).commit -ceq $signedCommit) 'Assembly receives the checked submission and manifest'
+                }
+                return Get-Content -LiteralPath $summary -Raw
+            }
+            finally
+            {
+                $env:GITHUB_OUTPUT, $env:GITHUB_STEP_SUMMARY, $env:GITHUB_ACTIONS = $oldOutput, $oldSummary, $oldActions
+            }
+        }
+        Copy-Item "$root/build/Build-SignedRelease.ps1", "$root/build/DriverCompatibility.ps1" -Destination "$repo/build"
+        New-Item -ItemType File -Path "$repo/signed-drivers/0.4.1.1/Signed.zip" -Force | Out-Null
+        Set-Manifest @{ commit = $signedCommit }
+        $report = Test-CompatibilityStep
+        Assert-That ($report -match 'Signed driver sources match' -and $report.Contains($labOnly)) 'Application and Lab-only changes still allow signing reuse'
         $driverChange = Set-RepoFile 'driver/shared/buildvariant.h' 'changed'
         Assert-Rejected { Assert-DriverSources $repo $signedCommit $driverChange } '*driver sources changed after*driver/shared/buildvariant.h*' 'A driver source changed since the signing'
+        $null = Set-RepoFile 'driver/ramdisk/device.cpp' 'changed'
+        $report = Test-CompatibilityStep 'Stable release blocked*driver/ramdisk/device.cpp*driver/shared/buildvariant.h*'
+        $annotation = Get-Content -LiteralPath (Join-Path $scratch 'compatibility-log') -Raw
+        Assert-That ($annotation.Contains('::error title=Signed drivers are outdated::Stable release blocked.') -and
+            $report.Contains('Signed drivers are outdated') -and $report.Contains('driver/shared/buildvariant.h') -and
+            $report.Contains('driver/ramdisk/device.cpp') -and -not $report.Contains('src/app.cs') -and
+            $report.Contains('QueueCache-attestation-0.4.2.1-unsigned') -and $report.Contains('QueueCache-0.4.2.1-x64-attestation-unsigned.cab') -and
+            $report.Contains('signed-drivers/0.4.2.1/')) 'Outdated drivers produce a visible error, changed files, artifact, CAB and replacement folder'
+        Set-Manifest @{ commit = 'e' * 40 }
+        $report = Test-CompatibilityStep '*which this checkout does not have*'
+        Assert-That ($report.Contains('could not be verified') -and -not $report.Contains('outdated')) 'Missing history blocks release without claiming a source change'
+        Set-Manifest
         Invoke-TestGit reset -q --hard $labOnly
         $toolchain = Set-RepoFile 'build/packages.config' 'newer toolchain'
         Assert-Rejected { Assert-DriverSources $repo $signedCommit $toolchain } '*driver sources changed after*build/packages.config*' 'A changed driver toolchain'

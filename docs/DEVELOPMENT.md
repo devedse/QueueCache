@@ -534,9 +534,15 @@ only look up catalog member tags and compare image identity.
    only the usual beta release.
 5. **Release it.** Run the workflow by hand on master with *signed_release* ticked (again
    later to release newer master commits with the same drivers); the run makes no beta
-   release. Its job `signed_release` runs `build/Build-SignedRelease.ps1`, which takes the
-   newest set, finds its submission (release asset, else Actions artifact) and the run's
-   Release package, and runs `build/Assemble-ProductionPackage.ps1`. By hand, on Windows with
+   release. In `signed_release`, **Verify signed driver compatibility** runs
+   `build/Build-SignedRelease.ps1 -CheckCompatibilityFor <version>` before downloading the
+   application package. It finds the newest signed set's original CAB and manifest in the
+   release assets or Actions artifacts. Both this step and the final assembler use
+   `build/DriverCompatibility.ps1` to validate the manifest and compare driver inputs.
+   A mismatch fails the step with an error annotation. The run summary lists changed
+   files and identifies the new CAB in this run's unsigned attestation artifact.
+   On success, the build passes the checked submission and the Release application
+   package to `build/Assemble-ProductionPackage.ps1`. By hand, on Windows with
    PowerShell 7, Inno Setup 6, the GitHub CLI and a clean full-history checkout of the
    application package's commit (the installer scripts come from it):
 

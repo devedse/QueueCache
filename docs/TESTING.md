@@ -138,6 +138,10 @@ Run `pwsh -File build/Test-ProductionPackage.ps1` on Linux or Windows for R13/R1
 It checks platform refusals and setup ordering, PE identity against an independent
 digest, signed and padded images, modified inputs, synthetic submissions and
 returns, application provenance, license notices and missing build evidence.
+The signed-release check runs in a temporary Git repository with a simulated GitHub CLI.
+Application-only changes must pass the original CAB to assembly. Changed driver sources
+must fail with an Actions error, the changed paths and the replacement CAB in the summary.
+Missing history must fail separately without claiming a source change.
 With a simulated controller it requires four separate trust results per driver
 and rejects a failure or wrong publisher on any one, even when the certificate
 table and digest bytes are present. Check malformed replies, mismatched paths,

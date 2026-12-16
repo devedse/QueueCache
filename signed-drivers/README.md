@@ -24,8 +24,18 @@ signed-drivers/
    **publishes it at once** as the latest release, so the updater's Stable channel offers it right away. The run
    makes no beta release.
 
-Run it again whenever master has application changes worth releasing; it reuses the newest set until you add
-another.
+You can reuse the newest signed set for application changes while the driver sources still match.
+
+## If the workflow says “Signed drivers are outdated”
+
+**Verify signed driver compatibility** stops the Stable release before assembly. Open the run summary
+to see which driver inputs changed and the exact artifact and CAB names. This manual run already
+built the replacement CAB. Download the `QueueCache-attestation-<version>-unsigned` artifact from
+the same run and follow steps 2–4 above with the CAB inside it. The version folder must match
+the build that produced the CAB.
+
+If the comparison itself failed, check the submission download and Git history in the step log
+before requesting another signing.
 
 ## What the signed build checks
 

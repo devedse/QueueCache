@@ -1,21 +1,26 @@
 #Requires -Version 7
 # Builds the signed Stable release: the newest Microsoft-signed driver set committed under signed-drivers/ (the zip
 # Partner Center returned, unchanged, in a folder named after the drivers' version), this build's applications and
-# the submission CI made for those drivers. It only finds those inputs; every check is
-# build/Assemble-ProductionPackage.ps1's, including that the driver sources did not change since the submission.
+# the submission CI made for those drivers. CI first checks driver compatibility and passes the downloaded CAB
+# to the build step. The assembler independently checks the CAB and driver sources again before packaging.
 # It holds no key and signs, submits and publishes nothing. CI runs it on master (.github/workflows), and it runs
 # the same way by hand on Windows with PowerShell 7, Inno Setup 6, the GitHub CLI and a clean full-history checkout.
 # Writes the run folder of the assembler; with GITHUB_OUTPUT set, also its outputs for the release job.
 [CmdletBinding()]
 param(
     # This build's unsigned Release package (artifact QueueCache-x64-Release-<version>-unsigned): ZIP or folder.
-    [Parameter(Mandatory)][string]$ApplicationPackage,
-    [string]$Compiler,
+    [Parameter(Mandatory, ParameterSetName = 'Build')][string]$ApplicationPackage,
+    [Parameter(ParameterSetName = 'Build')][string]$Compiler,
+    [Parameter(ParameterSetName = 'Build')][ValidateNotNullOrEmpty()][string]$SubmissionCab,
+    # Compare HEAD with the signed submission and identify this run's replacement CAB if needed.
+    [Parameter(Mandatory, ParameterSetName = 'Check')]
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$CheckCompatibilityFor,
     # Where the submission is looked up (owner/name). The GitHub CLI reads its token from GH_TOKEN.
     [string]$Repository = $env:GITHUB_REPOSITORY
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+. "$PSScriptRoot/DriverCompatibility.ps1"
 
 # The newest set: signed-drivers/<four-part driver version>/ holding the one zip Partner Center returned (notes in
 # .md files beside it are allowed). Any other folder there is a mistake worth stopping for.
@@ -120,11 +125,88 @@ function Get-Submission([string]$Version, [string]$Repository, [string]$Destinat
     throw "Cannot find the submission $name of the signed drivers: no release asset and no unexpired Actions artifact. The CAB and its manifest are needed to prove the returned drivers are what CI built."
 }
 
-$set = Get-SignedDriverSet (Join-Path $root 'signed-drivers')
-Write-Host "Signed driver set: signed-drivers/$($set.Version)/$(Split-Path $set.Zip -Leaf)"
-$work = Join-Path $root "artifacts/signed-release/work-$([guid]::NewGuid().ToString('N'))"
+function Write-CompatibilityReport([string]$Title, [string[]]$Lines, [switch]$Failed)
+{
+    if ($env:GITHUB_STEP_SUMMARY)
+    {
+        @("## $Title", '') + $Lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+    }
+    if ($Failed -and $env:GITHUB_ACTIONS -eq 'true')
+    {
+        # Keep paths and external error details in the summary, outside the workflow command.
+        Write-Host "::error title=$($Title)::$($Lines[0])"
+    }
+}
+
 try
 {
+    $set = Get-SignedDriverSet (Join-Path $root 'signed-drivers')
+}
+catch
+{
+    if ($CheckCompatibilityFor)
+    {
+        Write-CompatibilityReport 'Signed driver set unavailable' @(
+            'Stable release blocked. Check the version folders and ZIP files in signed-drivers/.',
+            '', 'See signed-drivers/README.md for the required layout.'
+        ) -Failed
+    }
+    throw
+}
+Write-Host "Signed driver set: signed-drivers/$($set.Version)/$(Split-Path $set.Zip -Leaf)"
+$work = Join-Path $root "artifacts/signed-release/work-$([guid]::NewGuid().ToString('N'))"
+$keepSubmission = $false
+try
+{
+    if ($CheckCompatibilityFor)
+    {
+        try
+        {
+            $cab = Get-Submission $set.Version $Repository (Join-Path $work 'submission')
+            $manifest = Read-SubmissionManifest $cab
+            if ($manifest.version -cne $set.Version)
+            {
+                throw "Submission version $($manifest.version) differs from signed-drivers/$($set.Version)/."
+            }
+            $head = & git -C $root rev-parse HEAD
+            if ($LASTEXITCODE) { throw 'Cannot determine the application commit.' }
+            $changed = @(Get-DriverSourceChanges $root $manifest.commit $head)
+        }
+        catch
+        {
+            Write-CompatibilityReport 'Signed driver compatibility could not be verified' @(
+                "Stable release blocked. Could not compare signed drivers $($set.Version) with this build.",
+                '', 'See the Verify signed driver compatibility step for the submission or Git error.'
+            ) -Failed
+            throw
+        }
+        $comparison = "Signed drivers **$($set.Version)** ($($manifest.commit)) compared with **$CheckCompatibilityFor** ($head)."
+        if ($changed.Count)
+        {
+            $artifact = "QueueCache-attestation-$CheckCompatibilityFor-unsigned"
+            $replacement = "QueueCache-$CheckCompatibilityFor-x64-attestation-unsigned.cab"
+            $message = "Stable release blocked. Drivers $($set.Version) are outdated. Submit $replacement for Microsoft signing."
+            $lines = @($message, '', $comparison, '', '### Changed files', '')
+            $lines += @($changed | ForEach-Object { '    ' + $_ })
+            $lines += @('', '### How to release', '',
+                "1. Download **$artifact** from this run's artifacts.",
+                "2. Submit **$replacement** to Microsoft Partner Center.",
+                "3. Commit the returned ZIP unchanged in **signed-drivers/$CheckCompatibilityFor/** on master.",
+                '4. Run the workflow again on master with the signed Stable release option checked.')
+            Write-CompatibilityReport 'Signed drivers are outdated' $lines -Failed
+            throw "$message Changed files: $($changed -join ', ')."
+        }
+        Write-CompatibilityReport 'Signed driver sources match' @($comparison, '', 'No driver inputs changed. Package and signature checks follow.')
+        Write-Host "Driver sources for $($set.Version) match build $CheckCompatibilityFor."
+        if ($env:GITHUB_OUTPUT)
+        {
+            "cab=$cab" >> $env:GITHUB_OUTPUT
+            # Keep the verified CAB and manifest for the assembly step on this runner.
+            $keepSubmission = $true
+        }
+        return
+    }
+
     $drivers = Expand-SignedDriverSet $set.Zip (Join-Path $work 'returned')
     foreach ($name in 'qcachelab', 'qcramdisk')
     {
@@ -134,7 +216,7 @@ try
             throw "signed-drivers/$($set.Version)/ holds $name version $($info.FileVersion). Name the folder after the drivers' version."
         }
     }
-    $cab = Get-Submission $set.Version $Repository (Join-Path $work 'submission')
+    $cab = if ($SubmissionCab) { $SubmissionCab } else { Get-Submission $set.Version $Repository (Join-Path $work 'submission') }
     $before = @(Get-ChildItem -LiteralPath (Join-Path $root 'artifacts/production') -Directory -Filter 'QueueCache-*-production-*' -ErrorAction SilentlyContinue | ForEach-Object FullName)
     & "$PSScriptRoot/Assemble-ProductionPackage.ps1" -SubmissionCab $cab -SignedDrivers $drivers -ApplicationPackage $ApplicationPackage -Compiler $Compiler
     $runs = @(Get-ChildItem -LiteralPath (Join-Path $root 'artifacts/production') -Directory -Filter 'QueueCache-*-production-*' | Where-Object { $_.FullName -notin $before })
@@ -160,5 +242,5 @@ try
 }
 finally
 {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $keepSubmission) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
