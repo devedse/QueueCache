@@ -46,7 +46,7 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 231, "plan 231 adds standalone failed Disable recovery checks (R6a)");
+        Check(VerificationPlan.Version == 232, "plan 232 adds executing-worker reset checks");
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&
@@ -1852,7 +1852,7 @@ internal static class VerificationRunnerTests
                     Check((exit == 0) == success && state.RootElement.GetProperty("Status").GetString() == (success ? "COMPLETED" : "INCOMPLETE") &&
                         state.RootElement.GetProperty("Expected").GetInt32() == 1 &&
                         manifest.RootElement.GetProperty("ExpectedCases")[0].GetString() == RamResetPlan.CaseId,
-                        "ram-reset completes only with all five checks, a missing check or an unexercised reset path stops it: " + mode);
+                        "ram-reset completes only with all six checks, a missing check or an unexercised reset path stops it: " + mode);
                     Check(File.Exists(Path.Combine(directory, "restored.json")) && File.Exists(Path.Combine(directory, "FINISHED.txt")),
                         "ram-reset runs retain completion and independent restoration evidence");
                     OwnedProcess.EnsureStopped(directory);
@@ -2326,7 +2326,7 @@ internal static class VerificationRunnerTests
         {
             var complete = RamResetPlan.CheckNames.Select(name => new QueueCache.Operations.CheckResult(name, "PASS", "fixture")).ToArray();
             reply = mode == "ram-reset-incomplete" ? complete[..^1] : mode == "ram-reset-unexercised"
-                ? complete.Select(check => check.Name == RamResetPlan.CheckNames[2]
+                ? complete.Select(check => check.Name == RamResetPlan.CheckNames[3]
                     ? check with { Result = "FAIL", Detail = "fixture: no reset completed a queued write" } : check).ToArray()
                 : complete;
         }

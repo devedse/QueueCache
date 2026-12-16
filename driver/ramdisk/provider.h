@@ -42,6 +42,11 @@ struct DISK
     // disk out of the table, then runs this down: no user touches the disk after its release.
     EX_RUNDOWN_REF Users;
     volatile LONG Outstanding;  // Transfers queued to workers and not yet completed.
+#if QCACHE_LAB_CONTROLS
+    volatile LONG ResetProbe;
+    volatile LONG64 ResetDetached, ResetInterrupted;
+    ULONGLONG ProbeDeadline;
+#endif
     LONG InlineStreak, Probe;   // Adaptive inline/worker choice (racy hints only).
     volatile LONG64 ReadBytes, WriteBytes, Flushes, Trims, Errors, Transfers; // SCSI path only.
     volatile LONG64 ReadRequests, WriteRequests; // SCSI path only.
@@ -57,7 +62,7 @@ enum WORK_KIND : UCHAR { WorkRequest, WorkHelp, WorkAsyncHelp };
 struct WORK { LIST_ENTRY Link; WORK_KIND Kind; };
 // A transfer admitted by StartIo and completed by a worker thread, or by a bus reset while it still waits
 // in a worker queue (lives in the SRB extension).
-struct REQUEST { WORK Work; PSCSI_REQUEST_BLOCK Srb; DISK* Disk; PUCHAR Buffer; ULONGLONG Offset; ULONG Bytes; BOOLEAN Write; LONG64 Started; };
+struct REQUEST { WORK Work; PSCSI_REQUEST_BLOCK Srb; DISK* Disk; PUCHAR Buffer; ULONGLONG Offset; ULONG Bytes; LONG64 Started, Epoch; };
 struct WORKER
 {
     KSPIN_LOCK Lock;
@@ -80,6 +85,10 @@ struct ADAPTER
     ULONGLONG InjectedAllocationFailures, LastAllocationFailureSlabs;
 #endif
     BOOLEAN Stopped;
+    // Bus 0 only. Shared for one bounded mutation, exclusive for epoch changes.
+    EX_SPIN_LOCK MutationLock;
+    volatile LONG64 ResetEpoch; // Odd until the last overlapping reset leaves.
+    ULONG Resets;
     WORKER Workers[MaxWorkers];
     ULONG WorkerCount;
     volatile LONG NextWorker;
@@ -108,8 +117,19 @@ NTSTATUS StartupSession(GUID* epoch, ULONGLONG* transitions);
 // transfer.cpp: copies and worker threads.
 void StartWorkers(ADAPTER* adapter);
 void StopWorkers(ADAPTER* adapter);
-bool UseWorker(ADAPTER* adapter, DISK* disk, ULONG bytes, bool write);
-void QueueTransfer(ADAPTER* adapter, REQUEST* request);
+bool UseWorker(ADAPTER* adapter, DISK* disk, ULONG bytes);
+inline bool CurrentEpoch(ADAPTER* adapter, LONG64 epoch)
+{
+    return !(epoch & 1) && epoch == ReadNoFence64(&adapter->ResetEpoch);
+}
+inline void ResetStatus(PSCSI_REQUEST_BLOCK srb)
+{
+    srb->SrbStatus = SRB_STATUS_BUS_RESET;
+    srb->DataTransferLength = 0;
+}
+bool QueueTransfer(ADAPTER* adapter, REQUEST* request);
+enum class Mutation { Inline, Worker, Unmap };
+bool Mutate(ADAPTER* adapter, DISK* disk, LONG64 epoch, ULONGLONG offset, PUCHAR data, ULONG bytes, Mutation kind);
 void ResetTransfers(ADAPTER* adapter, ULONG pathId); // HwStorResetBus: IRQL <= DISPATCH_LEVEL, no StartIo lock.
 void CopySplit(ADAPTER* adapter, QC_RAM_STORE* store, ULONGLONG offset, PUCHAR buffer, ULONG bytes, bool write);
 QC_RAM_LARGE_COPY LargeCopy;

@@ -29,8 +29,32 @@ static void Busy(PSCSI_REQUEST_BLOCK srb) { srb->SrbStatus = SRB_STATUS_BUSY; sr
 
 enum class Outcome { Completed, Unsupported, Queued };
 
+// Admission and its accounting belong to the StartIo epoch, even if mapping
+// stalled. Neither this lock nor any queue lock spans a Storport callback.
+static bool Admit(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, LONG64 epoch, ULONG bytes, bool trim)
+{
+    const auto irql = ExAcquireSpinLockShared(&adapter->MutationLock);
+    if (!CurrentEpoch(adapter, epoch))
+    {
+        ExReleaseSpinLockShared(&adapter->MutationLock, irql);
+        ResetStatus(srb);
+        return false;
+    }
+    const auto admission = QcRamStoreBeginWrite(&disk->Store);
+    if (admission == QcRamAdmission::Admitted)
+    {
+        if (bytes || trim) QcRamStoreChanged(&disk->Store);
+        if (trim) InterlockedIncrement64(&disk->Trims);
+        else { InterlockedAdd64(&disk->WriteBytes, bytes); InterlockedIncrement64(&disk->WriteRequests); }
+    }
+    ExReleaseSpinLockShared(&adapter->MutationLock, irql);
+    if (admission == QcRamAdmission::ReadOnly) Sense(srb, 7, 0x27);
+    if (admission == QcRamAdmission::Frozen) Busy(srb);
+    return admission == QcRamAdmission::Admitted;
+}
+
 // READ/WRITE(10/16). Writes pass the store's gate shared with Direct access.
-static Outcome Transfer(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PUCHAR data, bool write, ULONGLONG lba, ULONGLONG blocks)
+static Outcome Transfer(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PUCHAR data, bool write, ULONGLONG lba, ULONGLONG blocks, LONG64 epoch)
 {
     auto& store = disk->Store;
     if (lba > MAXULONGLONG / store.SectorBytes || blocks > MAXULONG / store.SectorBytes) { Sense(srb, 5, 0x21); return Outcome::Completed; }
@@ -39,64 +63,56 @@ static Outcome Transfer(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, P
     const auto started = QcRamTimingStart(&store);
     if (write)
     {
-        const auto admission = QcRamStoreBeginWrite(&store);
-        if (admission == QcRamAdmission::ReadOnly) { Sense(srb, 7, 0x27); return Outcome::Completed; }
-        if (admission == QcRamAdmission::Frozen) { Busy(srb); return Outcome::Completed; }
-        if (bytes) QcRamStoreChanged(&store);
-        InterlockedAdd64(&disk->WriteBytes, bytes); InterlockedIncrement64(&disk->WriteRequests);
+        if (!Admit(adapter, disk, srb, epoch, bytes, false)) return Outcome::Completed;
+        srb->DataTransferLength = bytes;
+        bool copied;
+        if (bytes && UseWorker(adapter, disk, bytes))
+        {
+            auto request = static_cast<REQUEST*>(srb->SrbExtension);
+            request->Srb = srb; request->Disk = disk; request->Buffer = data; request->Offset = offset;
+            request->Bytes = bytes; request->Epoch = epoch; request->Started = started;
+            if (QueueTransfer(adapter, request)) return Outcome::Queued;
+            copied = false; // Lost the race to reset or teardown before publication.
+        }
+        else copied = Mutate(adapter, disk, epoch, offset, data, bytes, Mutation::Inline);
+        QcRamStoreEndWrite(&store);
+        if (!copied) { ResetStatus(srb); return Outcome::Completed; }
     }
-    else { InterlockedAdd64(&disk->ReadBytes, bytes); InterlockedIncrement64(&disk->ReadRequests); }
-    srb->DataTransferLength = bytes;
-    if (bytes && UseWorker(adapter, disk, bytes, write))
+    else
     {
-        // Return to the submitter at once; a worker on another processor copies and
-        // completes. The disk reference and the admitted write move with the request.
-        auto request = static_cast<REQUEST*>(srb->SrbExtension);
-        request->Srb = srb; request->Disk = disk; request->Buffer = data; request->Offset = offset;
-        request->Bytes = bytes; request->Write = write; request->Started = started;
-        QueueTransfer(adapter, request);
-        return Outcome::Queued;
+        InterlockedAdd64(&disk->ReadBytes, bytes); InterlockedIncrement64(&disk->ReadRequests);
+        srb->DataTransferLength = bytes;
+        if (adapter->WorkerCount > 1 && bytes >= 2 * SplitChunk) CopySplit(adapter, &store, offset, data, bytes, false);
+        else if (bytes) QcRamStoreCopy(&store, offset, data, bytes, false);
     }
-    if (bytes && !write && adapter->WorkerCount > 1 && bytes >= 2 * SplitChunk) CopySplit(adapter, &store, offset, data, bytes, false);
-    else if (bytes) QcRamStoreCopy(&store, offset, data, bytes, write);
-    if (write) QcRamStoreEndWrite(&store);
     QcRamTimingEnd(&store, write, started);
     return Outcome::Completed;
 }
 
-// UNMAP: validate every descriptor before changing any bytes.
-static void Unmap(DISK* disk, PSCSI_REQUEST_BLOCK srb, PUCHAR data, const UCHAR* cdb)
+// The advertised maximum is one UNMAP descriptor. Use the same values for
+// validation and zeroing, and fence each chunk just like a WRITE.
+static void Unmap(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PUCHAR data, LONG64 epoch)
 {
-    auto& store = disk->Store; const auto available = srb->DataTransferLength;
-    const auto admission = QcRamStoreBeginWrite(&store);
-    if (admission == QcRamAdmission::ReadOnly) { Sense(srb, 7, 0x27); return; }
-    if (admission == QcRamAdmission::Frozen) { Busy(srb); return; }
-    const auto length = static_cast<ULONG>(Big(cdb + 7, 2));
-    if (length < 8 || available < length || Big(data + 2, 2) % 16 || Big(data + 2, 2) > length - 8 || Big(data + 2, 2) > 16) Sense(srb, 5, 0x24);
-    else
+    auto& store = disk->Store;
+    const auto length = static_cast<ULONG>(Big(srb->Cdb + 7, 2));
+    if (length < 8 || srb->DataTransferLength < length) { Sense(srb, 5, 0x24); return; }
+    const auto descriptors = Big(data + 2, 2);
+    if (descriptors && (descriptors != 16 || length < 24)) { Sense(srb, 5, 0x24); return; }
+    const auto lba = descriptors ? Big(data + 8, 8) : 0;
+    const auto blocks = descriptors ? Big(data + 16, 4) : 0;
+    const auto sectors = store.Capacity / store.SectorBytes;
+    if (lba > sectors || blocks > sectors - lba || blocks > QcRamTransferBytes / store.SectorBytes)
     {
-        const auto descriptors = static_cast<ULONG>(Big(data + 2, 2)); bool valid = true;
-        const auto sectors = store.Capacity / store.SectorBytes;
-        for (ULONG i = 8; i < 8 + descriptors; i += 16)
-        {
-            const auto lba = Big(data + i, 8), blocks = Big(data + i + 8, 4);
-            if (lba > sectors || blocks > sectors - lba || blocks > QcRamTransferBytes / store.SectorBytes) valid = false;
-        }
-        if (!valid) Sense(srb, 5, 0x21);
-        else
-        {
-            for (ULONG i = 8; i < 8 + descriptors; i += 16)
-            {
-                auto offset = Big(data + i, 8) * store.SectorBytes, bytes = Big(data + i + 8, 4) * store.SectorBytes;
-                while (bytes) { auto part = static_cast<ULONG>(min(bytes, static_cast<ULONGLONG>(QcRamTransferBytes))); QcRamStoreCopy(&store, offset, nullptr, part, true, true); offset += part; bytes -= part; }
-            }
-            InterlockedIncrement64(&disk->Trims); QcRamStoreChanged(&store); srb->DataTransferLength = length;
-        }
+        Sense(srb, 5, 0x21); return;
     }
+    const auto bytes = static_cast<ULONG>(blocks * store.SectorBytes);
+    if (!Admit(adapter, disk, srb, epoch, bytes, true)) return;
+    if (Mutate(adapter, disk, epoch, lba * store.SectorBytes, nullptr, bytes, Mutation::Unmap)) srb->DataTransferLength = length;
+    else ResetStatus(srb);
     QcRamStoreEndWrite(&store);
 }
 
-static Outcome Execute(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PUCHAR data)
+static Outcome Execute(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PUCHAR data, LONG64 epoch)
 {
     const auto& store = disk->Store; auto cdb = srb->Cdb; const auto available = srb->DataTransferLength;
     const auto opcode = cdb[0];
@@ -105,7 +121,7 @@ static Outcome Execute(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PU
     else if (opcode == 0x28 || opcode == 0x2A || opcode == 0x88 || opcode == 0x8A)
     {
         const bool write = opcode == 0x2A || opcode == 0x8A, large = opcode == 0x88 || opcode == 0x8A;
-        return Transfer(adapter, disk, srb, data, write, Big(cdb + 2, large ? 8 : 4), Big(cdb + (large ? 10 : 7), large ? 4 : 2));
+        return Transfer(adapter, disk, srb, data, write, Big(cdb + 2, large ? 8 : 4), Big(cdb + (large ? 10 : 7), large ? 4 : 2), epoch);
     }
     else if (opcode == 0x12)
     {
@@ -154,7 +170,7 @@ static Outcome Execute(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PU
         const auto returned = min(length, min(available, static_cast<ULONG>(ten ? Big(cdb + 7, 2) : cdb[4])));
         if (returned) RtlCopyMemory(data, response, returned); srb->DataTransferLength = returned;
     }
-    else if (opcode == 0x42) Unmap(disk, srb, data, cdb);
+    else if (opcode == 0x42) Unmap(adapter, disk, srb, data, epoch);
     else if (opcode == 0xA0) // REPORT LUNS; only explicitly published devices.
     {
         UCHAR response[8 + QcRamMaxDisks * 8]{}; ULONG count = 0;
@@ -172,6 +188,8 @@ static Outcome Execute(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PU
 BOOLEAN StartIo(PVOID extension, PSCSI_REQUEST_BLOCK srb)
 {
     auto adapter = static_cast<ADAPTER*>(extension);
+    // First shared observation, before disk lookup or StorPortGetSystemAddress.
+    const auto epoch = ReadNoFence64(&adapter->ResetEpoch);
     auto disk = srb->PathId == 0 && srb->TargetId == 0 ? ReferenceDisk(adapter, srb->Lun, true) : nullptr;
     srb->ScsiStatus = SCSISTAT_GOOD; srb->SrbStatus = SRB_STATUS_SUCCESS;
     if (!disk) { srb->SrbStatus = SRB_STATUS_NO_DEVICE; srb->DataTransferLength = 0; }
@@ -186,7 +204,7 @@ BOOLEAN StartIo(PVOID extension, PSCSI_REQUEST_BLOCK srb)
         if (srb->DataTransferLength && StorPortGetSystemAddress(adapter, srb, &mapped) != STOR_STATUS_SUCCESS) Sense(srb, 4, 0x44);
         else
         {
-            const auto outcome = Execute(adapter, disk, srb, static_cast<PUCHAR>(mapped));
+            const auto outcome = Execute(adapter, disk, srb, static_cast<PUCHAR>(mapped), epoch);
             if (outcome == Outcome::Queued) return TRUE; // A worker completes it; do not touch the SRB.
             // Windows probes optional opcodes, VPD and mode pages on every new disk; those
             // illegal-request replies are not storage errors.

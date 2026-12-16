@@ -22,61 +22,120 @@ struct SPLIT
 // worker when the submitter keeps others in flight; a run of writes that each found nothing
 // outstanding means queue depth 1, so copy inline and probe a worker periodically.
 static constexpr LONG InlineAfter = 16, ProbeEvery = 64;
-bool UseWorker(ADAPTER* adapter, DISK* disk, ULONG bytes, bool write)
+bool UseWorker(ADAPTER* adapter, DISK* disk, ULONG bytes)
 {
     // Reads copy fastest split (CopySplit); queued writes gain more from returning at once.
-    if (!adapter->WorkerCount || !write || bytes < WorkerMinBytes) return false;
+    if (!adapter->WorkerCount || bytes < WorkerMinBytes) return false;
     if (ReadNoFence(&disk->Outstanding) > 0) { disk->InlineStreak = 0; return true; }
     if (disk->InlineStreak < InlineAfter) { ++disk->InlineStreak; return true; }
     return ++disk->Probe % ProbeEvery == 0;
 }
-static void Post(WORKER* worker, WORK* work)
+static bool Post(WORKER* worker, WORK* work)
 {
     KIRQL irql; KeAcquireSpinLock(&worker->Lock, &irql);
+    if (work->Kind == WorkRequest)
+    {
+        auto request = CONTAINING_RECORD(work, REQUEST, Work);
+        // Reset closes the epoch before taking this same lock. Either its scan can
+        // see the insertion, a worker owns it, or StartIo keeps ownership here.
+        if (worker->Adapter->Closing || !CurrentEpoch(worker->Adapter, request->Epoch))
+        {
+            KeReleaseSpinLock(&worker->Lock, irql);
+            return false;
+        }
+        InterlockedIncrement(&request->Disk->Outstanding);
+    }
     InsertTailList(&worker->Queue, &work->Link);
     const bool wake = worker->Sleeping; worker->Sleeping = FALSE;
     KeReleaseSpinLock(&worker->Lock, irql);
     if (wake) KeSetEvent(&worker->Work, IO_NO_INCREMENT, FALSE);
+    return true; // The SRB extension may already be gone.
 }
-void QueueTransfer(ADAPTER* adapter, REQUEST* request)
+bool QueueTransfer(ADAPTER* adapter, REQUEST* request)
 {
     const auto count = adapter->WorkerCount;
+    if (!count) return false;
     auto index = static_cast<ULONG>(InterlockedIncrement(&adapter->NextWorker)) % count;
     if (count > 1 && adapter->Workers[index].Processor == KeGetCurrentProcessorNumberEx(nullptr)) index = (index + 1) % count;
-    InterlockedIncrement(&request->Disk->Outstanding);
     request->Work.Kind = WorkRequest;
-    Post(&adapter->Workers[index], &request->Work);
+    return Post(&adapter->Workers[index], &request->Work);
 }
-static void Finish(ADAPTER* adapter, REQUEST* request)
+
+#if QCACHE_LAB_CONTROLS
+// Only a dequeued worker can pause, between chunks with no locks held. A lost
+// controller cannot hold up removal indefinitely or delay worker shutdown.
+static void PauseWorker(ADAPTER* adapter, DISK* disk, LONG expected, LONG held)
 {
-    auto disk = request->Disk;
-    QcRamStoreCopy(&disk->Store, request->Offset, request->Buffer, request->Bytes, request->Write);
-    if (request->Write) QcRamStoreEndWrite(&disk->Store);
-    QcRamTimingEnd(&disk->Store, request->Write, request->Started);
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    if (InterlockedCompareExchange(&disk->ResetProbe, held, expected) != expected) return;
+    LARGE_INTEGER delay{}; delay.QuadPart = -10000; // 1 ms
+    while (disk->ResetProbe == held && !adapter->Closing && KeQueryInterruptTime() < disk->ProbeDeadline)
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    InterlockedCompareExchange(&disk->ResetProbe, ProbeExpired, held);
+}
+#endif
+
+// Only mapped, resident bytes under this lock. Concurrent writers share it.
+// An exclusive epoch change therefore observes every old chunk finished, and
+// no later chunk of that request can start. Do not recheck after the last copy.
+static constexpr ULONG MutationChunk = 16 * 1024;
+bool Mutate(ADAPTER* adapter, DISK* disk, LONG64 epoch, ULONGLONG offset, PUCHAR data, ULONG bytes, Mutation kind)
+{
+    while (bytes)
+    {
+        const auto part = min(bytes, MutationChunk);
+        const auto irql = ExAcquireSpinLockShared(&adapter->MutationLock);
+        const bool current = CurrentEpoch(adapter, epoch);
+        if (current) QcRamStoreCopy(&disk->Store, offset, data, part, true, kind == Mutation::Unmap);
+        ExReleaseSpinLockShared(&adapter->MutationLock, irql);
+        if (!current) return false;
+#if QCACHE_LAB_CONTROLS
+        if (kind == Mutation::Worker && offset == (1ULL << 20) && bytes == WorkerMinBytes && disk->ResetProbe == ProbeArmed)
+            PauseWorker(adapter, disk, ProbeArmed, ProbeHeld);
+#endif
+        offset += part; bytes -= part;
+        if (data) data += part;
+    }
+    return true;
+}
+
+// The queue lock transfers sole ownership to either WorkerMain or ResetTransfers.
+// Only the owner ends admission, releases the reference and returns the SRB.
+static void Finish(ADAPTER* adapter, REQUEST* request, bool detached = false)
+{
+    auto disk = request->Disk; auto srb = request->Srb;
+    if (detached || !Mutate(adapter, disk, request->Epoch, request->Offset, request->Buffer, request->Bytes, Mutation::Worker))
+    {
+#if QCACHE_LAB_CONTROLS
+        if (detached) InterlockedIncrement64(&disk->ResetDetached);
+        else
+        {
+            InterlockedIncrement64(&disk->ResetInterrupted);
+            // Inspect the bytes before RequestComplete allows a fresh class retry.
+            if (disk->ResetProbe == ProbeResume) PauseWorker(adapter, disk, ProbeResume, ProbeInspect);
+        }
+#endif
+        ResetStatus(srb);
+    }
+    else QcRamTimingEnd(&disk->Store, true, request->Started);
+    QcRamStoreEndWrite(&disk->Store);
     InterlockedDecrement(&disk->Outstanding);
     DereferenceDisk(disk);
     KIRQL irql; KeRaiseIrql(DISPATCH_LEVEL, &irql);
-    StorPortNotification(RequestComplete, adapter, request->Srb);
+    StorPortNotification(RequestComplete, adapter, srb);
     KeLowerIrql(irql);
 }
-// Storport bus reset (HwStorResetBus). For this virtual miniport Storport holds no StartIo lock and
-// the caller may be below DISPATCH_LEVEL: IOCTL_STORAGE_RESET_BUS runs it at PASSIVE_LEVEL on the
-// requesting thread (a Driver Verifier bugcheck on 0.4.947.1). Storport has paused its queues, but a
-// StartIo already running on another processor (any IRQL <= DISPATCH_LEVEL, no Storport lock) may still
-// admit, queue or split a transfer. A SCSI transfer still waiting in a worker queue is completed here
-// with SRB_STATUS_BUS_RESET, which the class driver retries. Taking a request off its queue under the
-// worker's lock is the only way to own it, for a worker (WorkerMain) as for this reset: each request is
-// completed exactly once, by one of them, and its queue link (in the SRB extension) is gone before
-// Storport owns the SRB again. StartIo fills a request before posting it under the same lock, and does
-// not touch it after posting; one posted behind this scan is processed by its worker. A request a worker
-// already took is being copied and completes normally: the copy waits for nothing, while a reset must not
-// wait at DISPATCH_LEVEL for a worker that copies at PASSIVE_LEVEL, possibly on this processor. Help
-// requests (CopySplit, asynchronous Direct reads) are not Storport requests and stay queued. Raised to
-// DISPATCH_LEVEL throughout: the queue locks are taken at DPC level, and Finish also completes there.
+
+// IOCTL_STORAGE_RESET_BUS can arrive at PASSIVE_LEVEL. Never hold the mutation
+// lock across a queue lock, a completion, or a wait for a passive worker.
 void ResetTransfers(ADAPTER* adapter, ULONG pathId)
 {
     NT_ASSERT(KeGetCurrentIrql() <= DISPATCH_LEVEL);
+    if (pathId != 0) return; // FindAdapter exposes only bus 0.
     KIRQL irql; KeRaiseIrql(DISPATCH_LEVEL, &irql);
+    auto previous = ExAcquireSpinLockExclusive(&adapter->MutationLock);
+    if (++adapter->Resets == 1) InterlockedIncrement64(&adapter->ResetEpoch);
+    ExReleaseSpinLockExclusive(&adapter->MutationLock, previous);
     LIST_ENTRY detached; InitializeListHead(&detached);
     for (ULONG i = 0; i < adapter->WorkerCount; ++i)
     {
@@ -98,14 +157,11 @@ void ResetTransfers(ADAPTER* adapter, ULONG pathId)
     while (!IsListEmpty(&detached))
     {
         auto request = CONTAINING_RECORD(CONTAINING_RECORD(RemoveHeadList(&detached), WORK, Link), REQUEST, Work);
-        auto disk = request->Disk; auto srb = request->Srb;
-        // Undo what StartIo admitted, as Finish does after its copy; nothing was copied.
-        if (request->Write) QcRamStoreEndWrite(&disk->Store);
-        InterlockedDecrement(&disk->Outstanding);
-        DereferenceDisk(disk);
-        srb->SrbStatus = SRB_STATUS_BUS_RESET; srb->DataTransferLength = 0;
-        StorPortNotification(RequestComplete, adapter, srb);
+        Finish(adapter, request, true);
     }
+    previous = ExAcquireSpinLockExclusive(&adapter->MutationLock);
+    if (--adapter->Resets == 0) InterlockedIncrement64(&adapter->ResetEpoch);
+    ExReleaseSpinLockExclusive(&adapter->MutationLock, previous);
     KeLowerIrql(irql);
 }
 static void CopyChunks(SPLIT* split, bool helper = false)

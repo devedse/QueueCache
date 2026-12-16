@@ -1543,8 +1543,7 @@ Storport while a worker could still use it.
   its reference (removal waits for those) each drop once.
 - Removal from a queue under its lock is the only way to own such a request, for a worker
   as for the reset, so each completes exactly once, and no queue link in Storport's SRB
-  extension survives its completion. No interlocked state was added; the requests' path
-  costs nothing more.
+  extension survives its completion. This version covered queue ownership only.
 - The reset raises itself to DISPATCH_LEVEL for its whole run (0.4.948.1),
   takes the queue locks at that level and completes there, as a worker does; it works from any
   caller at or below DISPATCH_LEVEL. It needs no StartIo lock: StartIo fills a request before
@@ -1557,7 +1556,7 @@ Storport while a worker could still use it.
   this interleaving or establish a storage boundary (R4a).
 - Large reads are never queued to a worker: StartIo copies them (also when idle workers
   help) and completes them before it returns. A read StartIo is copying on another processor
-  during a reset is left alone and completes normally, like a write a worker holds; the reset
+  during a reset is left alone and completes normally, and the reset
   skips the helper requests of a read being split. The helper requests of Direct access copies
   and asynchronous Direct reads are not Storport requests either: the reset leaves them
   queued.
@@ -1584,6 +1583,17 @@ preempted by that queue's worker on its processor, which would then spin on the 
 (inferred, not observed). Do not run `ram-reset` or other bus resets of a RAM disk on
 0.4.947.1. 0.4.948.1 raises the IRQL in the reset itself (above).
 
+**Executing writes across reset (R4a, VM verification pending).** StartIo now
+records the reset generation before lookup. Admission and each 16 KiB portion of
+a SCSI write or UNMAP hold a shared lock while checking it. Reset changes the
+generation exclusively before scanning queues. A worker cannot copy another
+portion after that change. Overlapping resets keep admission closed until the
+last one finishes. Each outstanding request keeps its owner, buffer and reference
+through completion. Bytes already copied are not undone. A fresh Windows retry
+can still overwrite concurrent writes. This adds synchronization per write and
+per portion. The throughput cost has not been measured. Plan 232 separates these
+two events with a Lab hold before completion and counts queue detachments directly.
+
 **Reset fixture isolation (R4b, VM verification pending).** Both reset controls can
 affect other disks on the same bus. Earlier runners checked only the test disk.
 The runner now requires an empty adapter before creation and rechecks the sole
@@ -1596,7 +1606,7 @@ resets (longest 8.4 ms). Surplus write admissions of 11 MiB and 3 MiB suggest 14
 resubmitted 1 MiB writes. There was no per-request completion trace. All bytes
 matched in the final readback.
 
-On the host, a model (kept outside the repository) compiled the exact text of the new
+On the host, a model (kept outside the repository) compiled the earlier queue-only
 `ResetTransfers` with g++ against stub WDK calls and ran it under AddressSanitizer,
 resetting repeatedly under a stand-in for the StartIo lock while
 a StartIo thread queued writes under the same lock, one to four worker threads took and

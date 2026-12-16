@@ -9,7 +9,10 @@ public enum RamResetControl { StorageResetBus, BreakReservation }
 
 /// <summary>The provider's counters around one phase: admitted SCSI write bytes and errors (every provider) and admitted
 /// SCSI write requests (null when the provider predates statistics).</summary>
-public sealed record RamResetCounters(ulong WriteBytes, ulong Errors, ulong? WriteRequests);
+public sealed record RamResetCounters(ulong WriteBytes, ulong Errors, ulong? WriteRequests, long Detached);
+
+public sealed record RamResetOverlap(RamResetProbe Armed, RamResetProbe Held, RamResetProbe BeforeRelease, RamResetProbe Inspect,
+    RamResetProbe Finished, RamResetCounters Before, RamResetCounters AtInspection, RamResetCounters After, string? Mismatch);
 
 /// <summary>One phase on the owned raw RAM disk. <see cref="Writes"/> counts writes that succeeded and read back equal;
 /// <see cref="Failure"/> is the first write, read or byte failure of any writer.</summary>
@@ -17,15 +20,10 @@ public sealed record RamResetPhase(string Name, RamResetControl? Control, int Wr
     int ResetsIssued, int ResetsAccepted, int[] RefusedErrors, double[] ResetMilliseconds,
     RamResetCounters Before, RamResetCounters After, string? Failure);
 
-/// <summary>R4 (plan 229): a Storport bus reset while the RAM disk provider's workers have large writes queued. Such a
-/// write waits in a worker queue after StartIo returned; before plan 229's provider the reset callback did nothing, so a
-/// reset left those requests to the workers. Since then the reset completes every write still waiting in a queue with
-/// SRB_STATUS_BUS_RESET and the class driver retries it, while writes a worker already copies complete normally.
-/// Every completed write is read back; the provider's admitted write bytes then exceed the written bytes by exactly the
-/// retried requests, which is the witness that a reset completed queued writes (zero on an older provider).</summary>
+/// <summary>R4a. Force reset between two chunks of a worker write, then exercise queued resets under load.</summary>
 public static class RamResetPlan
 {
-    public const string Suite = "ram-reset", Operation = "ram-reset", CaseId = "ram-reset-v229";
+    public const string Suite = "ram-reset", Operation = "ram-reset", CaseId = "ram-reset-v232";
     /// <summary>A raw, unpartitioned private disk: nothing but this scenario writes to it.</summary>
     public const ulong CapacityBytes = 96UL << 20;
     public const uint SectorBytes = 512;
@@ -43,7 +41,7 @@ public static class RamResetPlan
     public const uint StorageResetBus = 0x2D5000, StorageBreakReservation = 0x2D5014;
     public static readonly RamResetControl[] Controls = [RamResetControl.StorageResetBus, RamResetControl.BreakReservation];
     public static readonly string[] CheckNames =
-        [Suite + "/control", Suite + "/resets-under-load", Suite + "/queued-writes-reset", Suite + "/after-reset", Suite + "/teardown"];
+        [Suite + "/executing-write", Suite + "/control", Suite + "/resets-under-load", Suite + "/queued-writes-reset", Suite + "/after-reset", Suite + "/teardown"];
 
     public static IReadOnlyList<IntegrityCase> Cases() => [new(CaseId, Operation)];
 
@@ -108,9 +106,28 @@ public static class RamResetPlan
                $"found {Describe(BinaryPrimitives.ReadUInt64LittleEndian(observed[word..]))}";
     }
 
-    /// <summary>Admitted write bytes beyond the bytes written: requests a reset completed and the class driver sent again.
-    /// The provider counts a write when StartIo admits it, so only a non-success completion makes the class driver resend
-    /// one (the disk is never frozen or read-only here).</summary>
+    public const int OldBytes = 128 * 1024, FirstChunk = 16 * 1024, NewBytes = 4096;
+
+    public static CheckResult OverlapCheck(RamResetOverlap sample)
+    {
+        var name = CheckNames[0];
+        var armed = sample.Armed;
+        var held = armed with { State = RamResetState.Held, ActiveWrites = 1, Outstanding = 1 };
+        if (armed is not { State: RamResetState.Armed, ActiveWrites: 0, Outstanding: 0, Detached: 0, Interrupted: 0 } ||
+            (armed.Epoch & 1) != 0 || sample.Held != held || sample.BeforeRelease != (held with { Epoch = armed.Epoch + 2 }))
+            return new(name, "FAIL", "The worker did not stay held across exactly one bus reset and the newer write.");
+        if (sample.Inspect != (sample.BeforeRelease with { State = RamResetState.Inspect, Interrupted = 1 }) ||
+            sample.Finished != (armed with { State = RamResetState.Released, Epoch = armed.Epoch + 2, Interrupted = 1 }))
+            return new(name, "FAIL", "Expected one interrupted worker, no detached requests and zero remaining writes.");
+        if (sample.Before != new RamResetCounters(0, 0, 0, 0) ||
+            sample.AtInspection != new RamResetCounters(OldBytes + NewBytes, 0, 2, 0) ||
+            sample.After != new RamResetCounters(2 * OldBytes + NewBytes, 0, 3, 0))
+            return new(name, "FAIL", "Expected two admissions before inspection and exactly one fresh 128 KiB retry afterward.");
+        if (sample.Mismatch is not null) return new(name, "FAIL", sample.Mismatch);
+        return new(name, "PASS", "One worker interrupted after 16 KiB. Overlapping 4 KiB and untouched tail verified before completion, then a separate 128 KiB retry verified.");
+    }
+
+    /// <summary>Surplus admissions may reflect retried writes. Only the provider can distinguish queue detachment.</summary>
     public static ulong ResetCompletedBytes(RamResetPhase phase)
     {
         var written = checked((ulong)phase.Writes * SlotBytes);
@@ -138,7 +155,7 @@ public static class RamResetPlan
     /// writer shares the disk and a later surplus can only be resent requests.</summary>
     public static CheckResult ControlCheck(RamResetPhase phase)
     {
-        var name = CheckNames[0];
+        var name = CheckNames[1];
         if (phase.Failure is not null) return new(name, "FAIL", phase.Failure);
         if (phase.Writes == 0) return new(name, "FAIL", "No write completed in the control phase.");
         try
@@ -156,7 +173,7 @@ public static class RamResetPlan
     /// accepted at least one reset control.</summary>
     public static CheckResult ResetsCheck(IReadOnlyList<RamResetPhase> phases, RamResetPhase control)
     {
-        var name = CheckNames[1];
+        var name = CheckNames[2];
         if (phases.Count != Controls.Length || !phases.Select(p => p.Control).SequenceEqual(Controls.Select(c => (RamResetControl?)c)))
             return new(name, "FAIL", "A reset phase is missing or out of order.");
         if (phases.FirstOrDefault(p => p.Failure is not null) is { } failed) return new(name, "FAIL", $"{failed.Name}: {failed.Failure}");
@@ -172,34 +189,35 @@ public static class RamResetPlan
             var latency = phase.ResetMilliseconds.Length == 0 ? "" : $", {phase.ResetMilliseconds.Max():F1} ms longest";
             parts.Add($"{phase.Name}: {phase.ResetsAccepted} of {phase.ResetsIssued} resets accepted{refused}{latency}; " +
                 $"{phase.Writes} writes from {phase.Writers} writers in {phase.Seconds:F1} s, each read back equal; " +
-                $"{surplus} write bytes{(requests is { } n ? $" ({n} requests)" : "")} completed by a reset and sent again");
+                $"{surplus} write bytes{(requests is { } n ? $" ({n} requests)" : "")} above completed writes (possible resubmissions)");
         }
         if (phases.Sum(p => p.ResetsAccepted) == 0)
             return new(name, "FAIL", "Windows refused every reset control: " + string.Join("; ", parts));
         return new(name, "PASS", string.Join("; ", parts) + ".");
     }
 
-    /// <summary>The R4 witness: at least one reset completed writes that were still queued. An older provider, or a reset
-    /// that never reaches HwStorResetBus while writes wait, fails here.</summary>
+    /// <summary>Only the reset owner counts detached requests. Surplus admissions alone
+    /// can also come from interrupted workers or inline writes.</summary>
     public static CheckResult QueuedWritesCheck(IReadOnlyList<RamResetPhase> phases)
     {
-        var name = CheckNames[2];
-        ulong total = 0; var reached = new List<string>();
+        var name = CheckNames[3];
+        long total = 0; var reached = new List<string>();
         foreach (var phase in phases)
         {
             ulong surplus;
             try { surplus = ResetCompletedBytes(phase); }
             catch (InvalidDataException ex) { return new(name, "FAIL", ex.Message); }
-            total += surplus;
-            if (surplus > 0) reached.Add(phase.Name);
+            var detached = phase.After.Detached - phase.Before.Detached;
+            if (detached < 0 || (ulong)detached > surplus / (128 * 1024))
+                return new(name, "FAIL", $"{phase.Name}: inconsistent detached requests and surplus bytes.");
+            total += detached;
+            if (detached > 0) reached.Add(phase.Name);
         }
         return total > 0
-            ? new(name, "PASS", $"{total} write bytes were completed by a reset while queued and written again by the class driver ({string.Join(", ", reached)}).")
-            : new(name, "FAIL", "No reset completed a queued write: the provider leaves queued writes to its workers (0.4.932.1 and earlier), " +
-                "or no accepted reset reached HwStorResetBus while writes waited. The reset path was not exercised.");
+            ? new(name, "PASS", $"{total} queued writes detached by reset ({string.Join(", ", reached)}).")
+            : new(name, "FAIL", "No queued write was detached. The queue path was not exercised.");
     }
 
-    /// <summary>The five checks in order: reset phases PASS; nothing missing, duplicated or failed.</summary>
     public static void ValidateChecks(IReadOnlyList<CheckResult> checks)
     {
         if (!checks.Select(check => check.Name).SequenceEqual(CheckNames) || checks.Any(check => check.Result != "PASS"))

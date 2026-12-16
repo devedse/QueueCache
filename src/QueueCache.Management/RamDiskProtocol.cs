@@ -14,8 +14,29 @@ public enum RamDiskAction : uint
     /// <summary>Reply followed by <see cref="RamAsyncReads"/>.</summary>
     AsyncReads = 0x103,
     /// <summary>Offset: <see cref="RamAsyncMode"/> (adaptive at creation); a nonzero mode resets counters and fails while any is in flight.</summary>
-    SetAsyncReads = 0x104
+    SetAsyncReads = 0x104,
     // 0x105/0x106: the rejected plan-120 streaming write copy experiment. Not reused.
+    DeveloperResetProbe = 0x107
+}
+
+public enum RamResetCommand { Query, Arm, Release, Resume }
+public enum RamResetState { Idle, Armed, Held, Released, Expired, Resume, Inspect }
+public sealed record RamResetProbe(RamResetState State, int ActiveWrites, int Outstanding, long Epoch, long Detached, long Interrupted)
+{
+    public const int WireSize = 40;
+    public static RamResetProbe Decode(ReadOnlySpan<byte> data)
+    {
+        if (data.Length != WireSize || BinaryPrimitives.ReadInt32LittleEndian(data[12..]) != 0)
+            throw new InvalidDataException("Invalid RAM reset probe reply.");
+        var result = new RamResetProbe((RamResetState)BinaryPrimitives.ReadInt32LittleEndian(data),
+            BinaryPrimitives.ReadInt32LittleEndian(data[4..]), BinaryPrimitives.ReadInt32LittleEndian(data[8..]),
+            BinaryPrimitives.ReadInt64LittleEndian(data[16..]), BinaryPrimitives.ReadInt64LittleEndian(data[24..]),
+            BinaryPrimitives.ReadInt64LittleEndian(data[32..]));
+        if (!Enum.IsDefined(result.State) || result.ActiveWrites < 0 || result.Outstanding < 0 ||
+            result.Epoch < 0 || result.Detached < 0 || result.Interrupted < 0)
+            throw new InvalidDataException("Invalid RAM reset state or request counts.");
+        return result;
+    }
 }
 [Flags]
 public enum RamDiskFlags : uint

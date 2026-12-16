@@ -8,7 +8,7 @@ using QueueCache.Operations.ManagedDisks;
 
 namespace QueueCache.Developer.Verification;
 
-/// <summary>R4 (plan 229, <see cref="RamResetPlan"/>): an owned private RAM disk, published without a partition table,
+/// <summary>R4 (plan 232, <see cref="RamResetPlan"/>): an owned private RAM disk, published without a partition table,
 /// written in 1 MiB requests by four writers per provider worker, each to its own slot and reading every write back,
 /// while Windows resets the disk's Storport bus. Nothing else writes to the disk; all evidence stays in the run.</summary>
 [SupportedOSPlatform("windows")]
@@ -60,7 +60,8 @@ internal static class RamResetScenario
             RamResetCounters Counters()
             {
                 var state = provider.Query(current);
-                return new(state.WriteBytes, state.Errors, statistics ? provider.Statistics(current)?.WriteRequests : null);
+                return new(state.WriteBytes, state.Errors, statistics ? provider.Statistics(current)?.WriteRequests : null,
+                    provider.ResetProbe(current).Detached);
             }
             RamResetPhase Phase(string name, byte tag, RamResetControl? reset)
             {
@@ -114,6 +115,57 @@ internal static class RamResetScenario
                 return phase;
             }
 
+            RamResetProbe WaitFor(RamResetState expected)
+            {
+                var timer = Stopwatch.StartNew();
+                while (true)
+                {
+                    var probe = provider.ResetProbe(current);
+                    if (probe.State == expected) return probe;
+                    if (timer.Elapsed > TimeSpan.FromSeconds(4) || probe.State == RamResetState.Expired)
+                        throw new IOException($"Expected worker state {expected}, observed {probe}.");
+                    Thread.Sleep(5);
+                }
+            }
+
+            // Hold the original write twice, first between chunks and then before completion.
+            // An OS retry can legitimately overwrite the newer bytes once the request completes.
+            var expected = writers[1].ReadProbe();
+            var initial = Counters();
+            var armed = provider.ResetProbe(current, RamResetCommand.Arm);
+            if (armed.State != RamResetState.Armed) throw new IOException($"Cannot arm reset probe: {armed}.");
+            RamResetProbe held, beforeRelease, inspect;
+            RamResetCounters atInspection;
+            string? mismatch;
+            var older = Task.Run(() => writers[0].WriteProbe(RamResetPlan.OldBytes, 0, 0xA5));
+            try
+            {
+                held = WaitFor(RamResetState.Held);
+                var scsi = CheckAdapter();
+                const RamResetControl kind = RamResetControl.StorageResetBus;
+                WindowsDiskStorage.Control(control, RamResetPlan.Code(kind), RamResetPlan.Request(kind, scsi[5], scsi[6], scsi[7]), 0);
+                writers[1].WriteProbe(RamResetPlan.NewBytes, RamResetPlan.FirstChunk, 0xB6);
+                beforeRelease = provider.ResetProbe(current);
+                provider.ResetProbe(current, RamResetCommand.Resume);
+                inspect = WaitFor(RamResetState.Inspect);
+                Array.Fill(expected, (byte)0xA5, 0, RamResetPlan.FirstChunk);
+                Array.Fill(expected, (byte)0xB6, RamResetPlan.FirstChunk, RamResetPlan.NewBytes);
+                mismatch = RamResetPlan.Mismatch(expected, writers[1].ReadProbe());
+                atInspection = Counters();
+                if (provider.ResetProbe(current) != inspect) throw new IOException("Worker did not remain paused through inspection.");
+            }
+            finally
+            {
+                try { provider.ResetProbe(current, RamResetCommand.Release); }
+                finally { await older; } // Always join before closing the handle or freeing the buffer.
+            }
+            Array.Fill(expected, (byte)0xA5);
+            mismatch ??= RamResetPlan.Mismatch(expected, writers[1].ReadProbe());
+            var overlap = new RamResetOverlap(armed, held, beforeRelease, inspect, provider.ResetProbe(current),
+                initial, atInspection, Counters(), mismatch);
+            trace.Add(new { Stage = "ExecutingWrite", Overlap = overlap });
+            checks.Add(RamResetPlan.OverlapCheck(overlap)); Save();
+
             var controlPhase = Phase("control", RamResetPlan.ControlTag, null);
             checks.Add(RamResetPlan.ControlCheck(controlPhase)); Save();
             var resetPhases = RamResetPlan.Controls.Select(kind => Phase(RamResetPlan.Name(kind), RamResetPlan.Tag(kind), kind)).ToList();
@@ -138,9 +190,9 @@ internal static class RamResetScenario
             afterFailure ??= writers.Select(w => w.Verify()).FirstOrDefault(f => f is not null);
             trace.Add(new { Stage = "AfterReset", Native = current, Failure = afterFailure });
             checks.Add(afterFailure is null
-                ? new CheckResult(RamResetPlan.CheckNames[3], "PASS", $"A distinct pattern written to all {writers.Count} slots after the resets read back equal " +
+                ? new CheckResult(RamResetPlan.CheckNames[4], "PASS", $"A distinct pattern written to all {writers.Count} slots after the resets read back equal " +
                     $"after {RamResetPlan.SettleTime.TotalMilliseconds:F0} ms and again after Freeze drained the write gate (every admitted write ended) and Thaw.")
-                : new CheckResult(RamResetPlan.CheckNames[3], "FAIL", afterFailure));
+                : new CheckResult(RamResetPlan.CheckNames[4], "FAIL", afterFailure));
             ram = current; Save();
         }
         catch (Exception ex) { primaryFailure = ex; throw; }
@@ -166,7 +218,7 @@ internal static class RamResetScenario
                     if (provider.Enumerate().Any(d => d.ResourceId == id)) throw new IOException("The owned RAM disk survived removal.");
                     if (host.GetWriteCacheState().GlobalReservedBytes != budget) throw new IOException("Teardown did not return the exact shared RAM reservation.");
                     if (primaryFailure is null)
-                        checks.Add(new(RamResetPlan.CheckNames[4], "PASS", "Removal finished (no request still referenced the disk) and returned the exact shared RAM reservation."));
+                        checks.Add(new(RamResetPlan.CheckNames[5], "PASS", "Removal finished (no request still referenced the disk) and returned the exact shared RAM reservation."));
                 }
                 catch (Exception ex) { cleanupFailure = ex; }
             }
@@ -202,6 +254,18 @@ internal static class RamResetScenario
         }
         private Span<byte> Written => new(written, RamResetPlan.SlotBytes);
         private Span<byte> ReadBack => new(read, RamResetPlan.SlotBytes);
+        public void WriteProbe(int bytes, int shift, byte value)
+        {
+            Written[..bytes].Fill(value);
+            RandomAccess.Write(handle, Written[..bytes], RamResetPlan.SlotOffset(0) + shift);
+        }
+        public byte[] ReadProbe()
+        {
+            var range = ReadBack[..RamResetPlan.OldBytes];
+            if (RandomAccess.Read(handle, range, RamResetPlan.SlotOffset(0)) != range.Length)
+                throw new IOException("Short read during executing-write reset probe.");
+            return range.ToArray();
+        }
         public void Start(byte tag, Func<bool> stop)
         {
             thread = new Thread(() => { while (Failure is null && !stop() && Once(tag)) { } }) { IsBackground = true, Name = "ram-reset-" + slot };

@@ -65,6 +65,37 @@ static NTSTATUS Change(ADAPTER* adapter, DISK* disk, const QC_RAM_REQUEST& comma
         InterlockedAnd(&store.Flags, ~static_cast<LONG>(QcRamFrozen));
         disk->FreezeOwner = EmptyGuid;
         return STATUS_SUCCESS;
+#if QCACHE_LAB_CONTROLS
+    case QcRamDeveloperResetProbe:
+    {
+        if (input != sizeof(*reply) || output != sizeof(*reply) + sizeof(QC_RAM_RESET_PROBE) ||
+            command.Flags || command.Offset > 3) return STATUS_INVALID_PARAMETER;
+        if (command.Offset == 1)
+        {
+            // One shot on a fresh Standard ram-reset fixture only.
+            if (flags != QcRamPublished || store.Capacity != (96ULL << 20) || store.SectorBytes != 512 ||
+                disk->ViewRegistered || disk->ResetProbe != ProbeIdle || disk->WriteRequests || !adapter->WorkerCount)
+                return STATUS_DEVICE_BUSY;
+            for (auto other : adapter->Disks) if (other && other != disk) return STATUS_DEVICE_BUSY;
+            disk->ProbeDeadline = KeQueryInterruptTime() + 10ULL * 10000000;
+            InterlockedExchange(&disk->ResetProbe, ProbeArmed);
+        }
+        else if (command.Offset == 2)
+        {
+            InterlockedCompareExchange(&disk->ResetProbe, ProbeExpired, ProbeArmed);
+            InterlockedCompareExchange(&disk->ResetProbe, ProbeReleased, ProbeHeld);
+            InterlockedCompareExchange(&disk->ResetProbe, ProbeReleased, ProbeResume);
+            InterlockedCompareExchange(&disk->ResetProbe, ProbeReleased, ProbeInspect);
+        }
+        else if (command.Offset == 3)
+            InterlockedCompareExchange(&disk->ResetProbe, ProbeResume, ProbeHeld);
+        auto probe = reinterpret_cast<QC_RAM_RESET_PROBE*>(reply + 1);
+        *probe = { disk->ResetProbe, store.ActiveWrites, disk->Outstanding, 0,
+            ReadNoFence64(&adapter->ResetEpoch), ReadNoFence64(&disk->ResetDetached), ReadNoFence64(&disk->ResetInterrupted) };
+        *returned = sizeof(*reply) + sizeof(*probe);
+        return STATUS_SUCCESS;
+    }
+#endif
     case QcRamStatistics:
     {
         if (output < sizeof(*reply) + sizeof(QC_RAM_STATISTICS) || input != sizeof(*reply)) return STATUS_INVALID_PARAMETER;
@@ -156,7 +187,8 @@ void ServiceRequest(PVOID extension, PVOID requestIrp)
     else if (reply && input >= sizeof(*reply) && output >= sizeof(*reply) &&
         reply->Magic == QcRamMagic && reply->Version == QcRamVersion && reply->Size == sizeof(*reply) &&
         ((reply->Action >= QcRamCapabilities && reply->Action <= QcRamPhysicalMap) ||
-         (reply->Action >= QcRamDeveloperCreateAllocationFailure && reply->Action <= QcRamSetAsyncReads)) &&
+         (reply->Action >= QcRamDeveloperCreateAllocationFailure && reply->Action <= QcRamSetAsyncReads) ||
+         reply->Action == QcRamDeveloperResetProbe) &&
         input <= sizeof(*reply) + QcRamTransferBytes && output <= sizeof(*reply) + QcRamTransferBytes)
     {
         const auto command = *reply;
@@ -183,7 +215,8 @@ void ServiceRequest(PVOID extension, PVOID requestIrp)
         // Stabilization R12: a Distribution build has no failure simulation. Refused before anything is allocated or
         // counted (the Capabilities proof fields stay zero); the action number stays reserved. Only this reply tells
         // the variant: a new Capabilities flag would fail older management's strict decode (see ramdiskprotocol.h).
-        else if (command.Action == QcRamDeveloperCreateAllocationFailure) status = STATUS_NOT_SUPPORTED;
+        else if (command.Action == QcRamDeveloperCreateAllocationFailure || command.Action == QcRamDeveloperResetProbe)
+            status = STATUS_NOT_SUPPORTED;
         else if (command.Action == QcRamCreate)
 #else
         else if (command.Action == QcRamCreate || command.Action == QcRamDeveloperCreateAllocationFailure)

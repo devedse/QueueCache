@@ -3,7 +3,7 @@ using QueueCache.Developer.Verification;
 using QueueCache.Management;
 using QueueCache.Operations;
 
-/// <summary>R4 (plan 229): the ram-reset plan, slot layout, reset requests, byte oracle, witness arithmetic and check
+/// <summary>R4 (plan 232): the ram-reset plan, slot layout, reset requests, byte oracle, witness arithmetic and check
 /// verdicts, on every host. The scenario itself needs the RAM disk provider on Windows.</summary>
 internal static class RamResetContracts
 {
@@ -18,10 +18,10 @@ internal static class RamResetContracts
             catch (ArgumentException) { }
         }
         var cases = VerificationPlan.Integrity(options);
-        check(VerificationPlan.Suites.Contains(suite) && cases is [{ Id: "ram-reset-v229", Operation: "ram-reset", CacheEnabled: null }] &&
+        check(VerificationPlan.Suites.Contains(suite) && cases is [{ Id: "ram-reset-v232", Operation: "ram-reset", CacheEnabled: null }] &&
             !new[] { "quick", "full", "managed-provider", "ram-disk", "ram-read-async-lifecycle" }.Any(other =>
                 VerificationPlan.Integrity(options with { Suite = other }).Any(c => c.Operation == RamResetPlan.Operation)),
-            "plan 229: one immutable standalone ram-reset case; no other suite runs it");
+            "plan 232: one immutable standalone ram-reset case; no other suite runs it");
 
         // Provider enumeration includes private disks, even before Windows can see them.
         var created = new RamDiskSnapshot(Guid.NewGuid(), Guid.NewGuid(), 7, RamResetPlan.CapacityBytes, 0,
@@ -106,6 +106,27 @@ internal static class RamResetContracts
             catch (ArgumentException) { }
         }
 
+        var armed = new RamResetProbe(RamResetState.Armed, 0, 0, 4, 0, 0);
+        var held = armed with { State = RamResetState.Held, ActiveWrites = 1, Outstanding = 1 };
+        var inspect = held with { State = RamResetState.Inspect, Interrupted = 1, Epoch = 6 };
+        var finished = inspect with { State = RamResetState.Released, ActiveWrites = 0, Outstanding = 0 };
+        var probe = new RamResetOverlap(armed, held, held with { Epoch = 6 }, inspect, finished,
+            new(0, 0, 0, 0), new(132 * 1024, 0, 2, 0), new(260 * 1024, 0, 3, 0), null);
+        check(RamResetPlan.OverlapCheck(probe).Result == "PASS", "worker cancellation and separate retry");
+        foreach (var bad in new[] { probe with { BeforeRelease = held }, probe with { Mismatch = "old bytes" },
+            probe with { Inspect = finished }, probe with { AtInspection = probe.After }, probe with { After = probe.AtInspection },
+            probe with { Finished = finished with { Outstanding = 1 } }, probe with { Inspect = inspect with { Interrupted = 0 } } })
+            check(RamResetPlan.OverlapCheck(bad).Result == "FAIL", "worker reset requires ordering, counters, bytes and balanced ownership");
+        var wire = new byte[40];
+        wire[0] = 6; wire[4] = 1; wire[8] = 1; wire[16] = 6; wire[32] = 1;
+        check(RamResetProbe.Decode(wire) == inspect, "reset probe wire layout");
+        reject(() => RamResetProbe.Decode(wire[..39]));
+        foreach (var offset in new[] { 0, 7, 11, 12, 23, 31, 39 })
+        {
+            var broken = wire.ToArray(); broken[offset] = 255;
+            reject(() => RamResetProbe.Decode(broken));
+        }
+
         // Witness arithmetic: the provider counts admitted write bytes, so resent requests show as bytes above the
         // written ones; the control phase must show none.
         const ulong mib = 1 << 20;
@@ -113,7 +134,7 @@ internal static class RamResetContracts
             int accepted = 4, string? failure = null) =>
             new(name, kind, 16, writes, 3, kind is null ? 0 : 4, kind is null ? 0 : accepted,
                 kind is null || accepted == 4 ? [] : [.. Enumerable.Repeat(1, 4 - accepted)], kind is null ? [] : [1.5, 2.5, 3, 4],
-                new(1000 * mib, 7, requests is null ? null : 1000), new(1000 * mib + bytes, 7 + errors, requests is null ? null : 1000 + requests), failure);
+                new(1000 * mib, 7, requests is null ? null : 1000, 0), new(1000 * mib + bytes, 7 + errors, requests is null ? null : 1000 + requests, (long)(bytes / mib) - writes), failure);
         var control = Phase("control", null, 100, 100 * mib, 100);
         var resetBus = Phase("storage-reset-bus", RamResetControl.StorageResetBus, 200, 203 * mib, 203);
         var breakReservation = Phase("break-reservation", RamResetControl.BreakReservation, 150, 150 * mib, 150);
@@ -133,7 +154,7 @@ internal static class RamResetContracts
             RamResetPlan.ControlCheck(control with { Failure = "slot 3: generation 9: mismatch" }) is { Result: "FAIL", Detail: "slot 3: generation 9: mismatch" },
             "the control phase requires completed, verified writes and exactly the written bytes");
         check(RamResetPlan.ResetsCheck([resetBus, breakReservation], control) is { Result: "PASS", Name: "ram-reset/resets-under-load" } passed &&
-            passed.Detail.Contains("3145728 write bytes (3 requests) completed by a reset") &&
+            passed.Detail.Contains("3145728 write bytes (3 requests) above completed writes") &&
             RamResetPlan.ResetsCheck([resetBus with { ResetsAccepted = 0 }, breakReservation], control).Result == "PASS" &&
             RamResetPlan.ResetsCheck([Phase("storage-reset-bus", RamResetControl.StorageResetBus, 200, 200 * mib, accepted: 0),
                 Phase("break-reservation", RamResetControl.BreakReservation, 150, 150 * mib, accepted: 0)], control) is { Result: "FAIL" } refused &&
@@ -145,14 +166,14 @@ internal static class RamResetContracts
             "reset phases require every write verified, consistent counters and at least one accepted reset, in order");
         check(RamResetPlan.QueuedWritesCheck([resetBus, breakReservation]) is { Result: "PASS", Name: "ram-reset/queued-writes-reset" } witness &&
             witness.Detail.Contains("storage-reset-bus") && !witness.Detail.Contains("break-reservation") &&
-            RamResetPlan.QueuedWritesCheck([resetBus with { After = resetBus.After with { WriteBytes = 1200 * mib } }, breakReservation]) is
+            RamResetPlan.QueuedWritesCheck([resetBus with { After = resetBus.After with { WriteBytes = 1200 * mib, Detached = 0 } }, breakReservation]) is
                 { Result: "FAIL" } unexercised && unexercised.Detail.Contains("not exercised"),
             "the witness passes only when a reset completed queued writes (an older provider, which leaves them to its workers, fails)");
 
         var complete = RamResetPlan.CheckNames.Select(name => new CheckResult(name, "PASS", "fixture")).ToArray();
         RamResetPlan.ValidateChecks(complete);
-        check(RamResetPlan.CheckNames.SequenceEqual(["ram-reset/control", "ram-reset/resets-under-load", "ram-reset/queued-writes-reset",
-            "ram-reset/after-reset", "ram-reset/teardown"]), "five checks in order");
+        check(RamResetPlan.CheckNames.SequenceEqual(["ram-reset/executing-write", "ram-reset/control", "ram-reset/resets-under-load", "ram-reset/queued-writes-reset",
+            "ram-reset/after-reset", "ram-reset/teardown"]), "six checks in order");
         foreach (var broken in new[]
         {
             complete[..^1], Enumerable.Reverse(complete).ToArray(), complete.Append(complete[0]).ToArray(),

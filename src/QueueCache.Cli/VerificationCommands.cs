@@ -154,9 +154,9 @@ internal static class VerificationCommands
                                  Existing driver/copy path unchanged; 30 windows at three repeats; --budget-mib 2048.
                                  All ram-read-* suites: owned 2 GiB disks, whole-file byte checks, --budget-mib 2048,
                                  normal priority and DiskSpd; reference measurements, not speed acceptance.
-              ram-reset          Storport bus resets (IOCTL_STORAGE_RESET_BUS, then BREAK_RESERVATION) on an owned raw
-                                 96 MiB RAM disk under 1 MiB writes, four writers per processor, each read back; a reset
-                                 must complete queued writes (admitted bytes above written bytes). No DiskSpd.
+              ram-reset          Lab only, dedicated empty RAM disk adapter. Pause an executing write on a new
+                                 96 MiB disk across reset, verify overlapping bytes and retry, then verify queued
+                                 resets under 1 MiB writes with four writers per processor. No DiskSpd.
               write-performance  Fitting-file random 4K Q1/32 and sequential 1M Q1/8 writes.
                                  Off/Eager/Idle, timing off/on; 72 cases. Requires DiskSpd.
                                  Use --budget-mib 2048 for a 1 GiB workload file.

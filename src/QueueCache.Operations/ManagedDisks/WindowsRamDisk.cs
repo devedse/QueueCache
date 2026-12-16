@@ -81,6 +81,18 @@ public sealed class WindowsRamDisk : IDisposable
         return RamDiskStatistics.Decode(wire.AsSpan(RamDiskSnapshot.WireSize));
     }
     private bool? statisticsSupported;
+    public RamResetProbe ResetProbe(RamDiskSnapshot expected, RamResetCommand command = RamResetCommand.Query)
+    {
+        var wire = RamDiskSnapshot.Request(RamDiskAction.DeveloperResetProbe, expected, offset: (ulong)command);
+        Array.Resize(ref wire, RamDiskSnapshot.WireSize + RamResetProbe.WireSize);
+        int returned;
+        try { returned = Call(wire, RamDiskSnapshot.WireSize, wire.Length); }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == LabControls.NotSupportedError)
+        { throw new LabControlsUnavailableException("the RAM disk worker reset probe", ex); }
+        if (returned != wire.Length) throw new InvalidDataException("Incomplete RAM reset probe reply.");
+        RamDiskSnapshot.Decode(wire).RequireSameCreation(expected);
+        return RamResetProbe.Decode(wire.AsSpan(RamDiskSnapshot.WireSize));
+    }
     /// <summary>Null when the installed provider predates the physical map.</summary>
     public RamPhysicalMap? PhysicalMap(RamDiskSnapshot expected, ulong spanPages)
     {

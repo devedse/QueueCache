@@ -31,8 +31,10 @@ enum QC_RAM_ACTION : ULONG
     QcRamAsyncReads = 0x103,
     // Offset: QC_RAM_ASYNC_MODE for asynchronous large Direct reads (adaptive at creation).
     // A nonzero mode resets the counters and fails with STATUS_DEVICE_BUSY while any is in flight.
-    QcRamSetAsyncReads = 0x104
+    QcRamSetAsyncReads = 0x104,
     // 0x105/0x106: the rejected plan-120 streaming write copy experiment. Not reused.
+    // Lab only. Offset 0 query, 1 arm once, 2 release, 3 resume until inspection. Reply adds QC_RAM_RESET_PROBE.
+    QcRamDeveloperResetProbe = 0x107
 };
 enum QC_RAM_FLAGS : ULONG
 {
@@ -73,3 +75,11 @@ struct QC_RAM_PHYSICAL_MAP
 static_assert(sizeof(QC_RAM_PHYSICAL_MAP) == 32 + 4 * QcRamPhysicalBins, "Managed/native RAM physical map ABI size");
 // Capabilities also reports request-local fault proof: Resource = last injected resource,
 // Generation = injection count, Transfers = its allocated slabs. StartupSession retains its own generation semantics.
+
+enum QC_RAM_RESET_STATE : LONG { ProbeIdle, ProbeArmed, ProbeHeld, ProbeReleased, ProbeExpired, ProbeResume, ProbeInspect };
+struct QC_RAM_RESET_PROBE
+{
+    LONG State, ActiveWrites, Outstanding, Reserved;
+    LONG64 Epoch, Detached, Interrupted;
+};
+static_assert(sizeof(QC_RAM_RESET_PROBE) == 40, "Managed/native RAM reset probe ABI size");
