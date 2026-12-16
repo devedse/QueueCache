@@ -656,7 +656,18 @@ deltas and reports settlement separately from its 90% aggregate threshold.
 The system case reports independent live intervals. Its reference misses cover
 only valid paging-flagged overlaps with a file object at or below APC_LEVEL.
 Unflagged splits have a separate overlap counter. Classification policy is unchanged.
-Windows driver and VM verification of V35 remain open.
+Windows Debug and Release builds passed on 0.4.955.1.
+
+Under Driver Verifier on 0.4.955.1, the three Q: application intervals met
+the 90% threshold and reached the volume-wide target before the deadline.
+The driver attributed all 311, 267 and 2 paging write admissions respectively
+to the original file object. All three files matched after release. These
+are admission counts on this workload, not evidence that the reserved field
+is safe to use. The guarded system case on C: with no active cache recognized
+60 paging-file requests. The bypass count also rose by 60, with zero observed
+reference misses. There were 342 requests without a file object and zero
+paging write admissions. All 227 program files matched and ten launches
+completed. The reference map cannot establish the identity of every request.
 
 On the VM with 0.4.947.1, the first build with V34 (not repeated on 0.4.948.1):
 
@@ -1019,9 +1030,14 @@ check fails at the first offloaded partial-edge pair; that negative control has 
 
 **RAM-first evidence (R2d).** The three Eager races include verification reads
 and background drains. Their passes cannot establish zero lower I/O during
-admission. Plan 233 adds a separate fitting Fast trailing-edge write with
-Deferred draining and checks RAM admission and lower attempts before readback.
-VM verification of this case is pending.
+admission. On VM build 0.4.955.1 all three passed, but the separate Deferred
+Fast sample included one extra 4 KiB paging write (266,752 bytes in 66 slots
+with no lower attempts). Plan 235 warms the same open handle, flushes and
+empties the cache before measuring. With the locally built plan 235 CLI and
+the same 0.4.955.1 Lab drivers under Verifier, setup observed 266,752 bytes in
+66 slots and returned to zero. The measured overwrite added exactly 262,656
+dirty bytes in 65 slots with no lower reads, writes, flushes or discards.
+All four cases passed and 13 saved disk images matched their expected bytes.
 
 **Verification fix (R2c):** The old 30 s pair timeout could free native buffers
 while a shared-block write was still running. The worker now waits for both
@@ -1125,8 +1141,10 @@ controller, backup or staged driver, then verifies the files. It checks the
 SYSTEM hive flush and repeats the system drive flush after activation or
 rollback. Each filesystem flush is followed by an explicit QueueCache flush
 and counter check where attached. Ambiguous drive or filter state stops setup.
-Only mocks have exercised these boundaries. Recovery after interrupted upgrades
-remains unverified.
+The VM upgrade from 0.4.948.1 to 0.4.954.1 exited 0. Setup logged filesystem
+flushes on C: and QueueCache flush counts 0 to 1 before activation and 1 to 2
+after it. Both Lab hashes matched after restart. The cache on C: was disabled.
+An active Fast system cache and recovery after interrupted upgrades remain unverified.
 
 PowerShell 7 host tests exercise these paths in memory, check the Inno Setup
 source and run the updater messages against synthetic results.
@@ -1217,7 +1235,10 @@ later partial write could put it back on disk. Retry on a disabled cache now
 finishes the disabling barrier. Only after a successful drain and flush does it
 discard clean copies and advance the generation. Retry on an enabled cache keeps
 its clean data. Plan 231 adds `disable-retry` for both failures, a paused overwrite,
-plain Enable and neighboring-sector and disk readback. VM verification pending.
+plain Enable and neighboring-sector and disk readback. Both cases passed on
+0.4.954.1 under Driver Verifier. Each failed Disable retained 4 KiB of read
+and 8 KiB of write clean copies. The failed drain retained another 4 KiB dirty.
+Both retries ended with zero occupied slots and both final disk images matched.
 
 ### Inactive volumes no longer start cache threads
 
@@ -1592,7 +1613,7 @@ preempted by that queue's worker on its processor, which would then spin on the 
 (inferred, not observed). Do not run `ram-reset` or other bus resets of a RAM disk on
 0.4.947.1. 0.4.948.1 raises the IRQL in the reset itself (above).
 
-**Executing writes across reset (R4a, VM verification pending).** StartIo now
+**Executing writes across reset (R4a).** StartIo now
 records the reset generation before lookup. Admission and each 16 KiB portion of
 a SCSI write or UNMAP hold a shared lock while checking it. Reset changes the
 generation exclusively before scanning queues. A worker cannot copy another
@@ -1603,11 +1624,20 @@ can still overwrite concurrent writes. This adds synchronization per write and
 per portion. The throughput cost has not been measured. Plan 232 separates these
 two events with a Lab hold before completion and counts queue detachments directly.
 
-**Reset fixture isolation (R4b, VM verification pending).** Both reset controls can
+**Reset fixture isolation (R4b).** Both reset controls can
 affect other disks on the same bus. Earlier runners checked only the test disk.
 The runner now requires an empty adapter before creation and rechecks the sole
 published test disk's identity and SCSI address before each reset. Keep the adapter
 dedicated throughout the run because enumeration and reset are separate operations.
+
+**VM result on 0.4.954.1 (Driver Verifier flags `0x209bb`).** All six
+`ram-reset` checks passed. The first 16 KiB, overlapping 4 KiB and unchanged
+tail matched while the interrupted request still owned its buffer. The
+provider had admitted 135,168 bytes in two writes then 266,240 in three,
+confirming a separate 128 KiB retry. No worker or admitted write remained.
+Both load phases accepted 16 of 16 resets. The provider counted six and seven
+queued writes detached respectively. The disk was removed and the original
+reservation restored. The fixture was alone on the adapter.
 
 **VM result on 0.4.948.1 (Driver Verifier flags `0x209bb`):** `ram-reset` passed 5/5. Under
 load Storport accepted 16 of 16 bus resets (longest 0.6 ms) and 16 of 16 break-reservation
@@ -1864,10 +1894,9 @@ fixture. The QueueCache production package still needs its own qualification.
 
 **Verification gap:**
 
-1. On the VM, an upgrade with the lab installer is not recorded separately.
-2. Refusal before any change on Arm64 Windows 11, Windows 11 23H2 or older, and (production)
+1. Refusal before any change on Arm64 Windows 11, Windows 11 23H2 or older, and (production)
    Windows Server: Setup exit code 1, no files, no registration change.
-3. Publisher-dependent: a Partner Center submission of the CAB, the returned files'
+2. Publisher-dependent: a Partner Center submission of the CAB, the returned files'
    layout and signer (the checks assume the attestation key usage and Microsoft Root
    Certificate Authority 2010), `Assemble-ProductionPackage.ps1` on them, and the resulting
    installer with test signing off, Secure Boot and Memory Integrity on: clean install,
@@ -1909,8 +1938,28 @@ build already the newest and exited 0.
 
 **R14a verification.** Mocked updater and setup outcome tests passed on Linux
 with PowerShell 7.6.11. The earlier VM checks covered only R14 no-change outcomes.
-Windows PowerShell 5.1, the wrapper, prompts, UAC, actual downloads, installation
-and reinstall remain unverified for R14a.
+On Windows PowerShell 5.1, the mock cases passed and the wrapper checked the
+live list unattended. Stable kept 0.4.948.1 over 0.4.932.1 (exit 0). IncludeBeta
+reported 0.4.953.1 and required an interactive session (exit 1). Neither check
+downloaded the installer. Prompts, UAC, real downloads and reinstall through
+the updater remain unverified.
+
+## Ordered TRIM failed on one test disk (R18, open)
+
+On 0.4.954.1 under Driver Verifier, `flush-order` on the Q: test disk stopped
+at the held-group TRIM check. The provider reported TRIM support. The queued
+count stayed at two, sent advanced from one to two, pending fell from one
+to zero, and failures rose from zero to one. No request was dropped. The
+draining epoch advanced beyond the held group. This records a failed lower
+completion. The counters do not include its status code. The runner originally
+reported that the request was never sent. It now distinguishes these failures
+and reports both counter samples. The pass conditions are unchanged.
+
+On the same build the lab VHDX volume W: passed 28/28 ordering checks,
+including the shadow copy and TRIM checks. Both runs restored the test setup.
+The cause on Q: is unresolved. Capture the lower completion status and device
+capabilities on that path before attributing the difference to the device or
+the driver.
 
 ## Verification record
 

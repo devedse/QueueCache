@@ -304,6 +304,7 @@ ACL (SYSTEM and Administrators).
 | RAM disk Create, Query, Read, Write, Publish, Freeze, Thaw, Remove, SetReadOnly, StartupSession, SetTiming | Service, app | Supported configuration | Administrator | Kept |
 | RAM disk Capabilities, Enumerate, Statistics, PhysicalMap, Coordination, AsyncReads; SetCoordination, SetAsyncReads | Service, app; runner | Observation; tuning | Administrator | Kept |
 | RAM disk `DeveloperCreateAllocationFailure` (0x100) | Runner | Destructive test action (one request) | Administrator | **Refused** |
+| RAM disk `DeveloperResetProbe` (0x107) | `ram-reset` | One bounded worker hold and inspection on a fresh isolated fixture, reset counts | Administrator | **Refused** |
 
 Distribution omits the private hook state and injection branches in both drivers.
 Reserved control numbers and diagnostic layouts remain compatible. The observation
