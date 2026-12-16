@@ -22,8 +22,8 @@
     <!-- One output per variant, so a package can never take one driver of each. -->
     <OutDir>$(MSBuildProjectDirectory)\..\..\artifacts\ramdisk\$(QueueCacheVariant)\$(Configuration)\</OutDir>
     <IntDir>$(MSBuildProjectDirectory)\..\..\artifacts\obj\ramdisk\$(QueueCacheVariant)\$(Configuration)\</IntDir>
-    <QueueCacheLabControls Condition="'$(QueueCacheVariant)'=='Lab'">1</QueueCacheLabControls>
-    <QueueCacheLabControls Condition="'$(QueueCacheVariant)'=='Distribution'">0</QueueCacheLabControls>
+    <QueueCacheLabControls Condition="'$(QueueCacheLabControls)'=='' and '$(QueueCacheVariant)'=='Lab'">1</QueueCacheLabControls>
+    <QueueCacheLabControls Condition="'$(QueueCacheLabControls)'=='' and '$(QueueCacheVariant)'=='Distribution'">0</QueueCacheLabControls>
     <TargetName>qcramdisk</TargetName><SignMode>Off</SignMode><EnableInf2Cat>false</EnableInf2Cat>
     <BuildVersion Condition="'$(BuildVersion)'==''">0.1.0.0</BuildVersion>
     <BuildVersionNumeric>$([System.String]::Copy('$(BuildVersion)').Replace('.', ','))</BuildVersionNumeric>
@@ -31,14 +31,18 @@
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard>stdcpp17</LanguageStandard><ExceptionHandling>false</ExceptionHandling><RuntimeTypeInfo>false</RuntimeTypeInfo><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><PreprocessorDefinitions>QCACHE_LAB_CONTROLS=$(QueueCacheLabControls);POOL_NX_OPTIN=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
     <Link><AdditionalDependencies>storport.lib;%(AdditionalDependencies)</AdditionalDependencies><GenerateDebugInformation>true</GenerateDebugInformation></Link>
-    <ResourceCompile><AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ResourceCompile>
+    <ResourceCompile><PreprocessorDefinitions>QCACHE_LAB_CONTROLS=$(QueueCacheLabControls);%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup><ClCompile Include="ramdisk.cpp" /><ClCompile Include="disk.cpp" /><ClCompile Include="transfer.cpp" /><ClCompile Include="scsi.cpp" /><ClCompile Include="control.cpp" /><ResourceCompile Include="..\qcache\qcache.rc" /></ItemGroup>
+  <ItemGroup><ClCompile Include="..\shared\buildvariant.cpp" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-  <Target Name="CheckQueueCacheVariant" BeforeTargets="PrepareForBuild">
+  <Target Name="CheckQueueCacheVariant" BeforeTargets="PrepareForBuild;ClCompile;ResourceCompile">
     <Error Condition="'$(QueueCacheVariant)'!='Lab' and '$(QueueCacheVariant)'!='Distribution'" Text="QueueCacheVariant must be Lab or Distribution, not '$(QueueCacheVariant)'." />
+    <!-- A global property overrides project assignments. Compare as strings (MSBuild equates 01 and 1). -->
+    <Error Condition="'$(QueueCacheVariant):$(QueueCacheLabControls)'!='Lab:1' and '$(QueueCacheVariant):$(QueueCacheLabControls)'!='Distribution:0'"
+           Text="QueueCacheLabControls=$(QueueCacheLabControls) contradicts QueueCacheVariant=$(QueueCacheVariant). Use Lab:1 or Distribution:0." />
   </Target>
   <Target Name="WriteQueueCacheVersion" BeforeTargets="ResourceCompile">
-    <WriteLinesToFile File="$(IntDir)qcache-version.h" Lines="#define QCACHE_VERSION_STRING &quot;$(BuildVersion)&quot;;#define QCACHE_VERSION_NUMERIC $(BuildVersionNumeric);#define QCACHE_ORIGINAL_FILENAME &quot;qcramdisk.sys&quot;;#define QCACHE_DESCRIPTION &quot;QueueCache managed RAM disk provider&quot;;#define QCACHE_VARIANT_COMMENT &quot;QueueCache variant $(QueueCacheVariant)&quot;" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <WriteLinesToFile File="$(IntDir)qcache-version.h" Lines="#define QCACHE_VERSION_STRING &quot;$(BuildVersion)&quot;;#define QCACHE_VERSION_NUMERIC $(BuildVersionNumeric);#define QCACHE_ORIGINAL_FILENAME &quot;qcramdisk.sys&quot;;#define QCACHE_DESCRIPTION &quot;QueueCache managed RAM disk provider&quot;" Overwrite="true" WriteOnlyWhenDifferent="true" />
   </Target>
 </Project>

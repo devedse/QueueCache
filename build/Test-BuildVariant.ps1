@@ -1,8 +1,6 @@
 #Requires -Version 7
-# Lab and Distribution build variants (stabilization R12). The drivers cannot be built here, so the projects,
-# build script and workflow are checked as text, and the package checks run for real on synthetic packages: a
-# package or submission CAB of an unspecified, wrong or mixed variant must be rejected. Runs on Linux too
-# (pwsh -File build/Test-BuildVariant.ps1). Never builds, signs or installs anything.
+# Exercise both projects' MSBuild settings without a WDK and run real package checks on
+# synthetic inputs. Runs on Linux too. Never compiles, signs or installs a driver.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 function Read-Text([string]$Path)
@@ -26,23 +24,86 @@ function Assert-Rejected([scriptblock]$Action, [string]$Pattern, [string]$Label)
     throw "$Label was accepted."
 }
 
-# Both drivers: Lab unless asked, one output directory per variant, the variant compiled in and recorded.
-foreach ($project in 'driver/qcache/QueueCache.Driver.vcxproj', 'driver/ramdisk/QueueCache.RamDisk.vcxproj')
+function Test-ProjectVariant([string]$Project, [string]$Configuration, [string]$Variant, [string]$Controls, [string]$ErrorPattern)
 {
-    $text = Read-Text $project
-    if ($text -notmatch [regex]::Escape("<QueueCacheVariant Condition=`"'`$(QueueCacheVariant)'==''`">Lab</QueueCacheVariant>") -or
-        $text -notmatch [regex]::Escape("<QueueCacheLabControls Condition=`"'`$(QueueCacheVariant)'=='Lab'`">1</QueueCacheLabControls>") -or
-        $text -notmatch [regex]::Escape("<QueueCacheLabControls Condition=`"'`$(QueueCacheVariant)'=='Distribution'`">0</QueueCacheLabControls>") -or
-        $text -notmatch [regex]::Escape('QCACHE_LAB_CONTROLS=$(QueueCacheLabControls);') -or
-        @([regex]::Matches($text, '<(OutDir|IntDir)>[^<]*\\\$\(QueueCacheVariant\)\\\$\(Configuration\)\\</\1>')).Count -ne 2 -or
-        $text -notmatch [regex]::Escape("Condition=`"'`$(QueueCacheVariant)'!='Lab' and '`$(QueueCacheVariant)'!='Distribution'`"") -or
-        $text -notmatch [regex]::Escape('#define QCACHE_VARIANT_COMMENT &quot;QueueCache variant $(QueueCacheVariant)&quot;'))
+    # Empty VC imports leave the project's own properties, item definitions and validation target intact.
+    $arguments = @('msbuild', (Join-Path $root $Project), '-nologo', "-p:VCTargetsPath=$scratch",
+        "-p:Configuration=$Configuration", '-t:PrepareForBuild', '-getProperty:QueueCacheVariant', '-getItem:ClCompile,ResourceCompile')
+    if ($Variant) { $arguments += "-p:QueueCacheVariant=$Variant" }
+    if ($Controls) { $arguments += "-p:QueueCacheLabControls=$Controls" }
+    $PSNativeCommandUseErrorActionPreference = $false
+    $result = & dotnet @arguments 2>&1 | Out-String
+    if ($ErrorPattern)
     {
-        throw "$project must default to Lab, define QCACHE_LAB_CONTROLS, separate outputs and record the variant."
+        if (!$LASTEXITCODE -or $result -notlike $ErrorPattern)
+        {
+            throw "$Project should reject $Variant/$Controls in $Configuration. $result"
+        }
+        return
+    }
+    if ($LASTEXITCODE) { throw "$Project failed for $Variant/$Controls in $Configuration. $result" }
+    $evaluation = $result | ConvertFrom-Json
+    if (!$Variant) { $Variant = 'Lab' }
+    if ($evaluation.Properties.QueueCacheVariant -cne $Variant) { throw "$Project did not select $Variant." }
+    $items = $evaluation.Items
+    $expected = if ($Variant -ceq 'Distribution') { '0' } else { '1' }
+    if ('buildvariant' -cnotin $items.ClCompile.Filename -or
+        !$items.ResourceCompile -or @($items.ClCompile | Where-Object TreatWarningAsError -ne 'true').Count)
+    {
+        throw "$Project must compile the capability marker and version resource with C++ warnings as errors."
+    }
+    foreach ($item in $items.ClCompile + $items.ResourceCompile)
+    {
+        $flags = @($item.PreprocessorDefinitions.Split(';') -clike 'QCACHE_LAB_CONTROLS*')
+        if ($flags.Count -ne 1 -or $flags[0] -cne "QCACHE_LAB_CONTROLS=$expected")
+        {
+            throw "$Project $($item.Identity) has incorrect Lab controls for '$Variant' in $Configuration."
+        }
     }
 }
+
+# Use a copy of a local PE as a fixture. Replace one section and stand in only
+# for the Windows version API. The package check reads the real section bytes.
+function Test-CapabilityMarker
+{
+    $path = Join-Path $scratch 'fixture.sys'
+    $bytes = [IO.File]::ReadAllBytes([System.Reflection.PortableExecutable.PEReader].Assembly.Location)
+    $pe = [System.Reflection.PortableExecutable.PEReader]::new([IO.MemoryStream]::new($bytes))
+    try
+    {
+        $header = $pe.PEHeaders.PEHeaderStartOffset + $pe.PEHeaders.CoffHeader.SizeOfOptionalHeader
+        $data = $pe.PEHeaders.SectionHeaders[0].PointerToRawData
+    }
+    finally { $pe.Dispose() }
+    function Get-Item([string]$LiteralPath)
+    {
+        return @{ FullName = $LiteralPath; VersionInfo = @{ Comments = "QueueCache variant $fixtureVariant" } }
+    }
+    $check = "$PSScriptRoot/Test-DriverVariant.ps1"
+    $fixtureVariant = 'Distribution'
+    [IO.File]::WriteAllBytes($path, $bytes)
+    Assert-Rejected { & $check -Driver $path -Variant $fixtureVariant } '*must have one .qcbuild*' 'Missing capability marker'
+    [Text.Encoding]::ASCII.GetBytes('.qcbuild').CopyTo($bytes, $header)
+    [BitConverter]::GetBytes([int]4).CopyTo($bytes, $header + 8)
+    [Text.Encoding]::ASCII.GetBytes('QCV').CopyTo($bytes, $data)
+    foreach ($fixtureVariant in 'Lab', 'Distribution')
+    {
+        $bytes[$data + 3] = [byte]($fixtureVariant -ceq 'Lab')
+        [IO.File]::WriteAllBytes($path, $bytes)
+        & $check -Driver $path -Variant $fixtureVariant
+        $bytes[$data + 3] = 1 - $bytes[$data + 3]
+        [IO.File]::WriteAllBytes($path, $bytes)
+        Assert-Rejected { & $check -Driver $path -Variant $fixtureVariant } '*capability marker disagrees*' "Contradictory $fixtureVariant comment"
+    }
+    $bytes[$data + 3] = 2
+    [IO.File]::WriteAllBytes($path, $bytes)
+    Assert-Rejected { & $check -Driver $path -Variant Distribution } '*capability marker disagrees*' 'Invalid capability bit'
+}
+
 if ((Read-Text 'driver/qcache/qcache.rc') -notmatch '(?m)^\s+VALUE "Comments", QCACHE_VARIANT_COMMENT$' -or
     (Read-Text 'driver/shared/buildvariant.h') -notmatch '#error QCACHE_LAB_CONTROLS must be' -or
+    (Read-Text 'driver/shared/buildvariant.cpp') -notmatch 'QcBuildVariant.+QCACHE_LAB_CONTROLS' -or
+    (Read-Text 'driver/qcache/budget.cpp') -notmatch '#include "../shared/buildvariant.h"' -or
     (Read-Text 'driver/qcache/writecache.h') -notmatch '#include "../shared/buildvariant.h"' -or
     (Read-Text 'driver/qcache/driver.cpp') -notmatch '#include "../shared/buildvariant.h"' -or
     (Read-Text 'driver/ramdisk/provider.h') -notmatch '#include "../shared/buildvariant.h"')
@@ -76,6 +137,32 @@ if (@([regex]::Matches($workflow, '-Variant ')).Count -ne 1 -or $distribution -l
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "qcache-variant-$([guid]::NewGuid().ToString('N'))"
 try
 {
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    foreach ($name in 'Microsoft.Cpp.Default.props', 'Microsoft.Cpp.props')
+    {
+        Set-Content (Join-Path $scratch $name) '<Project />'
+    }
+    Set-Content (Join-Path $scratch 'Microsoft.Cpp.targets') '<Project><Target Name="PrepareForBuild" /></Project>'
+    foreach ($project in 'driver/qcache/QueueCache.Driver.vcxproj', 'driver/ramdisk/QueueCache.RamDisk.vcxproj')
+    {
+        if (@([regex]::Matches((Read-Text $project), '<(OutDir|IntDir)>[^<]*\\\$\(QueueCacheVariant\)\\\$\(Configuration\)\\</\1>')).Count -ne 2)
+        {
+            throw "$project must separate variant outputs."
+        }
+        foreach ($configuration in 'Debug', 'Release')
+        {
+            Test-ProjectVariant $project $configuration '' ''
+            Test-ProjectVariant $project $configuration Distribution ''
+            Test-ProjectVariant $project $configuration Distribution 1 '*contradicts QueueCacheVariant=Distribution*'
+            Test-ProjectVariant $project $configuration Lab 0 '*contradicts QueueCacheVariant=Lab*'
+        }
+        Test-ProjectVariant $project Release Unknown '' '*QueueCacheVariant must be*'
+        Test-ProjectVariant $project Release Lab '01' '*contradicts QueueCacheVariant=Lab*'
+        Test-ProjectVariant $project Release Lab 1
+        Test-ProjectVariant $project Debug Distribution 0
+    }
+    Test-CapabilityMarker
+
     # A file without a version resource (a driver built before R12 looks the same) is no variant.
     $plain = New-Item -ItemType File -Path (Join-Path $scratch 'plain.sys') -Force
     foreach ($variant in 'Lab', 'Distribution')

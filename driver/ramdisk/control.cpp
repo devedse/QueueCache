@@ -171,8 +171,10 @@ void ServiceRequest(PVOID extension, PVOID requestIrp)
             reply->TransferBytes = QcRamTransferBytes; status = STATUS_SUCCESS;
             if (command.Action == QcRamCapabilities)
             {
+#if QCACHE_LAB_CONTROLS
                 reply->Resource = adapter->LastAllocationFailureResource;
                 reply->Generation = adapter->InjectedAllocationFailures; reply->Transfers = adapter->LastAllocationFailureSlabs;
+#endif
                 reply->Flags = QcRamStatisticsSupported | QcRamPhysicalMapSupported;
             }
             if (command.Action == QcRamStartupSession) status = StartupSession(&reply->Epoch, &reply->Generation);
@@ -182,8 +184,10 @@ void ServiceRequest(PVOID extension, PVOID requestIrp)
         // counted (the Capabilities proof fields stay zero); the action number stays reserved. Only this reply tells
         // the variant: a new Capabilities flag would fail older management's strict decode (see ramdiskprotocol.h).
         else if (command.Action == QcRamDeveloperCreateAllocationFailure) status = STATUS_NOT_SUPPORTED;
-#endif
+        else if (command.Action == QcRamCreate)
+#else
         else if (command.Action == QcRamCreate || command.Action == QcRamDeveloperCreateAllocationFailure)
+#endif
         {
             ULONG slot = QcRamMaxDisks; bool duplicate = false;
             for (ULONG i = 0; i < QcRamMaxDisks; ++i)
@@ -192,14 +196,17 @@ void ServiceRequest(PVOID extension, PVOID requestIrp)
                 if (!disk && slot == QcRamMaxDisks) slot = i;
                 if (disk && IsEqualGUID(disk->Resource, command.Resource)) duplicate = true;
             }
+#if QCACHE_LAB_CONTROLS
             if (command.Action == QcRamDeveloperCreateAllocationFailure && (!command.Offset || command.Offset > MAXULONG ||
                 input != sizeof(*reply) || output != sizeof(*reply))) status = STATUS_INVALID_PARAMETER;
-            else if (duplicate) status = STATUS_OBJECT_NAME_COLLISION;
+            else
+#endif
+            if (duplicate) status = STATUS_OBJECT_NAME_COLLISION;
             else if (slot == QcRamMaxDisks) status = STATUS_INSUFFICIENT_RESOURCES;
             else
             {
-                DISK* disk = nullptr; status = AllocateDisk(adapter, &command, irp, &disk,
-                    command.Action == QcRamDeveloperCreateAllocationFailure ? static_cast<ULONG>(command.Offset) : 0);
+                DISK* disk = nullptr;
+                status = AllocateDisk(adapter, &command, irp, &disk);
                 if (NT_SUCCESS(status))
                 {
                     // Registered before publication: no volume, so no Direct request, exists yet.

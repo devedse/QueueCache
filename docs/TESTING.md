@@ -47,9 +47,16 @@ and runs the updater's explanation of each code; it also runs on Linux
 updater's channel choice, release selection, pagination, installed-version decision and
 existing download checks on synthetic release lists, with GitHub, the download, the
 installed version, the console and the installer launch replaced, and checks that the
-wrapper passes its arguments on. It also includes `build/Test-BuildVariant.ps1`
-(also on Linux): the driver projects default to Lab and separate the variants' outputs, and
-synthetic packages and CAB manifests of an unspecified, wrong or mixed variant are rejected.
+wrapper passes its arguments on.
+
+Run `pwsh build/Test-BuildVariant.ps1` with the .NET SDK on Linux or Windows (also
+part of packaging). It substitutes empty VC imports and runs each project's MSBuild
+validation in Debug and Release. Check that Lab is the default, output paths are
+separate, C++ warnings are errors and C++ and RC receive the same flag. Distribution
+with `QueueCacheLabControls=1` and Lab with `0` must both fail. Synthetic PE files
+exercise missing and contradictory capability markers. Synthetic packages and CAB
+manifests exercise missing, wrong and mixed variants.
+
 `build/Test-ProductionPackage.ps1` (stabilization R13; Windows PowerShell 5.1 and PowerShell 7,
 also on Linux: `pwsh -File build/Test-ProductionPackage.ps1`) checks the installer's platform
 directives and production refusals as text, and that `Install-Driver.ps1` decides the package
@@ -63,13 +70,15 @@ mutations of those checks made it fail. `build/Test-SetupNative.ps1` also reads 
 Windows version, edition and native machine as setup does, compares them with the registry,
 and reads a real signature (the .NET host's) as the production check does.
 For each native driver, `build/Build-DriverPackages.ps1` checks the version, the build
-variant in its version resource, native x64 PE headers and CodeView GUID/age against the PDB,
+variant against both the version resource and the compiled `.qcbuild` marker,
+native x64 PE headers and CodeView GUID/age against the PDB,
 stamps the UTC date and build version with StampInf, runs InfVerif /h and generates a catalog
-with Inf2Cat for Windows 11 x64 24H2 and 25H2. Release CI builds the drivers a second time
-as [Distribution](DEVELOPMENT.md#lab-and-distribution-builds) for the separate unsigned CAB,
-uses 7-Zip to extract it, checks its manifest and both drivers' variant, the eight files
-against their validated inputs by SHA-256, that swapping PDBs fails, and that setup's catalog
-check finds each driver and INF in Inf2Cat's catalog (and not the other driver). Lab signing
+with Inf2Cat for Windows 11 x64 24H2 and 25H2. Debug and Release CI build both Lab
+and [Distribution](DEVELOPMENT.md#lab-and-distribution-builds). Only Release makes
+the separate unsigned CAB. CI extracts it with 7-Zip and checks its manifest, both
+drivers' variants and the SHA-256 hashes of all eight files against their validated
+inputs. It checks that swapping PDBs fails and that setup finds each driver and INF
+in Inf2Cat's catalog and rejects the other driver. Lab signing
 checks, on SignTool's real output, that each signed driver is its unsigned binary plus a
 signature (the rule production assembly applies to Microsoft's) and that the regenerated RAM
 disk catalog lists the signed driver and its INF. See the
@@ -109,6 +118,15 @@ build has no delays, faults, gates or other lab hooks
 driver is a Distribution build, and every case that needs a hook fails with "Lab controls
 are not available in this Distribution build of the QueueCache driver"; none passes
 without its hook.
+
+For R12a, inspect both Distribution binaries for absent injection paths in Debug
+and Release. On a test installation with verified hashes, check each refused action
+in the [control table](DEVELOPMENT.md#lab-and-distribution-builds), including faults
+1–14, the TRIM hold combined with lookup and async, ordering mode 2, synthetic paging
+and RAM-disk allocation failure. Expect `STATUS_NOT_SUPPORTED` and unchanged state
+and counters for the hooks. Check that `DiagnosticMode` is ignored, ordering modes
+0 and 1 and ordinary TRIM bits read back, and ordinary RAM-disk creation still works.
+
 Run correctness checks of new driver code under Driver Verifier
 (`verifier /flags 0x209bb /driver <filter>.sys qcramdisk.sys`, restart). For any
 performance number, Verifier must be off (`verifier /reset`, restart): it slows

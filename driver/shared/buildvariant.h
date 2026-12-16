@@ -10,4 +10,8 @@
 // A translation unit without the definition does not compile, so no build silently picks a variant.
 #if !defined(QCACHE_LAB_CONTROLS) || (QCACHE_LAB_CONTROLS != 0 && QCACHE_LAB_CONTROLS != 1)
 #error QCACHE_LAB_CONTROLS must be 1 (QueueCacheVariant=Lab) or 0 (QueueCacheVariant=Distribution).
+#elif QCACHE_LAB_CONTROLS
+#pragma detect_mismatch("QCACHE_LAB_CONTROLS", "1")
+#else
+#pragma detect_mismatch("QCACHE_LAB_CONTROLS", "0")
 #endif

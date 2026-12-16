@@ -75,8 +75,10 @@ struct ADAPTER
     DISK* Disks[QcRamMaxDisks];
     GUID Epoch;
     ULONGLONG NextCreation;
+#if QCACHE_LAB_CONTROLS
     GUID LastAllocationFailureResource;
     ULONGLONG InjectedAllocationFailures, LastAllocationFailureSlabs;
+#endif
     BOOLEAN Stopped;
     WORKER Workers[MaxWorkers];
     ULONG WorkerCount;
@@ -97,7 +99,7 @@ DISK* ReferenceDisk(ADAPTER* adapter, ULONG slot, bool published);
 void DereferenceDisk(DISK* disk);
 void WaitReferences(DISK* disk); // After removing the disk from the table; PASSIVE_LEVEL.
 void DrainWrites(DISK* disk);
-NTSTATUS AllocateDisk(ADAPTER* adapter, const QC_RAM_REQUEST* request, PIRP irp, DISK** result, ULONG failAfterSlabs);
+NTSTATUS AllocateDisk(ADAPTER* adapter, const QC_RAM_REQUEST* request, PIRP irp, DISK** result);
 void FreeDisk(DISK* disk);
 void UnregisterView(DISK* disk); // PASSIVE_LEVEL; also run by FreeDisk.
 void RegisterView(ADAPTER* adapter, DISK* disk);

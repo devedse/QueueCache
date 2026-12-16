@@ -301,6 +301,7 @@ static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingFileBypasses) == QcDiagnosticsV
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, LowerAllocationRetries) == QcDiagnosticsV10Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingAdmittedWrites) == QcDiagnosticsV9Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, LabGateState) == QcDiagnosticsV8Size);
+#if QCACHE_LAB_CONTROLS
 // LabGateState: 0 disarmed, 1 armed, 2 holding a submitted overlapping drain, 3 released.
 enum : ULONG
 {
@@ -310,14 +311,17 @@ enum : ULONG
     QcLabGateReleased
 };
 static constexpr ULONG QcLabGateMaxHoldMs = 5000, QcLabGateMaxBytes = 1024 * 1024;
+#endif
 // About 5 s of consecutive failed lower IRP builds before a drain/flush faults the cache.
 static constexpr ULONG QcLowerAllocationAttempts = 250, QcLowerAllocationBackoffMs = 20;
+#if QCACHE_LAB_CONTROLS
 // Lab fault 8 simulates this many failed builds on one drain batch; 9 fails every build until cleared.
 static constexpr ULONG QcLabAllocationFailures = 3;
 static_assert(QcLabAllocationFailures < QcLowerAllocationAttempts);
 // Lab faults 12-14 (stabilization R5): the next start of a cache's offloaded-request threads and drainers fails, as
 // if thread creation had failed, at its first creation, after half the offloaded-request threads, or at its last.
 static constexpr ULONG QcLabWorkerStartFirst = 12, QcLabWorkerStartMiddle = 13, QcLabWorkerStartLast = 14;
+#endif
 // Stabilization R9: Configure's refusal on a volume attached without its shutdown notification (ShutdownRegistered).
 // No other Configure failure returns it, so management names the cause (ERROR_NOT_READY, CacheControlFailure).
 static constexpr NTSTATUS QcCachingUnavailable = STATUS_DEVICE_NOT_READY;
@@ -477,7 +481,9 @@ static_assert(!QcLabOnlyControl(QcLabFlushOrder, 0) && !QcLabOnlyControl(QcLabFl
 // stall the ordered request path. The lab switches still set any value for A/B.
 static constexpr LONG QcDefaultReadAware = 2;
 static constexpr LONG QcDefaultTrimMode = QcTrimLookup | QcTrimAsync;
+#if QCACHE_LAB_CONTROLS
 static constexpr ULONG QcTrimLabHoldMs = 2000;
+#endif
 static constexpr ULONG QcReadAwareHoldMs = 10;
 static constexpr ULONG QcTrimFenceSlots = 16;
 struct QC_TRIM_FENCE
@@ -614,9 +620,11 @@ struct QC_CACHE
     LONG FlushOrderMode; // Writes hold Mutex and RoutingLock; dispatch reads under RoutingLock.
     ULONGLONG WriteEpoch, DrainEpoch;
     BOOLEAN EpochHasWrites, EpochFlushInFlight;
+#if QCACHE_LAB_CONTROLS
     // Mutex. Lab mode 2 (#31): the frontier group sent a write without FUA, or a TRIM, so it
     // needs a lower flush; and whether the lower device reported write-through support.
     BOOLEAN EpochNeedsFlush, LowerWriteThrough;
+#endif
     ULONG EpochWaiters;
     // Mutex. Offloaded explicit flushes not yet completed (plan 217), and restarts of the group numbers
     // at 1 (FreeSlots, mode change; only at a drained, disabled boundary or teardown).
@@ -751,17 +759,21 @@ struct QC_CACHE
     // Media-changing controls forwarded without waiting and not yet completed below.
     // While any is in flight, read misses are not kept (they could predate its change).
     volatile LONG ControlsInFlight;
+#if QCACHE_LAB_CONTROLS
     ULONG DelayMs, InjectFault;
     // Lab range gate. State/range/hold under Mutex; sequences written once each.
     ULONG LabGateState, LabGateHoldMs, LabGateMode; // Mode: 0 success, 1 report failure, 2 short transfer.
     LONGLONG LabGateStart, LabGateEnd;
     volatile LONG64 LabSequence, LabGateHits, LabGateOldSubmitSeq, LabGateOldLowerDoneSeq, LabGateOldRetireSeq;
     volatile LONG64 LabGateDirectWaitSeq, LabGateDirectSubmitSeq, LabGateDirectDoneSeq;
+#endif
     // T085 range sets. RangeLock (spin lock) because dispatch reads the reference
     // set at up to DISPATCH_LEVEL for classification counters.
     KSPIN_LOCK RangeLock;
     ULONG ForceDirectCount, ReferenceCount;
+#if QCACHE_LAB_CONTROLS
     volatile LONG ForceDirectPaging; // RangeLock writes; idle routing reads, lab-only override.
+#endif
     QC_SAFE_PAGING SafePaging; // Mutex; never read from dispatch.
     volatile LONG64 PagingFileWriteRequests, PagingWriteNoFileObject, PagingWriteHighIrql;
     QC_SPECIAL_RANGE ForceDirect[QcSpecialRangeMax], Reference[QcSpecialRangeMax];

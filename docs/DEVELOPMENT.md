@@ -250,15 +250,18 @@ Every native build is one of two variants, independent of Debug and Release
 | **Distribution** | Compiled out. Their control numbers stay reserved and are refused with `STATUS_NOT_SUPPORTED` before anything is read or changed | The unsigned attestation CAB, and the [production package](#production-packages-and-the-publisher-handoff) made from Microsoft's signed copies of it |
 
 `./build/Build.ps1 -Variant Distribution` (default `Lab`) passes MSBuild's
-`QueueCacheVariant` to both driver projects. They define `QCACHE_LAB_CONTROLS` (1 or 0;
-`driver/shared/buildvariant.h` stops a compile without it), build into
+`QueueCacheVariant` to both driver projects. They reject contradictory
+`QueueCacheLabControls` overrides and define `QCACHE_LAB_CONTROLS` for C++ and RC
+(1 for Lab, 0 for Distribution). The linker rejects mismatched variants among
+objects using `driver/shared/buildvariant.h`. The projects build into
 `artifacts/driver/current/<variant>/<configuration>` and
 `artifacts/ramdisk/<variant>/<configuration>`, and record the variant in each driver's
 version resource (*Comments*: `QueueCache variant Lab` or `QueueCache variant
 Distribution`). A Distribution build makes only the two drivers, staged under
 `artifacts/distribution`, and from Release the attestation CAB with a manifest beside
 it; the lab package records `variant` in `build-info.json`. `build/Test-DriverVariant.ps1`
-reads the variant from the binaries, so `Build-DriverPackages.ps1`, `Test-PackageLayout.ps1`
+checks the comment and the C++ capability marker in each SYS's `.qcbuild` section
+against the requested variant. Thus `Build-DriverPackages.ps1`, `Test-PackageLayout.ps1`
 (lab signing and a lab installer require Lab, a production package Distribution) and
 `Test-DriverCab.ps1` (Distribution only)
 reject an unspecified, wrong or mixed set. `build/Test-BuildVariant.ps1` checks this,
@@ -302,12 +305,10 @@ ACL (SYSTEM and Administrators).
 | RAM disk Capabilities, Enumerate, Statistics, PhysicalMap, Coordination, AsyncReads; SetCoordination, SetAsyncReads | Service, app; runner | Observation; tuning | Administrator | Kept |
 | RAM disk `DeveloperCreateAllocationFailure` (0x100) | Runner | Destructive test action (one request) | Administrator | **Refused** |
 
-In a Distribution build the refused controls' code and the free-order reset are compiled
-out. The fields they set (`DelayMs`, `InjectFault`, the drain gate's state,
-`ForceDirectPaging`, `DiagnosticMode`, the RAM disk's failure counters) stay and keep their
-initial values, so the checks in the drain, paging and setup paths stay compiled but never
-fire. The observation IOCTLs keep `FILE_ANY_ACCESS`: a different access field is a
-different IOCTL code, an ABI decision left to the maintainers
+Distribution omits the private hook state and injection branches in both drivers.
+Reserved control numbers and diagnostic layouts remain compatible. The observation
+IOCTLs keep `FILE_ANY_ACCESS`. Changing access would change the IOCTL code, an ABI
+decision left to the maintainers
 ([open decisions](#maintainer-decisions-before-a-production-release)).
 
 Every package records how its drivers are signed in `build-info.json` (`signing`, since

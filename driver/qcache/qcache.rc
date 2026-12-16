@@ -1,5 +1,14 @@
 #include <winver.h>
 #include "qcache-version.h"
+#ifndef QCACHE_LAB_CONTROLS
+#error Missing QueueCache variant
+#elif QCACHE_LAB_CONTROLS == 1
+#define QCACHE_VARIANT_COMMENT "QueueCache variant Lab"
+#elif QCACHE_LAB_CONTROLS == 0
+#define QCACHE_VARIANT_COMMENT "QueueCache variant Distribution"
+#else
+#error Invalid QueueCache variant
+#endif
 #ifdef QCACHE_MESSAGE_TABLE // The RAM disk shares this file but has no event log messages.
 #include "qcachemsg.rc" // Event log message table (qcachemsg.mc).
 #endif
@@ -27,8 +36,7 @@ BEGIN
    VALUE "ProductVersion", QCACHE_VERSION_STRING
    VALUE "ProductName", "QueueCache\0"
    VALUE "OriginalFilename", QCACHE_ORIGINAL_FILENAME
-   // Stabilization R12: the build variant (driver/shared/buildvariant.h); packaging checks it. No default: a
-   // version header without it does not compile.
+   // Packaging checks this against the C++ capability marker in .qcbuild.
    VALUE "Comments", QCACHE_VARIANT_COMMENT
   END
  END

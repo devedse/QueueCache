@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <ntifs.h>
 #include <wdmsec.h>
+#include "../shared/buildvariant.h"
 #include "../shared/budgetprotocol.h"
 #include "../shared/memorybudget.h"
 #include "../shared/startupepoch.h"
@@ -45,7 +46,12 @@ NTSTATUS QcBudgetInitialize(PDRIVER_OBJECT driver, bool labNoControlDevice)
     // ControlDevice stays null (QcBudgetOwnsDevice, QcBudgetDestroy), so no RAM disk can reach the budget, and each
     // of its requests is refused (it cannot open the device).
     PDEVICE_OBJECT device = nullptr;
-    auto status = labNoControlDevice ? STATUS_INSUFFICIENT_RESOURCES : IoCreateDeviceSecure(driver, 0, &name,
+#if QCACHE_LAB_CONTROLS
+    if (labNoControlDevice) return STATUS_INSUFFICIENT_RESOURCES;
+#else
+    UNREFERENCED_PARAMETER(labNoControlDevice);
+#endif
+    auto status = IoCreateDeviceSecure(driver, 0, &name,
         FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &security, &ControlClass, &device);
     if (!NT_SUCCESS(status)) return status;
     ControlDevice = device; // Before it can be opened: dispatch tells it from the volume filters by this pointer.

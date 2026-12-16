@@ -63,15 +63,16 @@ struct QC_EXTENSION
 static WCHAR ExpectedDriverKey[512];
 static UNICODE_STRING AllowedDriverKey;
 static BOOLEAN ClassCoverage, LegacySelector;
+#if QCACHE_LAB_CONTROLS
 // Lab bisection aid for the volume-filter branch (service value DiagnosticMode, read
 // once at load): 1 = attach as a pure pass-through filter (no cache, no threads),
 // 2 = do not mirror DO_POWER_PAGABLE, 4 = skip paging classification at dispatch (and its counters, V34's included),
 // 8 = never query the length/geometry (see EnsureDeviceGeometry). Lab faults for the
 // optional setup steps (stabilization R9): 16 = no budget control device, 32 = every
 // volume attached as if its shutdown notification failed (no cache), 64 = no volume
-// attached, as if each request worker failed to start. Lab builds only (stabilization R12):
-// a Distribution build never reads the value, so it stays 0 and none of these applies.
+// attached, as if each request worker failed to start.
 static ULONG DiagnosticMode;
+#endif
 extern "C" DRIVER_INITIALIZE DriverEntry;
 DRIVER_ADD_DEVICE QcAddDevice;
 DRIVER_DISPATCH QcDispatch;
@@ -775,8 +776,10 @@ static void RequestWorker(PVOID context)
             QcCacheSnapshot(&ext->Cache, &state);
             // Direct I/O must not overtake an offloaded paging read still in flight.
             if (!ext->PendingControls && !(state.Flags & (1UL | 4UL | 16UL)) && !state.DirtyBytes &&
-                NT_SUCCESS(state.LastError) && !QcCachePagingReadsOutstanding(&ext->Cache) &&
-                !ReadNoFence(&ext->Cache.ForceDirectPaging))
+#if QCACHE_LAB_CONTROLS
+                !ReadNoFence(&ext->Cache.ForceDirectPaging) &&
+#endif
+                NT_SUCCESS(state.LastError) && !QcCachePagingReadsOutstanding(&ext->Cache))
                 ext->Routing = FALSE;
 #else
             ext->Routing = FALSE;
@@ -904,7 +907,10 @@ static void QueryDeviceLength(QC_EXTENSION* ext)
 // (set, then clear on failure) could leave a delayed waiter blocked indefinitely.
 static __declspec(noinline) void EnsureDeviceGeometry(QC_EXTENSION* ext)
 {
-    if (ext->GeometryState == 2 || (DiagnosticMode & 8) || KeGetCurrentIrql() != PASSIVE_LEVEL)
+#if QCACHE_LAB_CONTROLS
+    if (DiagnosticMode & 8) return;
+#endif
+    if (ext->GeometryState == 2 || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     KIRQL irql;
     KeAcquireSpinLock(&ext->QueueLock, &irql);
@@ -961,7 +967,10 @@ static __declspec(noinline) void EnsureDeviceGeometry(QC_EXTENSION* ext)
 // extending the volume) is judged against the new length rather than refused.
 static void RefreshDeviceLength(QC_EXTENSION* ext)
 {
-    if (ext->GeometryState != 2 || (DiagnosticMode & 8) || KeGetCurrentIrql() != PASSIVE_LEVEL)
+#if QCACHE_LAB_CONTROLS
+    if (DiagnosticMode & 8) return;
+#endif
+    if (ext->GeometryState != 2 || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
     QueryDeviceLength(ext);
 }
@@ -1239,6 +1248,7 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
 #if QCACHE_CACHE_DRIVER
     RecordRecent(ext, stack);
 #endif
+#if QCACHE_LAB_CONTROLS
     if (DiagnosticMode & 1)
     {
         IoSkipCurrentIrpStackLocation(irp);
@@ -1255,9 +1265,14 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
         IoReleaseRemoveLock(&ext->RemoveLock, irp);
         return status;
     }
+#endif
 #if QCACHE_CACHE_DRIVER
     // Record paging traffic before routing selection, including disabled pass-through.
-    const bool pagingFile = (DiagnosticMode & 4) ? false : QcCacheRecordPagingIo(&ext->Cache, irp);
+    const bool pagingFile =
+#if QCACHE_LAB_CONTROLS
+        !(DiagnosticMode & 4) &&
+#endif
+        QcCacheRecordPagingIo(&ext->Cache, irp);
 #endif
     if (stack->MajorFunction == IRP_MJ_PNP)
     {
@@ -1686,19 +1701,29 @@ NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     // Volume stacks (volume.sys, volsnap) are power-pageable: a filter above a
     // pageable driver must be pageable too, so power IRPs arrive at PASSIVE_LEVEL.
     // Our dispatch handles power at PASSIVE_LEVEL; its code stays nonpageable.
-    device->Flags |= ext->Lower->Flags & (DO_DIRECT_IO | DO_BUFFERED_IO | ((DiagnosticMode & 2) ? 0 : DO_POWER_PAGABLE));
+    ULONG mirrorFlags = DO_DIRECT_IO | DO_BUFFERED_IO | DO_POWER_PAGABLE;
+#if QCACHE_LAB_CONTROLS
+    if (DiagnosticMode & 2) mirrorFlags &= ~DO_POWER_PAGABLE;
+#endif
+    device->Flags |= ext->Lower->Flags & mirrorFlags;
     device->Characteristics |= ext->Lower->Characteristics;
+#if QCACHE_LAB_CONTROLS
     if (DiagnosticMode & 1)
     {
         device->Flags &= ~DO_DEVICE_INITIALIZING;
         return STATUS_SUCCESS;
     }
+#endif
 #if QCACHE_CACHE_DRIVER
     // Cache state only (stabilization R5): its offloaded-request threads and drainers start when it is configured.
     QcCacheInitialize(&ext->Cache, device, ext->Lower);
     // R9: without it the volume would not get the shutdown request that writes a cache's data to the disk. It stays
     // attached and passes I/O through; Configure refuses a cache (QcCachingUnavailable).
-    status = (DiagnosticMode & 32) ? STATUS_INSUFFICIENT_RESOURCES : IoRegisterLastChanceShutdownNotification(device);
+    status =
+#if QCACHE_LAB_CONTROLS
+        (DiagnosticMode & 32) ? STATUS_INSUFFICIENT_RESOURCES :
+#endif
+        IoRegisterLastChanceShutdownNotification(device);
     ext->Cache.ShutdownRegistered = NT_SUCCESS(status) ? TRUE : FALSE;
     if (!NT_SUCCESS(status))
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -1727,8 +1752,11 @@ NTSTATUS QcAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     {
         OBJECT_ATTRIBUTES attrs;
         InitializeObjectAttributes(&attrs, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
-        status = (DiagnosticMode & 64) ? STATUS_INSUFFICIENT_RESOURCES
-                 : PsCreateSystemThread(&ext->Worker, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, RequestWorker, ext);
+        status =
+#if QCACHE_LAB_CONTROLS
+            (DiagnosticMode & 64) ? STATUS_INSUFFICIENT_RESOURCES :
+#endif
+            PsCreateSystemThread(&ext->Worker, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, RequestWorker, ext);
     }
     if (!NT_SUCCESS(status))
     {
@@ -1840,7 +1868,11 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registryP
     // The shared memory budget is set up in any case; only its control device can fail. Without it no RAM disk can
     // reserve memory, register Direct access or read the startup session (each request is refused), while volume
     // caches keep the same budget and limit.
+#if QCACHE_LAB_CONTROLS
     const auto budget = QcBudgetInitialize(driver, (DiagnosticMode & 16) != 0);
+#else
+    const auto budget = QcBudgetInitialize(driver, false);
+#endif
     if (!NT_SUCCESS(budget))
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                    "QueueCache: budget control device not created (0x%08X); RAM disks are unavailable\n", budget);

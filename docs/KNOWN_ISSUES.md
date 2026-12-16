@@ -1707,13 +1707,16 @@ profiles select.
   so cleanup code works with both variants. A client from before R12 gets the refusal as
   ERROR_NOT_SUPPORTED, which its `lab-*` commands misreport as "No QueueCache filter answers
   on this device"; a new client takes every driver from before R12 (no flag) for Lab, as it is.
-- CI builds the two drivers a second time as Distribution for the submission CAB (Release
-  only). The packages, lab signing, the installer and Debug builds stay Lab. Service names
+- CI builds both variants in Debug and Release. Only Release Distribution makes the
+  submission CAB. The lab package, signing and lab installer stay Lab. Service names
   (`qcachelab`, `qcramdisk`), IOCTL codes and structure layouts are unchanged.
 
-Still in a Distribution build: the checks of the refused controls' fields in the drain,
-paging and setup paths stay compiled (the fields keep their initial values and nothing can
-set them), so an inspection of the binary still finds them. The observation IOCTLs keep
+**R12a follow-up.** A global MSBuild override could label Lab code as Distribution.
+Both projects now reject conflicting settings. Packaging checks the C++ capability
+marker and version comment against the requested variant. Distribution also omits
+the injection branches and private hook state previously left in both drivers.
+
+The observation IOCTLs keep
 `FILE_ANY_ACCESS`: any local user who can open a volume can read its cache state,
 diagnostics, performance counters and layout map. Changing that changes the IOCTL codes, so
 it is left to the maintainers ([open decisions](DEVELOPMENT.md#maintainer-decisions-before-a-production-release)). The RAM disk reports no capability flag for its
@@ -1727,9 +1730,9 @@ the driver's reserved numbers, the state flag, what a refused control
 means (unavailable on a Distribution build, already done for a clear, an ordinary failure when
 a Lab driver refuses for its own reason, and no extra state read otherwise) and the variant
 in loaded-driver evidence; compile-time asserts in `writecache.h` pin the classification.
-`build/Test-BuildVariant.ps1`, run on Linux, checks the projects, build script and workflow
-as text and rejects synthetic packages and CAB manifests of an unspecified, wrong or mixed
-variant; each of seven mutations of those checks made it fail.
+On Linux, `build/Test-BuildVariant.ps1` exercised both projects' validation with stub
+VC imports and rejected contradictory settings, synthetic marker mismatches and invalid
+package and CAB metadata. The Windows and VM results below predate R12a.
 
 On the VM with 0.4.947.1, installed from its lab package and installer:
 `qcache developer driver loaded` shows `Lab` for both modules with the package's hashes, and

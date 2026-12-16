@@ -51,6 +51,7 @@ static NTSTATUS SendQueuedTrim(QC_CACHE* c, const DEVICE_DATA_SET_RANGE* ranges,
 static void FinishAsyncTrim(QC_CACHE* c, ULONG fence, NTSTATUS status, bool sent = true);
 static bool TrimsOverlap(QC_CACHE* c, LONGLONG first, LONGLONG end);
 static bool RangesOverlap(const QC_SPECIAL_RANGE* ranges, ULONG count, LONGLONG first, LONGLONG end);
+#if QCACHE_LAB_CONTROLS
 // Lab gate evidence: store the next per-disk sequence once. Returns true if set.
 static bool RecordLabSequence(QC_CACHE* c, volatile LONG64* field)
 {
@@ -60,6 +61,7 @@ static bool LabGateOverlaps(QC_CACHE* c, LONGLONG first, LONGLONG end)
 {
     return c->LabGateState != QcLabGateOff && first < c->LabGateEnd && end > c->LabGateStart;
 }
+#endif
 static ULONGLONG Tick()
 {
     return KeQueryPerformanceCounter(nullptr).QuadPart;
@@ -312,6 +314,7 @@ void QcCacheDiagnostics(QC_CACHE* c, QC_DIAGNOSTICS* output)
     output->PagingOffloadWriteWaits = InterlockedCompareExchange64(&c->PagingOffloadWriteWaits, 0, 0);
     output->PagingOffloadIdleWaits = InterlockedCompareExchange64(&c->PagingOffloadIdleWaits, 0, 0);
     output->PagingOffloadMaxQueued = InterlockedCompareExchange64(&c->PagingOffloadMaxQueued, 0, 0);
+#if QCACHE_LAB_CONTROLS
     output->LabGateState = c->LabGateState;
     output->LabGateHits = InterlockedCompareExchange64(&c->LabGateHits, 0, 0);
     output->LabGateOldSubmitSeq = InterlockedCompareExchange64(&c->LabGateOldSubmitSeq, 0, 0);
@@ -320,6 +323,7 @@ void QcCacheDiagnostics(QC_CACHE* c, QC_DIAGNOSTICS* output)
     output->LabGateDirectWaitSeq = InterlockedCompareExchange64(&c->LabGateDirectWaitSeq, 0, 0);
     output->LabGateDirectSubmitSeq = InterlockedCompareExchange64(&c->LabGateDirectSubmitSeq, 0, 0);
     output->LabGateDirectDoneSeq = InterlockedCompareExchange64(&c->LabGateDirectDoneSeq, 0, 0);
+#endif
     output->PagingAdmittedWrites = InterlockedCompareExchange64(&c->PagingAdmittedWrites, 0, 0);
     output->PagingAdmittedBytes = InterlockedCompareExchange64(&c->PagingAdmittedBytes, 0, 0);
     output->PagingDirectWrites = InterlockedCompareExchange64(&c->PagingDirectWrites, 0, 0);
@@ -568,6 +572,7 @@ static void Fault(QC_CACHE* c, NTSTATUS status)
     Publish(c);
     KeSetEvent(&c->Changed, IO_NO_INCREMENT, FALSE);
 }
+#if QCACHE_LAB_CONTROLS
 static NTSTATUS InjectLowerCompletion(PDEVICE_OBJECT, PIRP irp, PVOID context)
 {
     // Lab-only: the real lower request has completed, but alter the result before
@@ -585,6 +590,7 @@ static NTSTATUS InjectLowerCompletion(PDEVICE_OBJECT, PIRP irp, PVOID context)
     // This driver created the IRP; do not propagate PendingReturned to a nonexistent upper stack location.
     return STATUS_CONTINUE_COMPLETION;
 }
+#endif
 // original: the forwarded original IRP, or null for QueueCache-generated I/O
 // (drainer writes and barrier flushes). Totals are incremented before the source
 // counters, and diagnostics read sources first, so a snapshot never shows more
@@ -672,7 +678,11 @@ LONG QcCachePagingPathCount(QC_CACHE* cache)
 {
     return InterlockedCompareExchange(&cache->PagingPathCount, 0, 0);
 }
+#if QCACHE_LAB_CONTROLS
 static NTSTATUS LowerIo(QC_CACHE* c, ULONG major, QC_SLOT* slot = nullptr, ULONG inject = 0, bool writeThrough = false)
+#else
+static NTSTATUS LowerIo(QC_CACHE* c, ULONG major, QC_SLOT* slot = nullptr)
+#endif
 {
     KEVENT completed;
     KeInitializeEvent(&completed, NotificationEvent, FALSE);
@@ -682,8 +692,10 @@ static NTSTATUS LowerIo(QC_CACHE* c, ULONG major, QC_SLOT* slot = nullptr, ULONG
     PIRP irp = nullptr;
     for (ULONG attempt = 0;; ++attempt)
     {
+#if QCACHE_LAB_CONTROLS
         const bool simulated = (inject == 8 && attempt < QcLabAllocationFailures) || c->InjectFault == 9;
         if (!simulated)
+#endif
             irp = IoBuildSynchronousFsdRequest(major,
                                                c->Lower,
                                                slot ? slot->Buffer : nullptr,
@@ -702,11 +714,13 @@ static NTSTATUS LowerIo(QC_CACHE* c, ULONG major, QC_SLOT* slot = nullptr, ULONG
     }
     if (major == IRP_MJ_WRITE)
         irp->Flags |= IRP_WRITE_OPERATION | IRP_NOCACHE;
+#if QCACHE_LAB_CONTROLS
     if (major == IRP_MJ_WRITE && writeThrough)
         IoGetNextIrpStackLocation(irp)->Flags |= SL_WRITE_THROUGH; // Forced unit access (lab mode 2, #31).
     if (inject == 4 || inject == 5)
         IoSetCompletionRoutine(
             irp, InjectLowerCompletion, reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(inject)), TRUE, TRUE, TRUE);
+#endif
     QcCacheRecordLowerAttempt(c, major);
     auto status = IoCallDriver(c->Lower, irp);
     if (status == STATUS_PENDING)
@@ -816,7 +830,10 @@ static bool IgnoresPagingLearners(PIRP irp, PIO_STACK_LOCATION stack)
         stack->Parameters.DeviceIoControl.InputBufferLength != sizeof(QC_COMMAND) || !irp->AssociatedIrp.SystemBuffer)
         return false;
     const auto command = static_cast<const QC_COMMAND*>(irp->AssociatedIrp.SystemBuffer);
-    return command->Action == QcFlush || command->Action == QcLabGate;
+#if QCACHE_LAB_CONTROLS
+    if (command->Action == QcLabGate) return true;
+#endif
+    return command->Action == QcFlush;
 }
 // QcMayChangeMedia for one request. A data-set notification only tells the device which ranges a file type
 // (page file, hibernation, dump) starts or stops using; it reads and changes no data (plan 219). Other
@@ -1120,8 +1137,7 @@ static NTSTATUS SetSpecialRanges(QC_CACHE* c, PIRP irp)
         inputBytes != sizeof(header) + header.Count * sizeof(QC_SPECIAL_RANGE))
         return STATUS_INVALID_PARAMETER;
 #if !QCACHE_LAB_CONTROLS
-    // Stabilization R12: a Distribution build never treats a request as a page-file write it is not. Refused before
-    // any range changes; ForceDirectPaging stays FALSE.
+    // Refuse the synthetic page-file classification before changing any ranges.
     if (header.Flags == QcRangesLabPaging)
         return STATUS_NOT_SUPPORTED;
 #endif
@@ -1166,7 +1182,9 @@ static NTSTATUS SetSpecialRanges(QC_CACHE* c, PIRP irp)
     KeAcquireSpinLock(&c->RangeLock, &irql);
     if (header.Flags == QcRangesForceDirect || header.Flags == QcRangesLabPaging)
     {
+#if QCACHE_LAB_CONTROLS
         c->ForceDirectPaging = header.Flags == QcRangesLabPaging && header.Count != 0;
+#endif
         RtlCopyMemory(c->ForceDirect, ranges, header.Count * sizeof(QC_SPECIAL_RANGE));
         c->ForceDirectCount = header.Count;
     }
@@ -1200,6 +1218,7 @@ static bool SealEpoch(QC_CACHE* c)
         WakeDrainers(c);
     return true;
 }
+#if QCACHE_LAB_CONTROLS
 // Mutex held. Remaining bytes of the frontier group, counted up to just past limit. Its
 // versions lead the dirty FIFO, so this walks at most limit / Chunk + 1 slots.
 static ULONGLONG FrontierGroupBytes(QC_CACHE* c, ULONGLONG limit)
@@ -1210,6 +1229,7 @@ static ULONGLONG FrontierGroupBytes(QC_CACHE* c, ULONGLONG limit)
         bytes += QcValidBytes(c->Slots[index].ValidSectors);
     return bytes;
 }
+#endif
 // Mutex held, frontier group complete: move to the next group that has work. Empty groups
 // have no lower effects left to order; a pending TRIM is an effect even when the dirty FIFO is empty.
 static void AdvanceFrontier(QC_CACHE* c)
@@ -1218,7 +1238,9 @@ static void AdvanceFrontier(QC_CACHE* c)
     for (const auto& fence : c->TrimFences)
         if (fence.Ranges) next = min(next, fence.Epoch);
     c->DrainEpoch = QcNextFrontier(c->DrainEpoch, next, c->WriteEpoch);
+#if QCACHE_LAB_CONTROLS
     c->EpochNeedsFlush = FALSE;
+#endif
     if (c->PagingLearners) // Page-file learners start once the frontier passes them (plan 219).
         KeSetEvent(&c->PagingWork, IO_NO_INCREMENT, FALSE);
 }
@@ -1473,6 +1495,7 @@ static void Drainer(PVOID context)
             (c->Head == NoSlot || c->Slots[c->Head].Epoch > c->DrainEpoch) &&
             NT_SUCCESS(c->State.LastError) && !c->Gone)
         {
+#if QCACHE_LAB_CONTROLS
             if (c->FlushOrderMode == 2 && !c->EpochNeedsFlush)
             {
                 // Every write of this group was forced to stable media and has completed.
@@ -1484,13 +1507,20 @@ static void Drainer(PVOID context)
                 ReleaseCache(c);
                 continue;
             }
+#endif
             c->EpochFlushInFlight = TRUE;
+#if QCACHE_LAB_CONTROLS
             const bool inject = c->InjectFault == 3;
             if (inject) c->InjectFault = 0;
+#endif
             Publish(c);
             ReleaseCache(c);
             const auto flushStart = c->Timing ? Tick() : 0;
-            const auto status = inject ? STATUS_IO_DEVICE_ERROR : LowerIo(c, IRP_MJ_FLUSH_BUFFERS);
+            const auto status =
+#if QCACHE_LAB_CONTROLS
+                inject ? STATUS_IO_DEVICE_ERROR :
+#endif
+                LowerIo(c, IRP_MJ_FLUSH_BUFFERS);
             const auto flushTicks = flushStart ? Tick() - flushStart : 0;
             AcquireCache(c);
             c->EpochFlushInFlight = FALSE;
@@ -1645,10 +1675,13 @@ static void Drainer(PVOID context)
         else ++c->Performance.DrainSizeLarge;
         if (!c->State.InFlightBytes)
             c->DrainBusySince = KeQueryInterruptTime(); // The disk starts writing (MeasurePieceRate).
+#if QCACHE_LAB_CONTROLS
         bool writeThrough = false;
+#endif
         if (FlushOrdering(c))
         {
             c->Diagnostics.EpochMaxSubmitted = max(c->Diagnostics.EpochMaxSubmitted, c->Slots[selected[0]].Epoch);
+#if QCACHE_LAB_CONTROLS
             const bool sealed = c->DrainEpoch < c->WriteEpoch;
             writeThrough = QcWriteThroughGroup(c->FlushOrderMode, c->LowerWriteThrough != FALSE, sealed, c->EpochNeedsFlush != FALSE,
                                                sealed ? FrontierGroupBytes(c, QcWriteThroughGroupBytes) : MAXULONGLONG);
@@ -1656,10 +1689,12 @@ static void Drainer(PVOID context)
                 ++c->Diagnostics.EpochWriteThroughWrites;
             else
                 c->EpochNeedsFlush = TRUE;
+#endif
         }
         c->State.InFlightBytes += transferBytes;
         worker->InFlightStart = io.Offset.QuadPart;
         worker->InFlightEnd = io.Offset.QuadPart + io.Length;
+#if QCACHE_LAB_CONTROLS
         // Lab gate (one shot): keep this overlapping batch in flight, after its
         // lower write completed, for a bounded hold. Newer overlapping direct
         // writes must wait for its retirement, not merely for its submission.
@@ -1681,6 +1716,7 @@ static void Drainer(PVOID context)
                           : 0;
         if (inject)
             c->InjectFault = 0;
+#endif
         ++c->Performance.DrainBatches;
         c->Performance.DrainBytes += transferBytes;
         if (selectionStart)
@@ -1693,6 +1729,7 @@ static void Drainer(PVOID context)
             RtlCopyMemory(io.Buffer + i * Chunk, c->Slots[selected[i]].Buffer, Chunk);
         const auto copyTicks = copyStart ? Tick() - copyStart : 0;
         const auto lowerStart = c->Timing ? Tick() : 0;
+#if QCACHE_LAB_CONTROLS
         if (delay)
         {
             LARGE_INTEGER interval;
@@ -1706,9 +1743,16 @@ static void Drainer(PVOID context)
         if (gateHoldMs)
             RecordLabSequence(c, &c->LabGateOldSubmitSeq);
         if (NT_SUCCESS(status))
+#else
+        NTSTATUS status = STATUS_SUCCESS;
+#endif
         {
             if (io.ValidSectors == 255)
+#if QCACHE_LAB_CONTROLS
                 status = LowerIo(c, IRP_MJ_WRITE, &io, inject ? inject : gateInject, writeThrough);
+#else
+                status = LowerIo(c, IRP_MJ_WRITE, &io);
+#endif
             else
             {
                 // Sparse writes own only these sectors. Issue contiguous valid runs;
@@ -1725,13 +1769,18 @@ static void Drainer(PVOID context)
                     part.Offset.QuadPart += firstSector * 512;
                     part.Buffer += firstSector * 512;
                     part.Length = (sector - firstSector) * 512;
+#if QCACHE_LAB_CONTROLS
                     const bool lastRun = sector == 8 || !(io.ValidSectors >> sector);
                     status = LowerIo(c, IRP_MJ_WRITE, &part, inject ? inject : lastRun ? gateInject : 0, writeThrough);
                     inject = 0;
+#else
+                    status = LowerIo(c, IRP_MJ_WRITE, &part);
+#endif
                 }
             }
         }
         const auto lowerTicks = lowerStart ? Tick() - lowerStart : 0;
+#if QCACHE_LAB_CONTROLS
         if (gateHoldMs)
         {
             RecordLabSequence(c, &c->LabGateOldLowerDoneSeq);
@@ -1739,6 +1788,7 @@ static void Drainer(PVOID context)
             interval.QuadPart = -10000LL * gateHoldMs;
             KeDelayExecutionThread(KernelMode, FALSE, &interval);
         }
+#endif
         const auto retirementStart = c->Timing ? Tick() : 0;
         AcquireCache(c);
         c->Performance.LowerIoTicks += lowerTicks;
@@ -1795,6 +1845,7 @@ static void Drainer(PVOID context)
                 c->Performance.DrainRetirementTicks += Tick() - retirementStart;
             Fault(c, status); // Keep the dirty slot and stop retries until explicit recovery.
         }
+#if QCACHE_LAB_CONTROLS
         if (gateHoldMs)
         {
             RecordLabSequence(c, &c->LabGateOldRetireSeq);
@@ -1802,6 +1853,7 @@ static void Drainer(PVOID context)
                 c->LabGateState = QcLabGateReleased;
             KeSetEvent(&c->Changed, IO_NO_INCREMENT, FALSE);
         }
+#endif
         WakeDrainers(c);
         ReleaseCache(c);
     }
@@ -1881,6 +1933,7 @@ static NTSTATUS StartWorkers(QC_CACHE* c)
         ReleaseCache(c);
         return STATUS_SUCCESS;
     }
+#if QCACHE_LAB_CONTROLS
     // Lab: the creation (counted over both sets) that fails as if PsCreateSystemThread had; MAXULONG: none.
     const auto fault = c->InjectFault;
     const auto failAt = fault == QcLabWorkerStartFirst ? 0UL
@@ -1888,23 +1941,27 @@ static NTSTATUS StartWorkers(QC_CACHE* c)
                         : fault == QcLabWorkerStartLast ? QcReadThreads + drainers - 1 : MAXULONG;
     if (failAt != MAXULONG)
         c->InjectFault = 0;
+    ULONG created = 0;
+#endif
     InterlockedExchange(&c->WorkerState, QcWorkersStarting);
     ReleaseCache(c);
     OBJECT_ATTRIBUTES attrs;
     InitializeObjectAttributes(&attrs, nullptr, OBJ_KERNEL_HANDLE, nullptr, nullptr);
     NTSTATUS status = STATUS_SUCCESS;
-    ULONG created = 0;
+
     for (auto& reader : c->ReadThreads)
     {
         reader.Cache = c;
-        status = created == failAt ? STATUS_INSUFFICIENT_RESOURCES
-                 : PsCreateSystemThread(&reader.Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, PagingReader, &reader);
+        status =
+#if QCACHE_LAB_CONTROLS
+            created++ == failAt ? STATUS_INSUFFICIENT_RESOURCES :
+#endif
+            PsCreateSystemThread(&reader.Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, PagingReader, &reader);
         if (!NT_SUCCESS(status))
         {
             reader.Thread = nullptr;
             break;
         }
-        ++created;
     }
     // InFlightStart/End stay equal: a drainer clears them before it releases Mutex after each batch.
     for (ULONG i = 0; NT_SUCCESS(status) && i < drainers; ++i)
@@ -1912,12 +1969,13 @@ static NTSTATUS StartWorkers(QC_CACHE* c)
         auto worker = &c->Workers[i];
         worker->Cache = c;
         worker->Number = i;
-        status = created == failAt ? STATUS_INSUFFICIENT_RESOURCES
-                 : PsCreateSystemThread(&worker->Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, Drainer, worker);
+        status =
+#if QCACHE_LAB_CONTROLS
+            created++ == failAt ? STATUS_INSUFFICIENT_RESOURCES :
+#endif
+            PsCreateSystemThread(&worker->Thread, THREAD_ALL_ACCESS, &attrs, nullptr, nullptr, Drainer, worker);
         if (!NT_SUCCESS(status))
             worker->Thread = nullptr;
-        else
-            ++created;
     }
     if (!NT_SUCCESS(status))
     {
@@ -2077,7 +2135,10 @@ static void FreeSlots(QC_CACHE* c)
     c->WriteEpoch = c->DrainEpoch = 1;
     ++c->EpochResets;
     c->Diagnostics.EpochMaxSubmitted = 0;
-    c->EpochHasWrites = c->EpochFlushInFlight = c->EpochNeedsFlush = FALSE;
+    c->EpochHasWrites = c->EpochFlushInFlight = FALSE;
+#if QCACHE_LAB_CONTROLS
+    c->EpochNeedsFlush = FALSE;
+#endif
     c->EpochWaiters = 0;
     c->CleanValidBytes[0] = c->CleanValidBytes[1] = 0;
     c->CleanHead[0] = c->CleanHead[1] = c->CleanTail[0] = c->CleanTail[1] = NoSlot;
@@ -2143,12 +2204,18 @@ NTSTATUS QcCacheBarrier(QC_CACHE* c, BOOLEAN disable, QC_BARRIER_REASON reason, 
     auto status = c->Gone ? STATUS_DEVICE_NOT_CONNECTED : c->State.LastError;
     c->Performance.Phase = QcLowerFlushPhase;
     Publish(c);
+#if QCACHE_LAB_CONTROLS
     bool inject = c->InjectFault == 3;
     if (inject)
         c->InjectFault = 0;
+#endif
     ReleaseCache(c);
     if (NT_SUCCESS(status))
-        status = inject ? STATUS_IO_DEVICE_ERROR : LowerIo(c, IRP_MJ_FLUSH_BUFFERS);
+        status =
+#if QCACHE_LAB_CONTROLS
+            inject ? STATUS_IO_DEVICE_ERROR :
+#endif
+            LowerIo(c, IRP_MJ_FLUSH_BUFFERS);
     AcquireCache(c);
     if (NT_SUCCESS(status))
     {
@@ -2164,7 +2231,9 @@ NTSTATUS QcCacheBarrier(QC_CACHE* c, BOOLEAN disable, QC_BARRIER_REASON reason, 
             {
                 c->DrainEpoch = ++c->WriteEpoch;
                 c->EpochHasWrites = FALSE;
+#if QCACHE_LAB_CONTROLS
                 c->EpochNeedsFlush = FALSE;
+#endif
             }
         }
     }
@@ -2249,9 +2318,11 @@ static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
         ReleaseCache(c);
         return STATUS_DEVICE_BUSY;
     }
+#if QCACHE_LAB_CONTROLS
     const auto allocationFault = c->InjectFault == 6 || c->InjectFault == 7 ? c->InjectFault : 0;
     if (allocationFault)
         c->InjectFault = 0;
+#endif
     FreeSlots(c);
     if (!QcReserveMemory(&SharedMemoryBudget, budget))
     {
@@ -2281,7 +2352,10 @@ static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
     auto descriptors =
         (static_cast<SIZE_T>(n) * sizeof(QC_SLOT) + PAGE_SIZE - 1) & ~(static_cast<SIZE_T>(PAGE_SIZE) - 1);
     c->Slots =
-        allocationFault == 6 ? nullptr : static_cast<QC_SLOT*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, descriptors, Tag));
+#if QCACHE_LAB_CONTROLS
+        allocationFault == 6 ? nullptr :
+#endif
+        static_cast<QC_SLOT*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, descriptors, Tag));
     if (!c->Slots)
     {
         FreeSlots(c);
@@ -2341,9 +2415,12 @@ static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
     }
     for (ULONG i = 0; i < n; ++i)
     {
-        c->Slots[i].Buffer = allocationFault == 7 && i == 2 * SlotsPerSlab ? nullptr
-                             : i % SlotsPerSlab == 0 ? QcAllocateLockedPages(SlabBytes, &c->SlabMdls[i / SlotsPerSlab])
-                                                     : c->Slots[i - 1].Buffer + Chunk;
+        c->Slots[i].Buffer =
+#if QCACHE_LAB_CONTROLS
+            allocationFault == 7 && i == 2 * SlotsPerSlab ? nullptr :
+#endif
+            i % SlotsPerSlab == 0 ? QcAllocateLockedPages(SlabBytes, &c->SlabMdls[i / SlotsPerSlab])
+                                  : c->Slots[i - 1].Buffer + Chunk;
         if (!c->Slots[i].Buffer)
         {
             FreeSlots(c);
@@ -2364,6 +2441,7 @@ static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
     ReleaseCache(c);
     return STATUS_SUCCESS;
 }
+#if QCACHE_LAB_CONTROLS
 // PASSIVE_LEVEL, cache lock not held. Lab mode 2 (#31): whether the lower device honours
 // forced unit access, from its write-cache property.
 static bool LowerSupportsWriteThrough(QC_CACHE* c)
@@ -2389,6 +2467,7 @@ static bool LowerSupportsWriteThrough(QC_CACHE* c)
            iosb.Information >= RTL_SIZEOF_THROUGH_FIELD(STORAGE_WRITE_CACHE_PROPERTY, WriteThroughSupported) &&
            property.WriteThroughSupported == WriteThroughSupported;
 }
+#endif
 // Ordered Fast (plan 217): an explicit flush needs only the groups sealed before it, and the drain
 // retires those in order without the request worker. The barrier instead held the worker, and with it
 // every later request, for the whole backlog: C: stopped for 386 s after a flush-heavy burst (cost
@@ -2521,8 +2600,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
     if (command.Version != 1 || command.Size != sizeof(command) || command.Reserved || size <= 0)
         return STATUS_INVALID_PARAMETER;
 #if !QCACHE_LAB_CONTROLS
-    // Stabilization R12: a Distribution build has no test controls. Refused here, before the cache is read or changed;
-    // their cases below are compiled out and their fields (DelayMs, InjectFault, LabGate*) keep their initial values.
+    // Refuse reserved Lab actions before the cache is read or changed.
     if (QcLabOnlyControl(command.Action, command.Value))
         return STATUS_NOT_SUPPORTED;
 #endif
@@ -2570,10 +2648,12 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
             return QcControlForwarded; // An offload thread completes irp; do not touch it again.
         return QcCacheBarrier(c, command.Action == QcDisable, QcControlBarrier, irp, command.Action);
     }
+#if QCACHE_LAB_CONTROLS
     // Lab mode 2 needs the lower device's write-through support: asked without the cache lock,
     // and only on a volume without paging/hibernation/dump paths (mode 2 refuses those anyway).
     const bool lowerWriteThrough = command.Action == QcLabFlushOrder && command.Value == 2 &&
                                    QcCachePagingPathCount(c) == 0 && LowerSupportsWriteThrough(c);
+#endif
     // R5: with ordering selected, drainer zero flushes every sealed group, also on a cache without memory (a TRIM
     // seals one), so the threads start first; SettleWorkers below stops them when ordering ends without memory.
     if (command.Action == QcLabFlushOrder && (command.Value == 1 || command.Value == 2) && !command.BudgetBytes)
@@ -2593,8 +2673,10 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
         else if (c->Enabled || c->Count || c->TrimFenceCount || c->EpochFlushInFlight ||
                  !NT_SUCCESS(c->State.LastError))
             status = STATUS_DEVICE_BUSY;
+#if QCACHE_LAB_CONTROLS
         else if (command.Value == 2 && !lowerWriteThrough)
             status = STATUS_NOT_SUPPORTED;
+#endif
         else
         {
             KIRQL irql;
@@ -2608,9 +2690,12 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
                 c->WriteEpoch = c->DrainEpoch = 1;
                 ++c->EpochResets;
                 c->Diagnostics.EpochMaxSubmitted = 0;
-                c->EpochHasWrites = c->EpochNeedsFlush = FALSE;
+                c->EpochHasWrites = FALSE;
+#if QCACHE_LAB_CONTROLS
+                c->EpochNeedsFlush = FALSE;
                 c->LowerWriteThrough = lowerWriteThrough;
                 c->Diagnostics.EpochWriteThroughAvailable = lowerWriteThrough;
+#endif
                 ++c->Generation;
             }
             KeReleaseSpinLock(c->RoutingLock, irql);
@@ -2901,6 +2986,33 @@ static bool OffloadPagingLearn(QC_CACHE* c, PIRP irp, LONGLONG first, LONGLONG e
     KeSetEvent(&c->PagingWork, IO_NO_INCREMENT, FALSE);
     return true;
 }
+#if QCACHE_LAB_CONTROLS
+// Fault 10 is consumed under Mutex only for a forced-direct range. Both the
+// foreground and offloaded paths report failure after the real write succeeds.
+static bool TakeDirectFault(QC_CACHE* c, LONGLONG first, LONGLONG end)
+{
+    if (c->InjectFault != 10) return false;
+    KIRQL irql;
+    KeAcquireSpinLock(&c->RangeLock, &irql);
+    const bool overlaps = RangesOverlap(c->ForceDirect, c->ForceDirectCount, first, end);
+    KeReleaseSpinLock(&c->RangeLock, irql);
+    if (overlaps) c->InjectFault = 0;
+    return overlaps;
+}
+static NTSTATUS LabDirectWrite(QC_CACHE* c, PIRP irp, bool allowReadService, bool gateRecord, bool injectFailure)
+{
+    const bool gateSubmit = gateRecord && RecordLabSequence(c, &c->LabGateDirectSubmitSeq);
+    auto status = OriginalIo(c, irp, allowReadService);
+    if (injectFailure && NT_SUCCESS(status))
+    {
+        status = STATUS_IO_DEVICE_ERROR;
+        irp->IoStatus.Information = 0;
+    }
+    if (gateSubmit)
+        RecordLabSequence(c, &c->LabGateDirectDoneSeq);
+    return status;
+}
+#endif
 // Ordered direct path for paging-marked writes that are not admitted to RAM
 // (special-file ranges, no current special map, or an unmappable buffer).
 // Caller holds Mutex; it is released on return. A page-file learner may instead
@@ -2916,6 +3028,7 @@ static NTSTATUS DirectWrite(QC_CACHE* c, PIRP irp, LONGLONG first, ULONG length)
     {
         auto fileObject = RequestFileObject(irp);
         pagingFile = fileObject && FsRtlIsPagingFile(fileObject);
+#if QCACHE_LAB_CONTROLS
         // Verification on W: uses real forced-direct paging writes to an owned
         // file. Only this explicit lab override substitutes for a page-file FO.
         KIRQL irql;
@@ -2925,6 +3038,7 @@ static NTSTATUS DirectWrite(QC_CACHE* c, PIRP irp, LONGLONG first, ULONG length)
                 if (c->ForceDirect[i].Start <= first &&
                     c->ForceDirect[i].Start + c->ForceDirect[i].Length >= end) pagingFile = true;
         KeReleaseSpinLock(&c->RangeLock, irql);
+#endif
         pagingFile = pagingFile && Map(irp) != nullptr;
     }
     bool safe = ordered && pagingFile && QcSafePagingContains(c->SafePaging, first, end);
@@ -2965,13 +3079,17 @@ static NTSTATUS DirectWrite(QC_CACHE* c, PIRP irp, LONGLONG first, ULONG length)
     c->RangeDrain = TRUE;
     c->RangeForward = FALSE;
     WakeDrainers(c);
+#if QCACHE_LAB_CONTROLS
     const bool gateRecord = LabGateOverlaps(c, first, end);
+#endif
     if (PendingRange(c, first, end))
     {
         if (irp->Flags & IRP_PAGING_IO)
             InterlockedIncrement64(&c->PagingOverlapWaits);
+#if QCACHE_LAB_CONTROLS
         if (gateRecord)
             RecordLabSequence(c, &c->LabGateDirectWaitSeq);
+#endif
     }
     while (PendingRange(c, first, end) && NT_SUCCESS(c->State.LastError) &&
            !c->Gone && !irp->Cancel)
@@ -2993,28 +3111,15 @@ static NTSTATUS DirectWrite(QC_CACHE* c, PIRP irp, LONGLONG first, ULONG length)
     // Do not use stale clean data while the direct request owns this range.
     InvalidateCleanRange(c, first, length);
     c->RangeForward = TRUE;
-    // Lab fault 10 applies only to a force-direct range, which only verification sets.
-    bool injectFailure = false;
-    if (c->InjectFault == 10)
-    {
-        KIRQL irql;
-        KeAcquireSpinLock(&c->RangeLock, &irql);
-        injectFailure = RangesOverlap(c->ForceDirect, c->ForceDirectCount, first, end);
-        KeReleaseSpinLock(&c->RangeLock, irql);
-        if (injectFailure)
-            c->InjectFault = 0;
-    }
+#if QCACHE_LAB_CONTROLS
+    const bool injectFailure = TakeDirectFault(c, first, end);
+#endif
     ReleaseCache(c);
-    const bool gateSubmit = gateRecord && RecordLabSequence(c, &c->LabGateDirectSubmitSeq);
+#if QCACHE_LAB_CONTROLS
+    auto status = LabDirectWrite(c, irp, true, gateRecord, injectFailure);
+#else
     auto status = OriginalIo(c, irp);
-    // Lab-only: the direct write reached the disk but is reported as failed.
-    if (injectFailure && NT_SUCCESS(status))
-    {
-        status = STATUS_IO_DEVICE_ERROR;
-        irp->IoStatus.Information = 0;
-    }
-    if (gateSubmit)
-        RecordLabSequence(c, &c->LabGateDirectDoneSeq);
+#endif
     if (NT_SUCCESS(status) && irp->IoStatus.Information != length)
         status = STATUS_DEVICE_DATA_ERROR;
     NTSTATUS orderedFlush = STATUS_SUCCESS;
@@ -3086,34 +3191,21 @@ static NTSTATUS RunPagingLearn(QC_CACHE* c, const QC_PAGING_READ* entry)
         ReleaseCache(c);
         return status;
     }
-    const bool gateRecord = LabGateOverlaps(c, first, end);
     InvalidateCleanRange(c, first, length);
-    // Lab fault 10 applies only to a force-direct range, which only verification sets.
-    bool injectFailure = false;
-    if (c->InjectFault == 10)
-    {
-        KIRQL irql;
-        KeAcquireSpinLock(&c->RangeLock, &irql);
-        injectFailure = RangesOverlap(c->ForceDirect, c->ForceDirectCount, first, end);
-        KeReleaseSpinLock(&c->RangeLock, irql);
-        if (injectFailure)
-            c->InjectFault = 0;
-    }
+#if QCACHE_LAB_CONTROLS
+    const bool gateRecord = LabGateOverlaps(c, first, end);
+    const bool injectFailure = TakeDirectFault(c, first, end);
+#endif
     ReleaseCache(c);
     auto flushed = LowerIo(c, IRP_MJ_FLUSH_BUFFERS);
     status = flushed;
     if (NT_SUCCESS(status))
     {
-        const bool gateSubmit = gateRecord && RecordLabSequence(c, &c->LabGateDirectSubmitSeq);
+#if QCACHE_LAB_CONTROLS
+        status = LabDirectWrite(c, irp, false, gateRecord, injectFailure);
+#else
         status = OriginalIo(c, irp, false);
-        // Lab-only: the direct write reached the disk but is reported as failed.
-        if (injectFailure && NT_SUCCESS(status))
-        {
-            status = STATUS_IO_DEVICE_ERROR;
-            irp->IoStatus.Information = 0;
-        }
-        if (gateSubmit)
-            RecordLabSequence(c, &c->LabGateDirectDoneSeq);
+#endif
         if (NT_SUCCESS(status) && irp->IoStatus.Information != length)
             status = STATUS_DEVICE_DATA_ERROR;
         flushed = LowerIo(c, IRP_MJ_FLUSH_BUFFERS);
@@ -3248,11 +3340,15 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
         }
         return status;
     }
+#if QCACHE_LAB_CONTROLS
     // Lab fault 11: the next paging write's buffer cannot be mapped (fallback proof only).
     const bool mapFault = pagingIo && c->InjectFault == 11;
     if (mapFault)
         c->InjectFault = 0;
     auto source = mapFault ? nullptr : Map(irp);
+#else
+    auto source = Map(irp);
+#endif
     if (!source)
     {
         if (callerPath)
@@ -4425,7 +4521,9 @@ static void FinishAsyncTrim(QC_CACHE* c, ULONG fence, NTSTATUS status, bool sent
     if (FlushOrdering(c))
     {
         TrimCached(c, ranges, entry.Count, true, true); // Older dirty versions may now be retained clean.
+#if QCACHE_LAB_CONTROLS
         c->EpochNeedsFlush = TRUE; // Only a lower flush makes the TRIM durable before later groups.
+#endif
     }
     entry.Ranges = nullptr;
     entry.Count = 0;
@@ -4473,6 +4571,7 @@ static NTSTATUS RunAsyncTrim(QC_CACHE* c, const QC_PAGING_READ* entry)
         FinishAsyncTrim(c, entry->Fence, status);
         return status;
     }
+#if QCACHE_LAB_CONTROLS
     const auto delay = (InterlockedCompareExchange(&c->TrimMode, 0, 0) & QcTrimLabHold) ? QcTrimLabHoldMs : 0UL;
     if (delay)
     {
@@ -4480,6 +4579,7 @@ static NTSTATUS RunAsyncTrim(QC_CACHE* c, const QC_PAGING_READ* entry)
         interval.QuadPart = -10000LL * delay;
         KeDelayExecutionThread(KernelMode, FALSE, &interval);
     }
+#endif
     status = OriginalIo(c, entry->Irp, false);
     FinishAsyncTrim(c, entry->Fence, status);
     return status;

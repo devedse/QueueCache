@@ -130,12 +130,15 @@ void FreeDisk(DISK* disk)
     RtlSecureZeroMemory(disk, sizeof(*disk)); ExFreePoolWithTag(disk, Tag);
 }
 
-NTSTATUS AllocateDisk(ADAPTER* adapter, const QC_RAM_REQUEST* request, PIRP irp, DISK** result, ULONG failAfterSlabs)
+NTSTATUS AllocateDisk(ADAPTER* adapter, const QC_RAM_REQUEST* request, PIRP irp, DISK** result)
 {
     if (request->Capacity < (16ULL << 20) || request->Capacity > (128ULL << 30) || request->Capacity % (1 << 20) ||
         (request->SectorBytes != 512 && request->SectorBytes != 4096) || (request->Flags & ~QcRamDirect) ||
         IsEqualGUID(request->Resource, EmptyGuid)) return STATUS_INVALID_PARAMETER;
+#if QCACHE_LAB_CONTROLS
+    const auto failAfterSlabs = request->Action == QcRamDeveloperCreateAllocationFailure ? request->Offset : 0;
     if (failAfterSlabs > (request->Capacity + QcRamSlabBytes - 1) / QcRamSlabBytes) return STATUS_INVALID_PARAMETER;
+#endif
     auto disk = static_cast<DISK*>(ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(DISK), Tag));
     if (!disk) return STATUS_INSUFFICIENT_RESOURCES;
     ExInitializeRundownProtection(&disk->Users);
@@ -170,6 +173,7 @@ NTSTATUS AllocateDisk(ADAPTER* adapter, const QC_RAM_REQUEST* request, PIRP irp,
         slab->Bytes = QcAllocateLockedPages(slab->Length, &slab->Mdl);
         if (!slab->Bytes) { FreeDisk(disk); return STATUS_INSUFFICIENT_RESOURCES; }
         RtlZeroMemory(slab->Bytes, slab->Length);
+#if QCACHE_LAB_CONTROLS
         if (failAfterSlabs && i + 1 == failAfterSlabs)
         {
             // Proof changes only after actual page allocation/zeroing reaches the requested boundary.
@@ -177,6 +181,7 @@ NTSTATUS AllocateDisk(ADAPTER* adapter, const QC_RAM_REQUEST* request, PIRP irp,
             adapter->LastAllocationFailureSlabs = i + 1;
             FreeDisk(disk); return STATUS_INSUFFICIENT_RESOURCES;
         }
+#endif
     }
     *result = disk; return STATUS_SUCCESS;
 }
