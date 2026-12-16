@@ -64,10 +64,9 @@ jobs:
           if-no-files-found: error
       # Stabilization R12: the submission CAB comes from Distribution drivers (no lab controls), built
       # separately; the package, lab signing and the installer above and below stay Lab.
-      - name: Build Distribution drivers and the unsigned submission CAB
-        if: matrix.configuration == 'Release'
+      - name: Build Distribution drivers (Release also produces the unsigned submission CAB)
         shell: pwsh
-        run: ./build/Build.ps1 -Configuration Release -Variant Distribution -Version '${{ needs.generate_version_number.outputs.version }}'
+        run: ./build/Build.ps1 -Configuration '${{ matrix.configuration }}' -Variant Distribution -Version '${{ needs.generate_version_number.outputs.version }}'
       - name: Verify the unsigned driver submission CAB
         if: matrix.configuration == 'Release'
         id: submission

@@ -66,11 +66,11 @@ if ((Read-Text 'build/Build-DriverPackages.ps1') -notmatch [regex]::Escape("if (
     throw 'Only Distribution drivers may make the submission CAB, and lab signing and the lab installer take Lab only.'
 }
 $workflow = Read-Text '.github/workflows/githubactionsbuilds.yml'
-$distribution = $workflow.IndexOf("./build/Build.ps1 -Configuration Release -Variant Distribution")
+$distribution = $workflow.IndexOf("./build/Build.ps1 -Configuration '`${{ matrix.configuration }}' -Variant Distribution")
 if (@([regex]::Matches($workflow, '-Variant ')).Count -ne 1 -or $distribution -lt 0 -or
     $distribution -gt $workflow.IndexOf('./build/Test-DriverCab.ps1'))
 {
-    throw 'CI must build the Distribution drivers once, before it verifies the submission CAB, and everything else as Lab.'
+    throw 'CI must build Distribution in both matrix configurations, before it verifies the submission CAB, and everything else as Lab.'
 }
 
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "qcache-variant-$([guid]::NewGuid().ToString('N'))"
