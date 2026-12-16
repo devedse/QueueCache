@@ -40,6 +40,12 @@ internal static class DiagnosticContracts
         }
         Check(VerificationPlan.Version == 237, "plan 237 adds the owned Lab device power check");
         RunDisableRetryContracts(Check, Reject);
+        var managedOwner = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
+        Check(SystemPreflightGuard.ManagedOwnerRefusal('Q', null) is null &&
+            SystemPreflightGuard.ManagedOwnerRefusal('Q', managedOwner) is { } ownedRefusal &&
+            ownedRefusal.StartsWith("Q: belongs to QueueCache managed disk 0f8fad5b-d9cb-469f-a165-70867728950e.", StringComparison.Ordinal) &&
+            ownedRefusal.Contains("ordinary disposable volume", StringComparison.Ordinal),
+            "preflight refuses a volume a managed disk owns and names the disk; an ordinary volume passes");
         var progressOptions = new VerificationOptions("W:", PagingReadProgressScenario.Suite, BudgetMiB: 256);
         VerificationPlan.Validate(progressOptions);
         Check(VerificationPlan.Integrity(progressOptions).Single().Id == "paging-read-progress-v215" &&

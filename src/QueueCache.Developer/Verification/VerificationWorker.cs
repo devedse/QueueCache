@@ -796,6 +796,10 @@ public static class VerificationWorker
                 var registrationProblems = DriverRegistration.Inspect().Problems();
                 if (registrationProblems.Count != 0)
                     throw new IOException("Filter registration is not the supported volume-filter registration: " + string.Join(" ", registrationProblems));
+                // Before anything is recorded or changed: a managed disk's cache cannot be restored through the settings API.
+                if (SystemPreflightGuard.ManagedOwnerRefusal(target.Letter,
+                        QueueCache.Operations.ManagedDisks.ManagedDiskHostProtection.OwnerOfVolume(target.VolumeId)) is { } owned)
+                    throw new IOException(owned);
                 var state = device.GetWriteCacheState();
                 ConfigurationManager.EnsureHealthy(state);
                 if (!state.SupportsPerformance || !state.SupportsReadWrite || !state.SupportsDropClean)

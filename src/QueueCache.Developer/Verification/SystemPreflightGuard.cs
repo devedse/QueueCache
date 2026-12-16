@@ -9,6 +9,13 @@ public static class SystemPreflightGuard
         volume.Equals("C:", StringComparison.OrdinalIgnoreCase) &&
         suite is "compare-durability-write" or "compare-durability-churn" or "compare-durability-verify";
 
+    /// <summary>A volume whose cache a QueueCache managed disk owns: only its broker may change that cache, and the generic
+    /// settings path refuses to restore it, so a suite would leave it paused. Null when <paramref name="owner"/> is null.</summary>
+    public static string? ManagedOwnerRefusal(char letter, Guid? owner) => owner is { } resource
+        ? $"{letter}: belongs to QueueCache managed disk {resource:D}. Only the disk broker may change its cache, so verification " +
+          "could not restore it. Use an ordinary disposable volume (the managed suites create their own managed disks)."
+        : null;
+
     public static bool ChangesSystemCache(string? suite) => suite is SystemPagingOrdering.Suite or SystemOrderingDrain.Suite or SystemOrderingDrain.PressureSuite;
 
     public static void ValidateOptions(VerificationOptions options)
