@@ -40,6 +40,9 @@ struct Device
     UCHAR* HeldMemory;
     LONGLONG HeldAt;
     ULONG HeldLength, Outstanding;
+    // Interrupt time at which a held or waiting write expires. A timer routine queued for an earlier one finds a
+    // later deadline and does nothing.
+    ULONGLONG HoldDeadline, FailDeadline;
     KTIMER HoldTimer, FailTimer;
     KDPC HoldDpc, FailDpc;
 };
@@ -84,6 +87,8 @@ bool LandHeld(Device* device, bool timedOut)
     KeAcquireSpinLock(&device->Lock, &irql);
     auto irp = device->Held;
     const auto length = device->HeldLength;
+    if (irp && timedOut && KeQueryInterruptTime() < device->HoldDeadline)
+        irp = nullptr;
     if (irp)
     {
         RtlCopyMemory(device->Bytes + device->HeldAt, device->HeldMemory, length);
@@ -106,7 +111,7 @@ void FailWaiting(Device* device)
 {
     KIRQL irql;
     KeAcquireSpinLock(&device->Lock, &irql);
-    auto irp = device->Failing;
+    auto irp = KeQueryInterruptTime() < device->FailDeadline ? nullptr : device->Failing;
     if (irp)
     {
         device->Failing = nullptr;
@@ -190,8 +195,9 @@ void PowerComplete(PDEVICE_OBJECT, UCHAR, POWER_STATE power, PVOID context, PIO_
     info.CompletionSequence = ++info.Sequence;
     info.Pending = 0;
     KeReleaseSpinLock(&device->Lock, irql);
-    IoReleaseRemoveLock(&device->RemoveLock, transition);
+    // Free first: the release can let removal proceed, so nothing may follow it. The tag is only compared.
     ExFreePoolWithTag(transition, Tag);
+    IoReleaseRemoveLock(&device->RemoveLock, transition);
 }
 
 // One transition at a time, only between D0 and D3, only while started.
@@ -391,6 +397,8 @@ NTSTATUS DataRequest(Device* device, PIRP irp, const IO_STACK_LOCATION& stack, U
     if (write)
     {
         info.LastWrite = ++info.Sequence;
+        info.LastWriteOffset = static_cast<ULONGLONG>(offset);
+        info.LastWriteLength = length;
         ++info.WriteAttempts;
         if (lowPower)
             ++info.WritesWhileD3;
@@ -423,12 +431,15 @@ NTSTATUS DataRequest(Device* device, PIRP irp, const IO_STACK_LOCATION& stack, U
             --device->Outstanding;
             info.FailCompleted = ++info.Sequence;
         }
+        if (failNow)
+            KeCancelTimer(&device->FailTimer);
         LARGE_INTEGER due;
         due.QuadPart = -10000LL * QC_POWER_LAB_WAIT_MS;
+        device->HoldDeadline = KeQueryInterruptTime() + 10000ULL * QC_POWER_LAB_WAIT_MS;
         KeSetTimer(&device->HoldTimer, due, &device->HoldDpc);
         status = STATUS_PENDING;
     }
-    else if (awake && write && offset == device->FailOffset)
+    else if (awake && write && length && offset == device->FailOffset)
     {
         device->FailOffset = -1;
         info.FailOffset = MAXULONGLONG;
@@ -441,6 +452,7 @@ NTSTATUS DataRequest(Device* device, PIRP irp, const IO_STACK_LOCATION& stack, U
             IoMarkIrpPending(irp);
             LARGE_INTEGER due;
             due.QuadPart = -10000LL * QC_POWER_LAB_WAIT_MS;
+            device->FailDeadline = KeQueryInterruptTime() + 10000ULL * QC_POWER_LAB_WAIT_MS;
             KeSetTimer(&device->FailTimer, due, &device->FailDpc);
             status = STATUS_PENDING;
         }
@@ -460,10 +472,7 @@ NTSTATUS DataRequest(Device* device, PIRP irp, const IO_STACK_LOCATION& stack, U
     }
     KeReleaseSpinLock(&device->Lock, irql);
     if (failNow)
-    {
-        KeCancelTimer(&device->FailTimer);
         Finish(device, failNow, STATUS_IO_DEVICE_ERROR, 0);
-    }
     return status;
 }
 
@@ -570,6 +579,8 @@ NTSTATUS Pnp(Device* device, PIRP irp, const IO_STACK_LOCATION& stack)
     }
 }
 
+// Only device set-power requests change state. System power requests pass down unchanged: the fixture never turns
+// sleep or shutdown into a D3 of its own (it exists only during a device-power run and holds only test data).
 NTSTATUS Power(Device* device, PIRP irp, const IO_STACK_LOCATION& stack)
 {
     if (stack.MinorFunction != IRP_MN_SET_POWER || stack.Parameters.Power.Type != DevicePowerState)

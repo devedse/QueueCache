@@ -61,7 +61,7 @@ internal static class DevicePowerContracts
         var sample = Idle();
         check(DevicePowerPlan.Decode(Encode(sample)) == sample, "a device reply decodes to every field");
         reject(() => DevicePowerPlan.Decode(Encode(sample).AsSpan(0, DevicePowerPlan.ReplyBytes - 8)));
-        foreach (var (index, value) in new[] { (0, 2UL), (1, 232UL), (2, 0UL), (3, 4096UL), (4, 4096UL), (19, 2UL), (24, 2UL), (17, 1UL << 32) })
+        foreach (var (index, value) in new[] { (0, 2UL), (1, 248UL), (2, 0UL), (3, 4096UL), (4, 4096UL), (19, 2UL), (24, 2UL), (17, 1UL << 32) })
         {
             var bytes = Encode(sample);
             BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(index * 8), value);
@@ -73,14 +73,14 @@ internal static class DevicePowerContracts
     {
         // Healthy: write, flush, then D3; then D0.
         var before = Idle();
-        var down = before with { Sequence = 14, LastWrite = 11, LastFlush = 12, D3Arrival = 13, WriteAttempts = 5, FlushAttempts = 1,
+        var down = before with { Sequence = 14, LastWrite = 11, LastWriteOffset = 0, LastWriteLength = 4096, LastFlush = 12, D3Arrival = 13, WriteAttempts = 5, FlushAttempts = 1,
             RequestedState = 4, CompletedState = 4, PowerState = 4, CompletionSequence = 14 };
         DevicePowerPlan.ValidateHealthyPowerDown(before, down);
         foreach (var wrong in new[] { down with { LastWrite = 12, LastFlush = 11 }, down with { LastFlush = 13, D3Arrival = 13 },
             down with { WritesWhileD3 = 1 }, down with { FlushesWhileD3 = 1 }, down with { OutstandingAtD3 = 1 },
             down with { CompletionStatus = 0xC0000001 }, down with { Pending = 1 }, down with { CompletedState = 1 },
             down with { PowerState = 1 }, down with { Instance = 8 }, down with { WriteAttempts = 6 }, down with { FlushAttempts = 2 },
-            down with { D0Arrival = 13 }, down with { CompletionSequence = 13 } })
+            down with { D0Arrival = 13 }, down with { CompletionSequence = 13 }, down with { LastWriteOffset = 0x4000 }, down with { LastWriteLength = 512 } })
             reject(() => DevicePowerPlan.ValidateHealthyPowerDown(before, wrong));
         var up = down with { Sequence = 16, D0Arrival = 15, RequestedState = 1, CompletedState = 1, PowerState = 1, CompletionSequence = 16 };
         DevicePowerPlan.ValidateTransition(down, up, DevicePowerPlan.D0);
@@ -91,7 +91,7 @@ internal static class DevicePowerContracts
         var armed = up with { Sequence = 30, WriteAttempts = 10, FlushAttempts = 3, HoldOffset = 0x4000, FailOffset = 0x8000 };
         var held = armed with { Sequence = 33, LastWrite = 32, WriteAttempts = 12, HoldArrival = 31, HoldActive = 1, FailArrival = 32,
             FailCompleted = 33, HoldOffset = Off, FailOffset = Off, Pending = 1, RequestedState = 4 };
-        var after = held with { Sequence = 37, HoldActive = 0, HoldCompleted = 34, LastWrite = 35, WriteAttempts = 13, D3Arrival = 36,
+        var after = held with { Sequence = 37, HoldActive = 0, HoldCompleted = 34, LastWrite = 35, LastWriteOffset = 0x4400, LastWriteLength = 512, WriteAttempts = 13, D3Arrival = 36,
             CompletedState = 4, PowerState = 4, Pending = 0, CompletionSequence = 37 };
         DevicePowerPlan.ValidateHeldPowerDown(armed, held, after);
         // A power-down that does not wait: D3 during the hold, then the second run below D0.
@@ -102,7 +102,8 @@ internal static class DevicePowerContracts
         reject(() => DevicePowerPlan.ValidateHeldPowerDown(armed, held, overtaken));
         foreach (var wrong in new[] { after with { OutstandingAtD3 = 1 }, after with { D3Arrival = 34, HoldCompleted = 35, LastWrite = 33 },
             after with { WriteAttempts = 12, LastWrite = 32 }, after with { FlushAttempts = 4 }, after with { HoldTimeouts = 1 },
-            after with { WritesWhileD3 = 1 }, after with { HoldCompleted = 33 }, after with { CompletionStatus = 0xC0000185 } })
+            after with { WritesWhileD3 = 1 }, after with { HoldCompleted = 33 }, after with { CompletionStatus = 0xC0000185 },
+            after with { LastWriteOffset = 0x8000, LastWriteLength = 4096 }, after with { LastWriteLength = 1024 } })
             reject(() => DevicePowerPlan.ValidateHeldPowerDown(armed, held, wrong));
         foreach (var wrong in new[] { held with { HoldActive = 0 }, held with { FailCompleted = 31, HoldArrival = 32 },
             held with { FailWaitTimeouts = 1 }, held with { HoldTimeouts = 1 }, held with { HoldOffset = 0x4000 }, held with { HoldArrival = 0 } })
@@ -111,7 +112,7 @@ internal static class DevicePowerContracts
     }
 
     private static DevicePowerSample Idle() => new(7, DevicePowerPlan.Capacity, DevicePowerPlan.Sector, 10, 9, 0, 0, 0, 4, 0, 0, 0, 0,
-        0, 0, 0, 1, 0, 0, Off, Off, 0, 0, 0, 0, 0, 0, 0);
+        0, 0, 0, 1, 0, 0, Off, Off, 0, 0, 0, 0, 0, 0, 0, 0x2000, 4096);
 
     private static byte[] Encode(DevicePowerSample sample)
     {

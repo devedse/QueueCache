@@ -11,7 +11,7 @@ public sealed record DevicePowerSample(
     ulong WriteAttempts, ulong FlushAttempts, ulong WritesWhileD3, ulong FlushesWhileD3, ulong OutstandingAtD3,
     ulong RequestedState, ulong CompletedState, ulong CompletionStatus, ulong PowerState, ulong Pending, ulong CompletionSequence,
     ulong HoldOffset, ulong FailOffset, ulong HoldArrival, ulong HoldActive, ulong HoldCompleted, ulong FailArrival, ulong FailCompleted,
-    ulong HoldTimeouts, ulong FailWaitTimeouts)
+    ulong HoldTimeouts, ulong FailWaitTimeouts, ulong LastWriteOffset, ulong LastWriteLength)
 {
     public bool Disarmed => HoldOffset == ulong.MaxValue && FailOffset == ulong.MaxValue;
 }
@@ -29,7 +29,7 @@ public static class DevicePowerPlan
     public const string Healthy = "device-power/healthy";
     public const string HeldFailure = "device-power/failed-drain-outstanding-write";
     public const ulong D0 = 1, D3 = 4;
-    public const int Fields = 30;
+    public const int Fields = 32;
     public const int ReplyBytes = Fields * sizeof(ulong);
     public const ulong Capacity = 1UL << 20, Sector = 512, Block = 4096;
     public const int IoDeviceError = unchecked((int)0xC0000185);
@@ -41,7 +41,7 @@ public static class DevicePowerPlan
     public const int DrainParallelism = 2;
     /// <summary>How long a held write stays held after the failure, so a power-down that does not wait for it
     /// reaches the device first. The device's own limit is 10 s.</summary>
-    public static readonly TimeSpan HoldWindow = TimeSpan.FromMilliseconds(1500);
+    public static readonly TimeSpan HoldWindow = TimeSpan.FromSeconds(5);
 
     public static DevicePowerSample Decode(ReadOnlySpan<byte> reply)
     {
@@ -54,7 +54,7 @@ public static class DevicePowerPlan
             throw new InvalidDataException($"Unsupported Lab power device ABI {at[0]} ({at[1]} bytes).");
         var sample = new DevicePowerSample(at[2], at[3], at[4], at[5], at[6], at[7], at[8], at[9], at[10], at[11], at[12],
             at[13], at[14], at[15], at[16], at[17], at[18], at[19], at[20], at[21], at[22], at[23], at[24], at[25], at[26],
-            at[27], at[28], at[29]);
+            at[27], at[28], at[29], at[30], at[31]);
         if (sample.Instance == 0 || sample.Capacity != Capacity || sample.SectorBytes != Sector || sample.Pending > 1 ||
             sample.HoldActive > 1 || sample.CompletionStatus > uint.MaxValue)
             throw new InvalidDataException("The Lab power device reply is not a valid status.");
@@ -86,8 +86,8 @@ public static class DevicePowerPlan
         ValidateTransition(before, down, D3);
         if (down.WriteAttempts != before.WriteAttempts + 1 || down.FlushAttempts != before.FlushAttempts + 1 ||
             down.LastWrite <= before.Sequence || down.LastFlush <= down.LastWrite || down.D3Arrival <= down.LastFlush ||
-            down.OutstandingAtD3 != 0)
-            throw new InvalidDataException($"Expected one drain write, then one flush, then D3 (writes +{down.WriteAttempts - before.WriteAttempts}, " +
+            down.OutstandingAtD3 != 0 || down.LastWriteOffset != HealthyBlock || down.LastWriteLength != Block)
+            throw new InvalidDataException($"Expected one drain write of the block, then one flush, then D3 (writes +{down.WriteAttempts - before.WriteAttempts}, " +
                 $"flushes +{down.FlushAttempts - before.FlushAttempts}; order write {down.LastWrite}, flush {down.LastFlush}, D3 {down.D3Arrival}).");
     }
 
@@ -110,9 +110,11 @@ public static class DevicePowerPlan
         if (down.OutstandingAtD3 != 0 || down.D3Arrival <= down.HoldCompleted || down.D3Arrival <= down.LastWrite)
             throw new InvalidDataException($"D3 arrived with {down.OutstandingAtD3} writes outstanding (held run completed {down.HoldCompleted}, " +
                 $"last write {down.LastWrite}, D3 {down.D3Arrival}).");
-        if (down.WriteAttempts != before.WriteAttempts + 3 || down.LastWrite <= down.HoldCompleted)
+        if (down.WriteAttempts != before.WriteAttempts + 3 || down.LastWrite <= down.HoldCompleted ||
+            down.LastWriteOffset != SparseSecondRun || down.LastWriteLength != Sector)
             throw new InvalidDataException($"Expected the held run, the failed block and then the second sparse run " +
-                $"(writes +{down.WriteAttempts - before.WriteAttempts}, last write {down.LastWrite}, held run completed {down.HoldCompleted}).");
+                $"(writes +{down.WriteAttempts - before.WriteAttempts}, last write {down.LastWrite} at {down.LastWriteOffset} for {down.LastWriteLength} bytes, " +
+                $"held run completed {down.HoldCompleted}).");
         if (down.FlushAttempts != before.FlushAttempts)
             throw new InvalidDataException("A failed drain must not flush the disk before D3.");
     }

@@ -48,5 +48,7 @@ struct QC_POWER_LAB_STATUS
     ULONGLONG RequestedState, CompletedState, CompletionStatus, PowerState, Pending, CompletionSequence;
     ULONGLONG HoldOffset, FailOffset, HoldArrival, HoldActive, HoldCompleted, FailArrival, FailCompleted;
     ULONGLONG HoldTimeouts, FailWaitTimeouts;
+    // The byte offset and length of the write LastWrite numbers.
+    ULONGLONG LastWriteOffset, LastWriteLength;
 };
-static_assert(sizeof(QC_POWER_LAB_STATUS) == 30 * sizeof(ULONGLONG), "Every status field is 64 bits, with no padding.");
+static_assert(sizeof(QC_POWER_LAB_STATUS) == 32 * sizeof(ULONGLONG), "Every status field is 64 bits, with no padding.");
