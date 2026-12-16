@@ -2057,6 +2057,12 @@ before any cache change, so the run fails at preflight with nothing to restore. 
 an ordinary disposable volume for these suites. The managed suites create their own
 managed disks.
 
+On 0.4.964.1 Lab on the VM, `quick` on a new managed VHDX volume with a Strict cache
+stopped at preflight. The error named the managed disk, the run recorded no recovery
+snapshot and no restoration failure, and the cache kept the same instance and
+generation, still enabled. `quick` on the ordinary Q: volume then completed 1/1 with
+restoration.
+
 ### Correctness qualification
 
 **VM, 0.4.962.1 Lab (2026-12-16).** Plan 237 `device-power` completed 1/1 (healthy and
