@@ -48,7 +48,7 @@ still to do. Open items link to their details.
 | [Found by review, never observed: the filter's load needed the old one-volume selector `LabAllowedDriverKey` even with class coverage on, so a missing or damaged value stopped it from loading; so did a failure to create the memory budget's control device; and a volume whose device object, attachment, shutdown notification or request worker could not be set up failed to start. The filter is in every volume's stack, so for the Windows volume either could stop Windows from starting](#optional-setup-failures-no-longer-stop-a-volume-from-starting) | ✅ | The build after 0.4.932.1: the load and the attach never fail. Class coverage ignores the old selector; without class coverage a missing or malformed selector attaches to no volume. Without the budget's control device only RAM disks are unavailable. A volume without its device object, attachment or request worker starts without the filter; one without its shutdown notification is attached without a cache, and configuring one says why (stabilization R9). Host model checks only; not yet built by CI or run on the VM |
 | [Found by review, never observed: when the cache could not write out its data before Windows powered down a volume's device (a drain write or the disk flush failed, or the cache was already faulted), the filter failed Windows' device power request with that error instead of passing it on to the volume's lower drivers, which a filter must never do; one arriving while the volume was being removed could also be failed](#a-failed-drain-no-longer-fails-a-device-power-request) | ✅ | The build after 0.4.932.1: the cache still writes out first, and the request always goes on to the lower drivers, which decide its result. After a failed write-out the cache stays paused and faulted with its unwritten data in RAM, is not resumed when the device powers up again, and writes the data after Retry (stabilization R3). Host model checks only; not yet built by CI, and the test VM has no known way to power down a volume's device (R10) |
 | [Found by review, never observed: a Storport bus reset left the RAM disk's large writes that were still waiting for its worker threads outstanding, where Storport's contract has the reset routine complete them; the workers still wrote and completed them a moment later](#a-storport-bus-reset-completes-the-ram-disks-queued-writes) | ✅ | The build after 0.4.947.1: the reset completes every write still waiting for a worker with `SRB_STATUS_BUS_RESET`, which Windows sends again; a write a worker is already copying completes normally (stabilization R4). 0.4.947.1, the first build with the reset, bugchecked under Driver Verifier on the first `IOCTL_STORAGE_RESET_BUS` of `ram-reset`: Storport called the reset routine at PASSIVE_LEVEL, which it assumed was DISPATCH_LEVEL; the build after it raises the IRQL itself. Host checks only for that correction; `ram-reset` must run again on the VM |
-| [Found on the VM under Driver Verifier: the volume filter's dispatch routine reserved 3.2 KiB of kernel stack on every request, also one it only passes down, most of it for management replies; on 0.4.947.1 a request through two cached volume stacks (a VHDX on a lab VHDX) overflowed the stack in `volumes/volume-detach`](#the-filter-no-longer-reserves-its-diagnostics-reply-on-every-requests-stack) | ✅ | The build after 0.4.947.1: the diagnostics reply (1,704 bytes, 144 more than in 0.4.932.1) is reserved only while a diagnostics request runs; the other replies still reserve about 1.5 KiB. Not yet built by CI or run again on the VM |
+| [Found on the VM under Driver Verifier: the volume filter's dispatch routine reserved 3.2 KiB of kernel stack on every request, also one it only passes down, most of it for management replies; on 0.4.947.1 a request through two cached volume stacks (a VHDX on a lab VHDX) overflowed the stack in `volumes/volume-detach`](#the-filter-no-longer-reserves-its-management-replies-on-every-requests-stack) | ✅ | The build after 0.4.947.1: every management reply the filter completes itself (the diagnostics reply alone is 1,704 bytes, 144 more than in 0.4.932.1) is reserved only while that request runs; the dispatch frame is expected to drop to a few hundred bytes. Not yet built by CI or run again on the VM |
 | [Found by review: every driver build, Release included, contained the lab controls the verification runner uses to break things on purpose (injected I/O and allocation faults, artificial delays, the drain gate, a TRIM hold, the behaviour-changing `DiagnosticMode` service value, the RAM disk's allocation-failure simulation), and the unsigned attestation CAB was built from those binaries](#distribution-builds-leave-out-the-lab-controls) | ✅ | The build after 0.4.932.1: a Distribution build compiles them out and refuses their controls with `STATUS_NOT_SUPPORTED` before any change; CI builds the submission CAB from Distribution drivers, and local builds, the VM, the lab package and its installer stay Lab (stabilization R12). Host and script checks only; not yet built by CI, and no Distribution driver has run on the VM |
 | [Found by review: setup accepted any 64-bit-capable Windows, including Arm64 Windows, which runs x64 programs in emulation but cannot load x64 drivers, and any version and edition; it could install only test-signed lab drivers in test mode, and no build step could turn Microsoft-signed drivers into a package; the packages carried no check of their license notices](#setup-checks-the-platform-and-has-a-production-trust-path) | ✅ | The build after 0.4.932.1: setup stops before it copies or changes anything unless Windows is native x64 Windows 11 24H2 (build 26100) or later; a production package also needs a client edition and never trusts a certificate. A package records its trust path (lab or production) and setup verifies Microsoft's driver signatures, chain and catalogs for production without test mode; `build/Assemble-ProductionPackage.ps1` builds that package from the drivers Partner Center returns, and every package must carry the license notices unchanged (stabilization R13). Host checks only; not yet built by CI, no installer has run, and no Microsoft-signed payload exists yet |
 | [Found by review: Update QueueCache installed the highest-numbered build, test builds from any development branch included, with no way to stay on regular releases; it read only the newest 100 releases](#update-queuecache-asks-whether-to-include-beta-builds) | ✅ | The build after 0.4.932.1: it asks for Stable only (default), Include beta builds or Cancel, or takes `-Channel`, uses Stable when nobody can answer, reads up to five pages and never downgrades (stabilization R14, narrow). Branch pre-releases are still published; stable-only publication, workflow permissions, installer signing and publisher verification are deferred to go-live. Host checks only; not yet run in Windows PowerShell 5.1 or on the VM |
@@ -1556,7 +1556,7 @@ and target resets fail, as they do here. Next, on the VM with Driver Verifier on
    (power transitions, R10), a second RAM disk on the same adapter during the resets, and
    Direct access (whose requests are not Storport requests).
 
-### The filter no longer reserves its diagnostics reply on every request's stack
+### The filter no longer reserves its management replies on every request's stack
 
 Found on the VM on 0.4.947.1 with Driver Verifier (flags `0x209bb` on the filter and the RAM
 disk provider): `volumes` case `volume-detach` stopped Windows with a double fault (bugcheck
@@ -1581,18 +1581,26 @@ this stack would have had 272 bytes left at the fault, enough for the check that
 whether the rest of the request would have fit cannot be read from the dump. Either build
 leaves this nesting at the edge of the stack under Verifier.
 
-**Fix (the build after 0.4.947.1):** the diagnostics reply is a separate function that is
-never inlined, so its 1,704 bytes are reserved only while a diagnostics request runs, which
-the filter completes and never sends down. The other management replies still reserve about
-1.5 KiB in `QcDispatch` (`QC_PERFORMANCE` 616 bytes, `QC_STATE_V3` 288, `QC_STATE_V2` 160,
-three `QC_STATE` of 128, `DEVICE_STATISTICS` 184); moving them out as well would bring the
-frame to a few hundred bytes (not done).
+**Fix (the build after 0.4.947.1):** each management reply the filter completes itself is a
+separate function that is never inlined, with the inline branch's text unchanged: diagnostics
+(`QC_DIAGNOSTICS`, 1,704 bytes), performance (`QC_PERFORMANCE`, 616), the three state
+versions (`QC_STATE_V3` 288, `QC_STATE_V2` 160, `QC_STATE` 128) and the device data
+(`DEVICE_STATISTICS` 184 plus a `QC_STATE`). Each releases the remove lock and completes with
+the same status, returned length and version negotiation as before, so the replies are
+byte-identical; their structures are on the stack only while such a request runs, and none is
+ever sent down. The functions that were already out of line and have large frames
+(`EnsureDeviceGeometry` 1,152 bytes, `LogRemoval` 464, `RamDirectControl` 192) are now marked
+never to inline, so a smaller `QcDispatch` cannot pull them back in. Reads, writes and
+pass-through requests make no new call. What stays in `QcDispatch` is a `QC_STATE` for a
+surprise removal's log entry (128 bytes), the start request's event (24) and scalars. The
+request worker's frames (`RequestWorker`, `QcCacheProcess`) are unchanged.
 
 **Verification gap:** not yet compiled. Measure the new frame in the built `qcachelab.sys`
-(the `sub rsp` at the start of `QcDispatch`: 0xC70 on 0.4.947.1, 0xBE0 on 0.4.932.1; expected
-near 0x5C8, and at most about 0x790 if the compiler shares no space between the remaining
-locals), then run `volumes` again under Driver Verifier. No check covers stack depth through
-nested volume stacks.
+with objdump (the `sub rsp` at the start of `QcDispatch`: 0xC70 on 0.4.947.1, 0xBE0 on
+0.4.932.1; expected about 0xD0 to 0x180, so about 300 to 450 bytes per pass with the saved
+registers and return address instead of 3,248) and confirm with the PDB that none of the
+reply functions and none of the three marked functions was inlined, then run `volumes` again
+under Driver Verifier. No check covers stack depth through nested volume stacks.
 
 ### Distribution builds leave out the lab controls
 

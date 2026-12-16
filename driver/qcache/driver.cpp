@@ -213,8 +213,9 @@ static void RecordRecent(QC_EXTENSION* ext, PIO_STACK_LOCATION stack)
 // (\Device\HarddiskVolumeN, the bottom of this stack) and %3 the pending Fast-mode bytes. Dump
 // data: the pending bytes (two ULONGs, low first), then the recent requests, oldest first.
 // Pending bytes are a snapshot of possible volatile loss, not a claim that this many bytes were
-// lost on the physical disk. PASSIVE_LEVEL (surprise removal).
-static void LogRemoval(PDEVICE_OBJECT device, ULONGLONG pending)
+// lost on the physical disk. PASSIVE_LEVEL (surprise removal). Out of line, so its name buffers stay out of
+// QcDispatch's frame (see DiagnosticsReply).
+static __declspec(noinline) void LogRemoval(PDEVICE_OBJECT device, ULONGLONG pending)
 {
     WCHAR volume[80] = L"(unknown)";
     if (auto bottom = IoGetDeviceAttachmentBaseRef(device))
@@ -681,7 +682,7 @@ static void CompleteOffloadedRead(PVOID context, PIRP irp, NTSTATUS status)
     Complete(irp, status, bytes);
 }
 #endif
-static void EnsureDeviceGeometry(QC_EXTENSION* ext);
+static __declspec(noinline) void EnsureDeviceGeometry(QC_EXTENSION* ext); // Out of line: see DiagnosticsReply.
 static void RefreshDeviceLength(QC_EXTENSION* ext);
 static bool BeyondKnownEnd(QC_EXTENSION* ext, PIRP irp);
 static void RequestWorker(PVOID context)
@@ -901,7 +902,7 @@ static void QueryDeviceLength(QC_EXTENSION* ext)
 // every set ends one. A waiter that saw a query in progress returns when it ends,
 // or, if delayed until a later query had started, when that one ends. A pulse
 // (set, then clear on failure) could leave a delayed waiter blocked indefinitely.
-static void EnsureDeviceGeometry(QC_EXTENSION* ext)
+static __declspec(noinline) void EnsureDeviceGeometry(QC_EXTENSION* ext)
 {
     if (ext->GeometryState == 2 || (DiagnosticMode & 8) || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
@@ -977,8 +978,8 @@ static bool BeyondKnownEnd(QC_EXTENSION* ext, PIRP irp)
 #endif
 
 #if QCACHE_CACHE_DRIVER
-// Bind (PASSIVE_LEVEL) and/or report Direct access for this volume.
-static NTSTATUS RamDirectControl(QC_EXTENSION* ext, PIRP irp, ULONG code)
+// Bind (PASSIVE_LEVEL) and/or report Direct access for this volume. Out of line: see DiagnosticsReply.
+static __declspec(noinline) NTSTATUS RamDirectControl(QC_EXTENSION* ext, PIRP irp, ULONG code)
 {
     auto stack = IoGetCurrentIrpStackLocation(irp);
     if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(QC_RAM_DIRECT_STATE))
@@ -1007,11 +1008,13 @@ static NTSTATUS RamDirectControl(QC_EXTENSION* ext, PIRP irp, ULONG code)
     QcRamDirectState(&ext->RamDirect, static_cast<QC_RAM_DIRECT_STATE*>(irp->AssociatedIrp.SystemBuffer));
     return STATUS_SUCCESS;
 }
-// IOCTL_QCACHE_DIAGNOSTICS_V1, kept out of QcDispatch on purpose: the compiler gives each local of QcDispatch's
-// inlined branches its own space in QcDispatch's single frame, and that frame is on the stack for every request the
-// filter passes down, also while a volume stack nested below it (a VHDX on a cached volume) runs. QC_DIAGNOSTICS alone
-// is 1,704 bytes; inlined, it put QcDispatch's frame at 3,248 bytes per pass on 0.4.947.1 (Driver Verifier stack
-// overflow in the volumes suite, two passes on one stack).
+// The management replies the filter completes itself (DiagnosticsReply to DeviceDataReply, RamDirectControl) are
+// kept out of QcDispatch on purpose: the compiler gives each local of QcDispatch's inlined branches its own space in
+// QcDispatch's single frame, and that frame is on the stack for every request the filter passes down, also while a
+// volume stack nested below it (a VHDX on a cached volume) runs. Inlined, the reply structures put QcDispatch's frame
+// at 3,248 bytes per pass on 0.4.947.1 (Driver Verifier stack overflow in the volumes suite, two passes on one stack);
+// QC_DIAGNOSTICS alone is 1,704 bytes. Each completes the request exactly as the inline branch did.
+// IOCTL_QCACHE_DIAGNOSTICS_V1.
 static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP irp, ULONG outputLength)
 {
     if (outputLength < QcDiagnosticsV1Size)
@@ -1075,7 +1078,153 @@ static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP ir
     IoReleaseRemoveLock(&ext->RemoveLock, irp);
     return Complete(irp, STATUS_SUCCESS, returned);
 }
+// IOCTL_QCACHE_STATE_V3.
+static __declspec(noinline) NTSTATUS StateV3Reply(QC_EXTENSION* ext, PIRP irp, PIO_STACK_LOCATION stack)
+{
+    if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(QC_STATE_V3))
+    {
+        IoReleaseRemoveLock(&ext->RemoveLock, irp);
+        return Complete(irp, STATUS_BUFFER_TOO_SMALL);
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&ext->QueueLock, &irql);
+    QC_STATE_V3 state;
+    QcCacheSnapshotV3(&ext->Cache, &state);
+    if (ext->Routing && !ext->Closing)
+        state.Base.Base.Flags |= 512;
+    KeReleaseSpinLock(&ext->QueueLock, irql);
+    state.Base.Base.DeviceBytes = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
+    if (ext->Cache.Gone)
+        state.Base.Base.Flags |= 16;
+    RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
+    IoReleaseRemoveLock(&ext->RemoveLock, irp);
+    return Complete(irp, STATUS_SUCCESS, sizeof(state));
+}
+// IOCTL_QCACHE_STATE_V2.
+static __declspec(noinline) NTSTATUS StateV2Reply(QC_EXTENSION* ext, PIRP irp, PIO_STACK_LOCATION stack)
+{
+    if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(QC_STATE_V2))
+    {
+        IoReleaseRemoveLock(&ext->RemoveLock, irp);
+        return Complete(irp, STATUS_BUFFER_TOO_SMALL);
+    }
+    QC_STATE_V2 state;
+    QcCacheSnapshotV2(&ext->Cache, &state);
+    state.Base.DeviceBytes = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
+    if (ext->Cache.Gone)
+        state.Base.Flags |= 16;
+    RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
+    IoReleaseRemoveLock(&ext->RemoveLock, irp);
+    return Complete(irp, STATUS_SUCCESS, sizeof(state));
+}
+// IOCTL_QCACHE_PERFORMANCE_V1.
+static __declspec(noinline) NTSTATUS PerformanceReply(QC_EXTENSION* ext, PIRP irp, PIO_STACK_LOCATION stack)
+{
+    auto outputLength = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    if (outputLength < QcPerformanceV1Size)
+    {
+        IoReleaseRemoveLock(&ext->RemoveLock, irp);
+        return Complete(irp, STATUS_BUFFER_TOO_SMALL);
+    }
+    QC_PERFORMANCE performance;
+    QcCachePerformance(&ext->Cache, &performance);
+#if QCACHE_SERIALIZED_IO
+    KIRQL irql;
+    KeAcquireSpinLock(&ext->QueueLock, &irql);
+    auto now = static_cast<ULONGLONG>(KeQueryPerformanceCounter(nullptr).QuadPart);
+    performance.QueueDepth = ext->QueueDepth;
+    performance.QueuedRequests = ext->NextSequence;
+    performance.QueueWaitTicks = ext->QueueWaitTicks;
+    performance.MaxQueueWaitTicks = ext->MaxQueueWaitTicks;
+    performance.ActiveMajor = ext->ActiveSince ? ext->ActiveMajor : 0;
+    performance.ActiveAgeTicks = ext->ActiveSince ? now - ext->ActiveSince : 0;
+    if (!ext->ActiveSince)
+        performance.Phase = QcIdlePhase;
+    else if (!performance.Phase)
+        performance.Phase = QcRequestPhase;
+    if (!IsListEmpty(&ext->Pending))
+    {
+        auto first = CONTAINING_RECORD(ext->Pending.Flink, IRP, Tail.Overlay.ListEntry);
+        performance.OldestQueuedTicks = now - reinterpret_cast<ULONGLONG>(first->Tail.Overlay.DriverContext[1]);
+    }
+    KeReleaseSpinLock(&ext->QueueLock, irql);
 #endif
+    auto bytes = outputLength < QcPerformanceV2Size ? QcPerformanceV1Size
+                 : outputLength < QcPerformanceV3Size ? QcPerformanceV2Size
+                 : outputLength < QcPerformanceV4Size ? QcPerformanceV3Size
+                 : outputLength < sizeof(performance) ? QcPerformanceV4Size
+                                                     : sizeof(performance);
+    if (bytes == QcPerformanceV1Size)
+    {
+        performance.Version = 1;
+        performance.Size = QcPerformanceV1Size;
+    }
+    else if (bytes == QcPerformanceV2Size)
+    {
+        performance.Version = 2;
+        performance.Size = QcPerformanceV2Size;
+    }
+    else if (bytes == QcPerformanceV3Size)
+    {
+        performance.Version = 3;
+        performance.Size = QcPerformanceV3Size;
+    }
+    else if (bytes == QcPerformanceV4Size)
+    {
+        performance.Version = 4;
+        performance.Size = QcPerformanceV4Size;
+    }
+    RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &performance, bytes);
+    IoReleaseRemoveLock(&ext->RemoveLock, irp);
+    return Complete(irp, STATUS_SUCCESS, bytes);
+}
+// IOCTL_QCACHE_STATE_V1.
+static __declspec(noinline) NTSTATUS StateV1Reply(QC_EXTENSION* ext, PIRP irp, PIO_STACK_LOCATION stack)
+{
+    if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(QC_STATE))
+    {
+        IoReleaseRemoveLock(&ext->RemoveLock, irp);
+        return Complete(irp, STATUS_BUFFER_TOO_SMALL);
+    }
+    QC_STATE state;
+    QcCacheSnapshot(&ext->Cache, &state);
+    state.DeviceBytes = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
+    if (ext->Cache.Gone)
+        state.Flags |= 16;
+    RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
+    IoReleaseRemoveLock(&ext->RemoveLock, irp);
+    return Complete(irp, STATUS_SUCCESS, sizeof(state));
+}
+#endif
+// IOCTL_QCACHE_GET_DEVICE_DATA (every variant, like its branch in QcDispatch).
+static __declspec(noinline) NTSTATUS DeviceDataReply(QC_EXTENSION* ext, PIRP irp, PIO_STACK_LOCATION stack)
+{
+    if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(DEVICE_STATISTICS))
+    {
+        IoReleaseRemoveLock(&ext->RemoveLock, irp);
+        return Complete(irp, STATUS_BUFFER_TOO_SMALL);
+    }
+    DEVICE_STATISTICS stats = {};
+    stats.Version = sizeof(stats);
+    stats.Size.QuadPart = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
+    stats.ReadBytes = InterlockedCompareExchange64(&ext->ReadBytes, 0, 0);
+    stats.WrittenBytes = InterlockedCompareExchange64(&ext->WrittenBytes, 0, 0);
+#if QCACHE_CACHE_DRIVER
+    QC_STATE state;
+    QcCacheSnapshot(&ext->Cache, &state);
+    stats.IsCached = (state.Flags & 1) != 0;
+    stats.LastErrorCode = state.LastError;
+    stats.WriteQueueItems = state.OccupiedSlots;
+    stats.WriteQueueSize = state.DirtyBytes;
+    stats.WriteQueueSizeTop = state.PeakDirtyBytes;
+    stats.MaxQueueSize = state.PayloadCapacity;
+    stats.LowMemQueued = state.ThrottleWaits;
+    stats.PagingPathCount = QcCachePagingPathCount(&ext->Cache);
+#endif
+    RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &stats, sizeof(stats));
+    IoReleaseRemoveLock(&ext->RemoveLock, irp);
+    return Complete(irp, STATUS_SUCCESS, sizeof(stats));
+}
 
 NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
 {
@@ -1264,42 +1413,9 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
             return Complete(irp, status, NT_SUCCESS(status) ? sizeof(QC_RAM_DIRECT_STATE) : 0);
         }
         if (code == IOCTL_QCACHE_STATE_V3)
-        {
-            if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(QC_STATE_V3))
-            {
-                IoReleaseRemoveLock(&ext->RemoveLock, irp);
-                return Complete(irp, STATUS_BUFFER_TOO_SMALL);
-            }
-            KIRQL irql;
-            KeAcquireSpinLock(&ext->QueueLock, &irql);
-            QC_STATE_V3 state;
-            QcCacheSnapshotV3(&ext->Cache, &state);
-            if (ext->Routing && !ext->Closing)
-                state.Base.Base.Flags |= 512;
-            KeReleaseSpinLock(&ext->QueueLock, irql);
-            state.Base.Base.DeviceBytes = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
-            if (ext->Cache.Gone)
-                state.Base.Base.Flags |= 16;
-            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
-            IoReleaseRemoveLock(&ext->RemoveLock, irp);
-            return Complete(irp, STATUS_SUCCESS, sizeof(state));
-        }
+            return StateV3Reply(ext, irp, stack);
         if (code == IOCTL_QCACHE_STATE_V2)
-        {
-            if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(QC_STATE_V2))
-            {
-                IoReleaseRemoveLock(&ext->RemoveLock, irp);
-                return Complete(irp, STATUS_BUFFER_TOO_SMALL);
-            }
-            QC_STATE_V2 state;
-            QcCacheSnapshotV2(&ext->Cache, &state);
-            state.Base.DeviceBytes = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
-            if (ext->Cache.Gone)
-                state.Base.Flags |= 16;
-            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
-            IoReleaseRemoveLock(&ext->RemoveLock, irp);
-            return Complete(irp, STATUS_SUCCESS, sizeof(state));
-        }
+            return StateV2Reply(ext, irp, stack);
         if (code == IOCTL_QCACHE_DIAGNOSTICS_V1)
             return DiagnosticsReply(ext, irp, stack->Parameters.DeviceIoControl.OutputBufferLength);
         if (code == IOCTL_QCACHE_LAYOUT_MAP_V1)
@@ -1318,110 +1434,12 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
             return Complete(irp, STATUS_SUCCESS, returned);
         }
         if (code == IOCTL_QCACHE_PERFORMANCE_V1)
-        {
-            auto outputLength = stack->Parameters.DeviceIoControl.OutputBufferLength;
-            if (outputLength < QcPerformanceV1Size)
-            {
-                IoReleaseRemoveLock(&ext->RemoveLock, irp);
-                return Complete(irp, STATUS_BUFFER_TOO_SMALL);
-            }
-            QC_PERFORMANCE performance;
-            QcCachePerformance(&ext->Cache, &performance);
-#if QCACHE_SERIALIZED_IO
-            KIRQL irql;
-            KeAcquireSpinLock(&ext->QueueLock, &irql);
-            auto now = static_cast<ULONGLONG>(KeQueryPerformanceCounter(nullptr).QuadPart);
-            performance.QueueDepth = ext->QueueDepth;
-            performance.QueuedRequests = ext->NextSequence;
-            performance.QueueWaitTicks = ext->QueueWaitTicks;
-            performance.MaxQueueWaitTicks = ext->MaxQueueWaitTicks;
-            performance.ActiveMajor = ext->ActiveSince ? ext->ActiveMajor : 0;
-            performance.ActiveAgeTicks = ext->ActiveSince ? now - ext->ActiveSince : 0;
-            if (!ext->ActiveSince)
-                performance.Phase = QcIdlePhase;
-            else if (!performance.Phase)
-                performance.Phase = QcRequestPhase;
-            if (!IsListEmpty(&ext->Pending))
-            {
-                auto first = CONTAINING_RECORD(ext->Pending.Flink, IRP, Tail.Overlay.ListEntry);
-                performance.OldestQueuedTicks = now - reinterpret_cast<ULONGLONG>(first->Tail.Overlay.DriverContext[1]);
-            }
-            KeReleaseSpinLock(&ext->QueueLock, irql);
-#endif
-            auto bytes = outputLength < QcPerformanceV2Size ? QcPerformanceV1Size
-                         : outputLength < QcPerformanceV3Size ? QcPerformanceV2Size
-                         : outputLength < QcPerformanceV4Size ? QcPerformanceV3Size
-                         : outputLength < sizeof(performance) ? QcPerformanceV4Size
-                                                             : sizeof(performance);
-            if (bytes == QcPerformanceV1Size)
-            {
-                performance.Version = 1;
-                performance.Size = QcPerformanceV1Size;
-            }
-            else if (bytes == QcPerformanceV2Size)
-            {
-                performance.Version = 2;
-                performance.Size = QcPerformanceV2Size;
-            }
-            else if (bytes == QcPerformanceV3Size)
-            {
-                performance.Version = 3;
-                performance.Size = QcPerformanceV3Size;
-            }
-            else if (bytes == QcPerformanceV4Size)
-            {
-                performance.Version = 4;
-                performance.Size = QcPerformanceV4Size;
-            }
-            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &performance, bytes);
-            IoReleaseRemoveLock(&ext->RemoveLock, irp);
-            return Complete(irp, STATUS_SUCCESS, bytes);
-        }
+            return PerformanceReply(ext, irp, stack);
         if (code == IOCTL_QCACHE_STATE_V1)
-        {
-            if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(QC_STATE))
-            {
-                IoReleaseRemoveLock(&ext->RemoveLock, irp);
-                return Complete(irp, STATUS_BUFFER_TOO_SMALL);
-            }
-            QC_STATE state;
-            QcCacheSnapshot(&ext->Cache, &state);
-            state.DeviceBytes = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
-            if (ext->Cache.Gone)
-                state.Flags |= 16;
-            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
-            IoReleaseRemoveLock(&ext->RemoveLock, irp);
-            return Complete(irp, STATUS_SUCCESS, sizeof(state));
-        }
+            return StateV1Reply(ext, irp, stack);
 #endif
         if (code == IOCTL_QCACHE_GET_DEVICE_DATA)
-        {
-            if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(DEVICE_STATISTICS))
-            {
-                IoReleaseRemoveLock(&ext->RemoveLock, irp);
-                return Complete(irp, STATUS_BUFFER_TOO_SMALL);
-            }
-            DEVICE_STATISTICS stats = {};
-            stats.Version = sizeof(stats);
-            stats.Size.QuadPart = InterlockedCompareExchange64(&ext->Size.QuadPart, 0, 0);
-            stats.ReadBytes = InterlockedCompareExchange64(&ext->ReadBytes, 0, 0);
-            stats.WrittenBytes = InterlockedCompareExchange64(&ext->WrittenBytes, 0, 0);
-#if QCACHE_CACHE_DRIVER
-            QC_STATE state;
-            QcCacheSnapshot(&ext->Cache, &state);
-            stats.IsCached = (state.Flags & 1) != 0;
-            stats.LastErrorCode = state.LastError;
-            stats.WriteQueueItems = state.OccupiedSlots;
-            stats.WriteQueueSize = state.DirtyBytes;
-            stats.WriteQueueSizeTop = state.PeakDirtyBytes;
-            stats.MaxQueueSize = state.PayloadCapacity;
-            stats.LowMemQueued = state.ThrottleWaits;
-            stats.PagingPathCount = QcCachePagingPathCount(&ext->Cache);
-#endif
-            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &stats, sizeof(stats));
-            IoReleaseRemoveLock(&ext->RemoveLock, irp);
-            return Complete(irp, STATUS_SUCCESS, sizeof(stats));
-        }
+            return DeviceDataReply(ext, irp, stack);
         if (code == IOCTL_QCACHE_ON || code == IOCTL_QCACHE_OFF || code == IOCTL_QCACHE_FLUSH)
         {
             IoReleaseRemoveLock(&ext->RemoveLock, irp);
