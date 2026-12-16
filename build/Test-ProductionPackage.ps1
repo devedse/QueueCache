@@ -431,6 +431,9 @@ try
     New-TestDriverSet $package
     Assert-ProductionDrivers $package | Out-Null
 
+    # The verifier stand-in above sets $script:LASTEXITCODE (on Windows only, with -Controller), which would
+    # shadow the exit codes of the real git and tar calls below.
+    Remove-Variable -Name LASTEXITCODE -Scope Script -ErrorAction SilentlyContinue
     # --- Production assembly (PowerShell 7, as build/Assemble-ProductionPackage.ps1 requires).
     $workflow = Read-Text '.github/workflows/githubactionsbuilds.yml'
     $assembler = Read-Text 'build/Assemble-ProductionPackage.ps1'
