@@ -387,22 +387,34 @@ logging or backup. Setup retains the installed files and any backup and logs.
 
 ### Updates
 
-Every pushed branch publishes a test-signed GitHub release with the shared build counter
-(`.github/workflows/githubactionsbuilds.yml`): master as a regular release tagged
-`<version>`, any other branch as a pre-release tagged `<version>-<branch slug>`.
+Every pushed branch publishes a test-signed pre-release with the shared build counter
+(`.github/workflows/githubactionsbuilds.yml`): master tagged `<version>-beta`, any other
+branch `<version>-alpha-<branch slug>`. Each carries the build's unsigned driver submission
+(`QueueCache-<version>-x64-attestation-unsigned.cab` and its manifest). Stable releases have
+Microsoft-signed drivers and come only from the signed build on master
+([production packages](#production-packages-and-the-publisher-handoff)): tag `<version>`, not
+a pre-release, with the build record `QueueCache-<version>-x64-production.json`.
 **Update QueueCache** (`setup\Update QueueCache.cmd` running `setup\Update-QueueCache.ps1`
 in Windows PowerShell 5.1; setup also refreshes changed copies on the public desktop)
-offers two channels (stabilization R14):
+offers three channels:
 
-| Channel | Installs |
-|---|---|
-| `Stable` | The highest published regular release: tag `<version>`, `prerelease: false` |
-| `IncludeBeta` | The highest of those and the beta builds: tag `<version>-<branch>`, `prerelease: true` |
+| Channel | Installs | Drivers |
+|---|---|---|
+| `Stable` | The highest Stable release | Signed by Microsoft; no test mode needed |
+| `Beta` | The highest Stable release or beta build (master) | Beta builds are test-signed and need test mode |
+| `Alpha` | The highest of all, branch builds included | Beta and alpha builds are test-signed and need test mode |
+
+Releases from before the three channels stay listed: a `<version>` release without the
+production build record is an older test-signed master build and counts as beta, a
+`<version>-<branch>` pre-release as alpha. `-Channel IncludeBeta`, the earlier name for
+including every pre-release, means `Alpha`.
 
 - **Choice.** Without `-Channel`, an interactive run asks once before downloading:
-  *Stable only* (default), *Include beta builds* or *Cancel* (exit 0, nothing changed).
-  `-Channel Stable|IncludeBeta` (the wrapper passes its arguments on) chooses without
-  asking. No preference is stored.
+  *Stable* (default), *Also beta builds*, *Also alpha builds* or *Cancel* (exit 0, nothing
+  changed). `-Channel Stable|Beta|Alpha` (the wrapper passes its arguments on) chooses
+  without asking. No preference is stored.
+- **Test mode.** Setup installs beta and alpha builds only while Windows test signing is
+  on. Without it the updater considers Stable only, says why, and does not ask.
 - **Unattended checks.** Pass `-NonInteractive` to the wrapper or script for scheduled
   runs. The updater also detects redirected input or output, a noninteractive desktop
   and PowerShell's `-NonInteractive`. It defaults to Stable and exits 0 if no action is
@@ -410,8 +422,8 @@ offers two channels (stabilization R14):
   exits 1 before downloading the installer or requesting elevation.
 - **Selection.** Skip drafts, malformed tags (four plain decimal parts without leading
   zeros, optionally `-` and `[A-Za-z0-9._-]+`) and contradictory `prerelease` flags.
-  Compare versions numerically across all pages. Stable wins a tie, then tag order
-  breaks beta ties. Stable never falls back to beta. Request 100 releases per page
+  Compare versions numerically across all pages. On a tie Stable wins, then beta, then
+  alpha, then tag order. Stable never falls back to a test build. Request 100 releases per page
   with a 30-second request timeout. A full page or a `Link` header with `rel="next"`
   triggers the next numbered request at the same endpoint. An incomplete list after
   20 pages fails the update.
@@ -419,7 +431,11 @@ offers two channels (stabilization R14):
   entries mean a fresh install. Missing, invalid or conflicting `DisplayVersion`
   values stop the update. A newer installation is kept. For an equal version the
   interactive channel picker offers *Reinstall* (default *Close*). `-Reinstall` also
-  requests this explicitly, for example after failed driver setup.
+  requests this explicitly, for example after failed driver setup. One exception: a
+  beta build and the Stable release made by the same CI run share a version, so a Stable
+  release of the installed version is installed when the installed build is known to be
+  test-signed (`signing: lab` in the `build-info.json` of the uninstall entry's
+  `InstallLocation`); an unreadable or other value keeps it.
 - **Setup.** Require one `QueueCache-<version>-setup.exe` asset, its exact
   `releases/download/<tag>/` URL and a matching SHA-256 digest. Wait for the elevated
   installer and check its exit code (table above). Remove the download and temporary
@@ -466,16 +482,20 @@ release includes is an [open decision](#maintainer-decisions-before-a-production
 ### Production packages and the publisher handoff
 
 Signing, submission and publication stay with the publisher (the maintainers). CI holds no
-production key, and signs, submits and assembles nothing for production: it builds the
-unsigned submission CAB, and the publisher assembles the production package from what
-Microsoft returns, on a Windows PC, with `build/Assemble-ProductionPackage.ps1`. Setup
-selects its trust path from the package's `signing`, never from the machine:
+production key and signs or submits nothing. Every build attaches its unsigned submission CAB
+to its release. When the publisher commits what Partner Center returned under
+`signed-drivers/<driver version>/` ([signed-drivers/README.md](../signed-drivers/README.md)),
+the signed job on master assembles the production package from those drivers and the
+pushed commit's applications (`build/Build-SignedRelease.ps1`, then
+`build/Assemble-ProductionPackage.ps1`) and creates a draft Stable release. A publisher can
+run the same assembly by hand on a Windows PC. Setup selects its trust path from the
+package's `signing`, never from the machine:
 
 | Setup step | `lab` | `production` |
 |---|---|---|
 | Platform | Native x64, build 26100 or later | Same, and a client edition |
 | Test signing | Must be active | Not checked; nothing changes it |
-| Drivers | Both `QueueCache variant Lab`, the package version | Both `QueueCache variant Distribution`, the package version |
+| Drivers | Both `QueueCache variant Lab`, the package version | Both `QueueCache variant Distribution`, at the package's `driverVersion` (the version they were submitted with) |
 | Signatures | Filter SYS signed with the package's test certificate | Each SYS has an embedded signature, and each SYS and CAT is `Valid` on this PC, issued for Windows hardware drivers (EKU `1.3.6.1.4.1.311.10.3.5`, or `.1` for attestation) and chained to Microsoft Root Certificate Authority 2010; each CAT lists its SYS and INF |
 | Certificates | `/TRUSTTESTCERTIFICATE` trusts the test certificate | None imported; `/TRUSTTESTCERTIFICATE` refused |
 
@@ -493,14 +513,13 @@ only look up catalog member tags and compare image identity.
 1. **Choose the candidate.** The maintainers agree on the commit, the
    [open decisions](#maintainer-decisions-before-a-production-release) and the evidence
    for it. A successful CI run is not qualification.
-2. **Download from that commit's successful Actions run** (a push build: a pull request's
-   run builds a temporary merge commit) `QueueCache-attestation-<version>-unsigned` (the unsigned CAB of the two Distribution
-   drivers and its manifest: variant, commit, SHA-256 of the CAB and of its eight files) and
-   `QueueCache-x64-Release-<version>-unsigned` (the Release package; only its applications
-   are used). Compare the CAB's SHA-256 with its manifest and with the run's step "Verify the
-   unsigned driver submission CAB". The CAB holds `qcachelab` and `qcramdisk`, each with an
-   unsigned Distribution SYS (no lab controls), its PDB, the stamped INF and an unsigned CAT;
-   no lab certificate.
+2. **Download its submission** from that master build's beta release (tag `<version>-beta`):
+   `QueueCache-<version>-x64-attestation-unsigned.cab` and its manifest `.json` (variant,
+   commit, SHA-256 of the CAB and of its eight files). The same files are the run's Actions
+   artifact `QueueCache-attestation-<version>-unsigned` for 90 days. Compare the CAB's SHA-256
+   with its manifest and with the run's step "Verify the unsigned driver submission CAB". The
+   CAB holds `qcachelab` and `qcramdisk`, each with an unsigned Distribution SYS (no lab
+   controls), its PDB, the stamped INF and an unsigned CAT; no lab certificate.
 3. **Sign and submit the CAB** with the publisher's EV certificate in Partner Center
    ([attestation signing](https://learn.microsoft.com/windows-hardware/drivers/dashboard/code-signing-attestation)),
    test-signing options unchecked. Recheck Microsoft's
@@ -509,28 +528,42 @@ only look up catalog member tags and compare image identity.
    for testing scenarios and cannot be published to Windows Update for retail audiences;
    Windows Server needs HLK testing and dashboard signing, which this package does not have.
    Microsoft embeds its signature in each SYS and replaces each CAT with its own.
-4. **Download the signed files** and extract them so that one folder holds `qcachelab` and
-   `qcramdisk`. Keep the download as received.
-5. **Assemble**, on Windows with PowerShell 7 and Inno Setup 6, in a clean checkout of the
-   commit (the installer scripts come from it):
+4. **Commit the signed files.** Put the zip Partner Center returned, unchanged, in
+   `signed-drivers/<version>/` (that build's version) and push to master.
+5. **The signed build assembles it.** The push runs the job `signed_release` (to rebuild from
+   the same drivers with a later master commit, run the workflow by hand with
+   *signed_release*). `build/Build-SignedRelease.ps1` takes the newest set, finds its
+   submission (release asset, else Actions artifact) and the pushed commit's Release
+   package, and runs `build/Assemble-ProductionPackage.ps1`. By hand, on Windows with
+   PowerShell 7, Inno Setup 6, the GitHub CLI and a clean full-history checkout of the
+   application package's commit (the installer scripts come from it):
 
    ```powershell
-   git checkout <commit>
+   ./build/Build-SignedRelease.ps1 -ApplicationPackage <Release package ZIP or folder>
+   # or directly:
    ./build/Assemble-ProductionPackage.ps1 -SubmissionCab <QueueCache-<version>-x64-attestation-unsigned.cab> `
        -SignedDrivers <folder with qcachelab and qcramdisk> -ApplicationPackage <Release package ZIP or folder>
    ```
 
-   It refuses, before it writes a package, unless the CAB is the one its manifest names
+   The assembler refuses, before it writes a package, unless the CAB is the one its manifest names
    (Release, Distribution, eight files) and extracts to exactly those files; the returned
    folders hold only each driver's SYS, INF, CAT and at most its PDB; the INF (and a returned
    PDB) are byte-identical to the submitted ones; each returned SYS is the submitted binary
    with an embedded signature added (the same Authenticode digest: nothing but the checksum
    and the certificate table may differ), matches the submitted PDB (CodeView GUID and age)
-   and records the Distribution variant and the version; the application package is the
-   unsigned Release package CI built from the same commit and version, from a clean tree, as
-   its `SHA256SUMS.txt` lists it; the package passes `build/Test-PackageLayout.ps1` and setup's
+   and records the Distribution variant and the submitted version; the application package is
+   an unsigned Release package CI built from a clean tree, as its `SHA256SUMS.txt` lists it;
+   the checkout is clean and at the application package's commit, which is the submission's
+   commit or a descendant with the same driver sources (`driver/qcache`, `driver/ramdisk`,
+   `driver/shared`, `build/Build-DriverPackages.ps1`, `build/Drivers.ddf`,
+   `build/packages.config`); the package passes `build/Test-PackageLayout.ps1` and setup's
    production checks on this PC. It copies the returned files unchanged and signs nothing.
-6. **Check and archive the result** in `artifacts/production/QueueCache-<version>-production-<id>/`:
+   The package records its own version and commit, and the drivers' as `driverVersion` and
+   `driverCommit`; setup checks the drivers against `driverVersion`. When the driver
+   sources change, the signed build fails until that build's submission is signed.
+6. **Check and archive the result.** CI attaches it to the draft Stable release `<version>`
+   (and keeps the artifact `QueueCache-production-<version>`); by hand it is in
+   `artifacts/production/QueueCache-<version>-production-<id>/`:
    the package folder and ZIP, `QueueCache-<version>-setup.exe` and the build record
    `QueueCache-<version>-x64-production.json` (commit, variant, signing, the submission CAB
    and its files, the returned files as received, each signer with its key usages and chain,

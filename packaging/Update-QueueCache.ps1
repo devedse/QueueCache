@@ -1,14 +1,21 @@
 #Requires -Version 5.1
 # Installs the newest published QueueCache build of a channel (stabilization R14a):
-#   Stable       releases from master: tag <version>, not a pre-release.
-#   IncludeBeta  Stable plus beta builds: pre-releases from other branches, tag <version>-<branch>.
-# Without -Channel an interactive run asks; a run nobody can answer (no interactive desktop,
-# redirected console, -NonInteractive) defaults to Stable and exits 1 if setup is needed.
-# Only interactive sessions can launch setup, even with -Channel or -Reinstall. Never installs an
-# older version than the installed one; -Reinstall repeats the installed version when it is the
-# newest of the channel. Exit 0: installed, nothing to install, or cancelled. Exit 1: failed.
+#   Stable  Microsoft-signed releases of master: tag <version>, not a pre-release, with the
+#           production build record QueueCache-<version>-x64-production.json.
+#   Beta    Stable plus test-signed builds of master: pre-releases tagged <version>-beta, and the
+#           older master releases tagged <version> that have no production build record.
+#   Alpha   Beta plus test-signed builds of other branches: every other pre-release, tagged
+#           <version>-alpha-<branch> or, before the channels, <version>-<branch>.
+# IncludeBeta, the old name for every pre-release, still works and means Alpha. Setup refuses
+# test-signed drivers unless Windows test signing is active, so without it only stable builds are
+# considered and the run does not ask. Without -Channel an interactive run asks; a run nobody can
+# answer (no interactive desktop, redirected console, -NonInteractive) defaults to Stable and exits 1
+# if setup is needed. Only interactive sessions can launch setup, even with -Channel or -Reinstall.
+# Never installs an older version than the installed one; -Reinstall repeats the installed version
+# when it is the newest of the channel. Exit 0: installed, nothing to install, or cancelled. Exit 1:
+# failed.
 [CmdletBinding()]
-param([ValidateSet('Stable', 'IncludeBeta')][string]$Channel, [switch]$Reinstall, [switch]$NonInteractive)
+param([ValidateSet('Stable', 'Beta', 'Alpha', 'IncludeBeta')][string]$Channel, [switch]$Reinstall, [switch]$NonInteractive)
 $ErrorActionPreference = 'Stop'
 # Explains why the installer failed, or returns nothing when it succeeded. Inno Setup's own codes 1-8
 # mean Setup stopped; 101, 105 and 109 mean driver setup failed (packaging/QueueCache.iss).
@@ -48,9 +55,14 @@ function ConvertTo-FourPartVersion($Text)
     }
     return $null
 }
-# The installable builds among GitHub release entries. Stable: published, not a pre-release, tag
-# <version>. Beta: a published pre-release, tag <version>-<branch>. Anything else (a draft, a malformed
-# tag, metadata of the wrong type, a pre-release flag that contradicts the tag) is skipped, never
+# The installable builds among GitHub release entries, by Kind:
+#   Stable  published, not a pre-release, tag <version>, and an asset named exactly
+#           QueueCache-<version>-x64-production.json: only production builds publish that record.
+#   Beta    published, not a pre-release, tag <version> without that record (test-signed master
+#           releases from before the channels), or a published pre-release tagged <version>-beta.
+#   Alpha   a published pre-release with any other suffix.
+# Assets that are missing or not a list count as no record. Anything else (a draft, a malformed tag,
+# metadata of the wrong type, a pre-release flag that contradicts the tag) is skipped, never
 # reinterpreted.
 function ConvertTo-UpdateCandidate($Releases)
 {
@@ -67,21 +79,50 @@ function ConvertTo-UpdateCandidate($Releases)
         {
             continue
         }
-        $branch = if ($tag.Groups[2].Success) { $tag.Groups[2].Value }
-        [pscustomobject]@{ Release = $release; Tag = $release.tag_name; Version = $version; Beta = $release.prerelease; Branch = $branch }
+        $suffix = if ($tag.Groups[2].Success) { $tag.Groups[2].Value }
+        if ($release.prerelease)
+        {
+            $kind = if ($suffix -ceq 'beta') { 'Beta' } else { 'Alpha' }
+        }
+        else
+        {
+            $record = "QueueCache-$version-x64-production.json"
+            $kind = 'Beta'
+            if ($release.assets -is [array] -and @($release.assets | Where-Object { $null -ne $_ -and $_.name -is [string] -and $_.name -ceq $record }).Count)
+            {
+                $kind = 'Stable'
+            }
+        }
+        [pscustomobject]@{ Release = $release; Tag = $release.tag_name; Version = $version; Kind = $kind; Suffix = $suffix }
     }
 }
-# The channel's newest candidate, or nothing: Stable considers only stable builds, IncludeBeta also
-# beta builds. Highest four-part version first; on a tie the stable build, then by tag.
+# The channel's newest candidate, or nothing: Stable considers only stable builds, Beta also beta
+# builds, Alpha every kind. Highest four-part version first; on a tie Stable, then Beta, then Alpha,
+# then by tag compared ordinally, so the result never depends on the order of the list.
 function Select-UpdateCandidate($Candidates, [string]$Channel)
 {
-    if ($Channel -notin @('Stable', 'IncludeBeta'))
+    # A channel includes every kind up to its own rank.
+    $rank = @{ Stable = 0; Beta = 1; Alpha = 2 }
+    if (-not $Channel -or -not $rank.ContainsKey($Channel))
     {
         throw "Unknown update channel '$Channel'."
     }
-    @($Candidates) | Where-Object { $null -ne $_ -and ($Channel -eq 'IncludeBeta' -or -not $_.Beta) } |
-        Sort-Object @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { $_.Beta } }, @{ Expression = { $_.Tag } } |
-        Select-Object -First 1
+    $best = $null
+    foreach ($candidate in @($Candidates))
+    {
+        if ($null -eq $candidate -or $candidate.Kind -isnot [string] -or -not $rank.ContainsKey($candidate.Kind) -or
+            $rank[$candidate.Kind] -gt $rank[$Channel])
+        {
+            continue
+        }
+        if ($null -eq $best -or $candidate.Version -gt $best.Version -or ($candidate.Version -eq $best.Version -and
+                ($rank[$candidate.Kind] -lt $rank[$best.Kind] -or ($rank[$candidate.Kind] -eq $rank[$best.Kind] -and
+                    [string]::CompareOrdinal($candidate.Tag, $best.Tag) -lt 0))))
+        {
+            $best = $candidate
+        }
+    }
+    return $best
 }
 # Publication order is not version order. Stop on a short page with no next link.
 function Get-UpdateCandidate([string]$Channel)
@@ -134,7 +175,7 @@ function Get-UninstallEntry($view)
         {
             try
             {
-                return [pscustomobject]@{ DisplayVersion = $key.GetValue('DisplayVersion') }
+                return [pscustomobject]@{ DisplayVersion = $key.GetValue('DisplayVersion'); InstallLocation = $key.GetValue('InstallLocation') }
             }
             finally
             {
@@ -165,19 +206,62 @@ function Get-InstalledVersion
     }
     return $installed
 }
+# How the installed build is signed, from the build-info.json in its installation folder: production, lab,
+# or $null when that cannot be read. Asked only when a Stable release has the installed version: a beta
+# build and the Stable release made from the same CI run share it, and the signed one should still replace
+# the test-signed one.
+function Get-InstalledSigning
+{
+    $folder = $null
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32))
+    {
+        $entry = Get-UninstallEntry $view
+        if ($null -ne $entry -and $entry.InstallLocation -is [string] -and $entry.InstallLocation)
+        {
+            $folder = $entry.InstallLocation
+            break
+        }
+    }
+    if (-not $folder)
+    {
+        return $null
+    }
+    try
+    {
+        $info = Get-Content -LiteralPath (Join-Path $folder 'build-info.json') -Raw | ConvertFrom-Json
+    }
+    catch
+    {
+        return $null
+    }
+    if ($null -ne $info -and $info.signing -is [string] -and ($info.signing -ceq 'production' -or $info.signing -ceq 'lab'))
+    {
+        return $info.signing
+    }
+    return $null
+}
 function Format-Candidate($Candidate)
 {
-    if ($Candidate.Beta)
+    if ($Candidate.Kind -cne 'Stable')
     {
-        return "QueueCache $($Candidate.Version) (beta build, tag $($Candidate.Tag))"
+        return "QueueCache $($Candidate.Version) ($($Candidate.Kind.ToLowerInvariant()) build, tag $($Candidate.Tag))"
     }
     return "QueueCache $($Candidate.Version)"
 }
 # What to do with the channel's newest build: Install, Current (that version is installed) or Newer
-# (a newer version is installed; never downgraded).
-function Get-UpdateDecision($Selected, $Installed, [string]$Channel)
+# (a newer version is installed; never downgraded). A Stable release of the installed version replaces it
+# when the installed build is known to be test-signed (InstalledSigning lab).
+function Get-UpdateDecision($Selected, $Installed, [string]$Channel, [string]$InstalledSigning)
 {
-    $newest = if ($Channel -eq 'Stable') { 'the newest stable build' } else { 'the newest build, beta builds included' }
+    $newest = 'the newest build, beta and alpha builds included'
+    if ($Channel -eq 'Stable')
+    {
+        $newest = 'the newest stable build'
+    }
+    elseif ($Channel -eq 'Beta')
+    {
+        $newest = 'the newest build, beta builds included'
+    }
     if ($null -eq $Installed)
     {
         return [pscustomobject]@{ Action = 'Install'; Message = "No installed QueueCache version found. Installing $(Format-Candidate $Selected), $newest." }
@@ -188,11 +272,19 @@ function Get-UpdateDecision($Selected, $Installed, [string]$Channel)
     }
     if ($Selected.Version -eq $Installed)
     {
+        if ($Selected.Kind -ceq 'Stable' -and $InstalledSigning -ceq 'lab')
+        {
+            return [pscustomobject]@{ Action = 'Install'; Message = "QueueCache $Installed is installed as a test-signed build. Installing $(Format-Candidate $Selected), the Microsoft-signed build of the same version." }
+        }
         return [pscustomobject]@{ Action = 'Current'; Message = "QueueCache $Installed is already $newest." }
     }
     if ($Channel -eq 'Stable')
     {
-        return [pscustomobject]@{ Action = 'Newer'; Message = "The installed QueueCache $Installed is newer than $newest, $(Format-Candidate $Selected); it is probably a beta build. No newer stable build exists, and the updater never installs an older version, so nothing was changed. To look for a newer beta build, run the update again and choose Include beta builds (-Channel IncludeBeta)." }
+        return [pscustomobject]@{ Action = 'Newer'; Message = "The installed QueueCache $Installed is newer than $newest, $(Format-Candidate $Selected); it is probably a beta or alpha build. No newer stable build exists, and the updater never installs an older version, so nothing was changed. To look for a newer beta or alpha build, run the update again and choose Also beta builds (-Channel Beta) or Also alpha builds (-Channel Alpha); they are test-signed and need Windows test mode." }
+    }
+    if ($Channel -eq 'Beta')
+    {
+        return [pscustomobject]@{ Action = 'Newer'; Message = "The installed QueueCache $Installed is newer than every published stable and beta build (the newest is $(Format-Candidate $Selected)); it is probably an alpha build. The updater never installs an older version, so nothing was changed. To look for a newer alpha build, run the update again and choose Also alpha builds (-Channel Alpha)." }
     }
     return [pscustomobject]@{ Action = 'Newer'; Message = "The installed QueueCache $Installed is newer than every published build (the newest is $(Format-Candidate $Selected)). The updater never installs an older version, so nothing was changed." }
 }
@@ -205,6 +297,37 @@ function Test-InteractiveSession
         return $false
     }
     return -not @([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^(-|--|/)noni' }).Count
+}
+# Whether Windows enforces test signing now, which setup requires for test-signed drivers: active
+# Code Integrity, as Install-Driver.ps1 checks it, not a pending boot setting
+# (SYSTEM_CODEINTEGRITY_INFORMATION: Length, then options; 2 = test signing). The call is declared
+# only when this function runs, so loading the updater's functions changes nothing. Reflection.Emit, as
+# in Install-Driver.ps1: Add-Type compiles C# with csc.exe through temporary files, which failed on one PC.
+function Test-TestSigningActive
+{
+    $name = New-Object Reflection.AssemblyName 'QueueCacheUpdaterNative'
+    $module = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($name, [Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule($name.Name)
+    $type = $module.DefineType('QueueCacheUpdaterNative', 'Public, Abstract, Sealed')
+    $method = $type.DefineMethod('NtQuerySystemInformation', 'Public, Static, PinvokeImpl', [int], [Type[]]@([int], [IntPtr], [uint32], [IntPtr]))
+    $dllImport = [Runtime.InteropServices.DllImportAttribute].GetConstructor([Type[]]@([string]))
+    $method.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder($dllImport, [object[]]@('ntdll.dll'))))
+    $native = $type.CreateType()
+    $info = [Runtime.InteropServices.Marshal]::AllocHGlobal(8)
+    try
+    {
+        [Runtime.InteropServices.Marshal]::WriteInt32($info, 0, 8)
+        [Runtime.InteropServices.Marshal]::WriteInt32($info, 4, 0)
+        $status = $native::NtQuerySystemInformation(103, $info, 8, [IntPtr]::Zero)
+        if ($status -lt 0)
+        {
+            throw "Cannot query whether Windows test signing is active: $status"
+        }
+        return ([Runtime.InteropServices.Marshal]::ReadInt32($info, 4) -band 2) -ne 0
+    }
+    finally
+    {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($info)
+    }
 }
 # One console choice; returns the chosen index. Every question goes through here or Wait-UpdaterClose.
 function Read-UpdaterChoice([string]$Caption, [string]$Message, [string[]]$Labels, [string[]]$Help, [int]$Default)
@@ -219,19 +342,24 @@ function Wait-UpdaterClose
 {
     $null = Read-Host 'Press Enter to close'
 }
-# The quick choice before anything is downloaded: Stable, IncludeBeta, or $null to cancel.
+# The quick choice before anything is downloaded: Stable, Beta, Alpha, or $null to cancel. Asked only
+# while test signing is active; without it Stable is the only possible answer.
 function Read-UpdateChannel
 {
-    $choice = Read-UpdaterChoice 'Update QueueCache' "Which builds may the update install? Beta builds are newer test builds from development branches." `
-        @('&Stable only', 'Include &beta builds', '&Cancel') `
-        @('Recommended: the newest stable build.', 'The newest build, including beta builds.', 'Close without changing anything.') 0
+    $choice = Read-UpdaterChoice 'Update QueueCache' "Which builds may the update install? Stable releases are signed by Microsoft, beta builds are test-signed builds of master, and alpha builds are test-signed builds of development branches." `
+        @('&Stable', 'Also &beta builds', 'Also &alpha builds', '&Cancel') `
+        @('Recommended: Microsoft-signed releases.', 'Test-signed builds of master.', 'Test-signed builds of development branches.', 'Close without changing anything.') 0
     if ($choice -eq 0)
     {
         return 'Stable'
     }
     if ($choice -eq 1)
     {
-        return 'IncludeBeta'
+        return 'Beta'
+    }
+    if ($choice -eq 2)
+    {
+        return 'Alpha'
     }
     return $null
 }
@@ -240,8 +368,40 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall, [switch]$
 {
     # Choosing a channel never overrides an unattended session.
     $interactive = -not $NonInteractive -and (Test-InteractiveSession)
+    # A person runs this and sees the result: ask what is still open, and keep the result on screen.
     $ask = -not $Channel -and $interactive
-    if ($ask)
+    $testSigningOff = 'Beta and alpha builds are test-signed and need Windows test mode, which is off, so only stable builds are considered.'
+    if ($Channel)
+    {
+        # Any case. IncludeBeta is the old name for every pre-release, which Alpha now includes.
+        $Channel = @('Stable', 'Beta', 'Alpha', 'IncludeBeta') | Where-Object { $_ -eq $Channel }
+        if (-not $Channel)
+        {
+            throw 'The channel must be Stable, Beta or Alpha.'
+        }
+        if ($Channel -eq 'IncludeBeta')
+        {
+            $Channel = 'Alpha'
+        }
+        # Setup would refuse a test-signed driver, so do not select one.
+        if ($Channel -ne 'Stable' -and -not (Test-TestSigningActive))
+        {
+            Write-Host $testSigningOff
+            $Channel = 'Stable'
+        }
+    }
+    elseif (-not $interactive)
+    {
+        $Channel = 'Stable'
+        Write-Host 'No -Channel was given and this session cannot ask, so only stable builds are considered (-Channel Beta or -Channel Alpha also considers test-signed beta or alpha builds).'
+    }
+    elseif (-not (Test-TestSigningActive))
+    {
+        $Channel = 'Stable'
+        Write-Host $testSigningOff
+        Write-Host 'Not asking which builds to install, because stable builds are the only ones setup accepts without test mode.'
+    }
+    else
     {
         $Channel = Read-UpdateChannel
         if (-not $Channel)
@@ -250,27 +410,28 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall, [switch]$
             return
         }
     }
-    elseif (-not $Channel)
-    {
-        $Channel = 'Stable'
-        Write-Host 'No -Channel was given and this session cannot ask, so only stable builds are considered (-Channel IncludeBeta includes beta builds).'
-    }
-    $Channel = @('Stable', 'IncludeBeta') | Where-Object { $_ -eq $Channel }
-    if (-not $Channel)
-    {
-        throw 'The channel must be Stable or IncludeBeta.'
-    }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $selected = Get-UpdateCandidate $Channel
     if (-not $selected)
     {
         if ($Channel -eq 'Stable')
         {
-            throw 'No published stable QueueCache installer release found, so nothing was changed. Beta builds were not considered: choose Include beta builds (-Channel IncludeBeta) to include them.'
+            # Right after the channels started, every older <version> release is a test-signed Beta.
+            throw 'No Microsoft-signed stable QueueCache release has been published yet, so nothing was changed. Beta and alpha builds were not considered: to include them, run the update again and choose Also beta builds (-Channel Beta) or Also alpha builds (-Channel Alpha); they are test-signed and need Windows test mode.'
+        }
+        if ($Channel -eq 'Beta')
+        {
+            throw 'No published stable or beta QueueCache release found, so nothing was changed. Alpha builds were not considered: to include them, run the update again and choose Also alpha builds (-Channel Alpha).'
         }
         throw 'No published QueueCache installer release found.'
     }
-    $decision = Get-UpdateDecision $selected (Get-InstalledVersion) $Channel
+    $installed = Get-InstalledVersion
+    $installedSigning = $null
+    if ($null -ne $installed -and $selected.Kind -ceq 'Stable' -and $selected.Version -eq $installed)
+    {
+        $installedSigning = Get-InstalledSigning
+    }
+    $decision = Get-UpdateDecision $selected $installed $Channel $installedSigning
     if (-not $interactive -and ($decision.Action -eq 'Install' -or ($decision.Action -eq 'Current' -and $Reinstall)))
     {
         throw "Installing $(Format-Candidate $selected) requires an interactive session. Run Update QueueCache interactively with -Channel $Channel. Nothing was downloaded or changed."
@@ -313,14 +474,14 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall, [switch]$
     New-Item -ItemType Directory -Path $folder | Out-Null
     try
     {
-        Write-Host "Downloading QueueCache $version$(if ($release.prerelease) { " (beta build $($release.tag_name))" })..."
+        Write-Host "Downloading QueueCache $version$(if ($selected.Kind -cne 'Stable') { " ($($selected.Kind.ToLowerInvariant()) build $($release.tag_name))" })..."
         $ProgressPreference = 'SilentlyContinue'
         Invoke-WebRequest $expectedUrl -OutFile $installer -UseBasicParsing -TimeoutSec 300
         if ((Get-FileHash -LiteralPath $installer).Hash -ine $asset.digest.Substring(7))
         {
             throw 'Checksum mismatch. Installer will not run.'
         }
-        Start-QueueCacheInstaller $installer
+        Start-QueueCacheInstaller $installer $selected.Kind
         Write-Host 'Installer finished.'
     }
     finally
@@ -337,9 +498,14 @@ function Invoke-QueueCacheUpdate([string]$Channel, [switch]$Reinstall, [switch]$
         }
     }
 }
-function Start-QueueCacheInstaller([string]$installer)
+function Start-QueueCacheInstaller([string]$installer, [string]$Kind)
 {
-    Write-Host 'Checksum verified. Opening installer; approve the Windows elevation prompt. Driver is test-signed.'
+    $signing = 'Driver is test-signed and needs Windows test mode.'
+    if ($Kind -ceq 'Stable')
+    {
+        $signing = 'Drivers are signed by Microsoft.'
+    }
+    Write-Host "Checksum verified. Opening installer; approve the Windows elevation prompt. $signing"
     # Deliberately interactive: the installer, not this helper, owns reboot choice.
     $process = Start-Process -FilePath $installer -Verb RunAs -PassThru -Wait
     $failure = Get-InstallerFailure $process.ExitCode

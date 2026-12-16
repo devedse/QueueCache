@@ -4,6 +4,11 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      signed_release:
+        description: 'Also build a signed Stable release from the newest set in signed-drivers/ (master only)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -125,34 +130,136 @@ jobs:
           pattern: QueueCache-lab-setup-*
           path: release
           merge-multiple: true
+      # The unsigned driver submission of this build. As a release asset it does not expire, so a signed set made
+      # from it later can still be checked against it (build/Build-SignedRelease.ps1).
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: QueueCache-attestation-*-unsigned
+          path: release
+          merge-multiple: true
       - name: Release identity
         id: identity
         env:
           VERSION: ${{ needs.generate_version_number.outputs.version }}
           BRANCH: ${{ github.ref_name }}
         run: |
+          # Test-signed builds are pre-releases: master is beta, other branches alpha. Stable releases come only
+          # from the signed job below (docs/DEVELOPMENT.md, Updates).
           if [ "$BRANCH" = master ]; then
-            echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
-            echo "name=QueueCache $VERSION — test-signed" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "tag=$VERSION-beta" >> "$GITHUB_OUTPUT"
+            echo "name=QueueCache $VERSION beta — test-signed" >> "$GITHUB_OUTPUT"
           else
-            # Same build counter as master; the branch suffix keeps tags unique. Update
-            # QueueCache offers these pre-releases as beta builds (docs/DEVELOPMENT.md, Updates).
+            # Same build counter as master; the branch suffix keeps tags unique.
             slug=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._-' '-')
-            echo "tag=$VERSION-$slug" >> "$GITHUB_OUTPUT"
-            echo "name=QueueCache $VERSION ($BRANCH) — test-signed pre-release" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$VERSION-alpha-$slug" >> "$GITHUB_OUTPUT"
+            echo "name=QueueCache $VERSION alpha ($BRANCH) — test-signed" >> "$GITHUB_OUTPUT"
           fi
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.identity.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: ${{ steps.identity.outputs.name }}
-          prerelease: ${{ steps.identity.outputs.prerelease }}
-          make_latest: ${{ steps.identity.outputs.prerelease == 'false' }}
+          prerelease: true
+          make_latest: false
           generate_release_notes: true
-          body: 'Development build. QueueCache caches volumes: installation registers the filter as the topmost volume filter, which covers every volume after a restart; each volume has its own cache, and caching stays off unless configured or restored from a saved per-volume profile. Commands sent to a physical disk (health and SMART tools, SCSI/ATA pass-through) never reach the cache. Test-signing prerequisites apply. Successful CI is not kernel correctness certification; see docs/CACHE_POLICIES.md for the VM verification record.'
+          body: 'Test build (beta from master, alpha from other branches). Its drivers are test-signed, so it installs only with Windows test mode on. QueueCache caches volumes: installation registers the filter as the topmost volume filter, which covers every volume after a restart; each volume has its own cache, and caching stays off unless configured or restored from a saved per-volume profile. Commands sent to a physical disk (health and SMART tools, SCSI/ATA pass-through) never reach the cache. Successful CI is not kernel correctness certification; see docs/KNOWN_ISSUES.md for the verification record. The attached attestation-unsigned CAB is the driver package to submit for Microsoft signing.'
           files: |
             release/**/*.exe
             release/**/*.zip
+            release/**/*-attestation-unsigned.cab
+            release/**/*-attestation-unsigned.json
+          fail_on_unmatched_files: true
+  # A signed Stable release: the newest Microsoft-signed set in signed-drivers/ with this build's applications.
+  # On master only, when a push adds or changes a set there, or when started by hand with signed_release. No secret
+  # is involved: the drivers are already signed, and the assembler (via build/Build-SignedRelease.ps1) refuses them if the
+  # driver sources changed since they were built.
+  signed_release:
+    needs: [generate_version_number, build]
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.signed_release))
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      built: ${{ steps.assemble.outputs.version != '' }}
+      version: ${{ steps.assemble.outputs.version }}
+      driverVersion: ${{ steps.assemble.outputs.driverVersion }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The assembler compares the driver sources with the commit the signed drivers were built from.
+          fetch-depth: 0
+      - name: Did this push change a signed driver set?
+        id: trigger
+        shell: pwsh
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          $build = $env:EVENT -eq 'workflow_dispatch'
+          if (-not $build) {
+            # A first push of a branch has no previous commit; then every set counts as changed.
+            $range = if ($env:BEFORE -match '^0+$') { @('--root', $env:GITHUB_SHA) } else { @($env:BEFORE, $env:GITHUB_SHA) }
+            $changed = @(git diff-tree -r --name-only --no-commit-id @range -- signed-drivers/ | Where-Object { $_ -match '^signed-drivers/[^/]+/' })
+            if ($LASTEXITCODE) { throw "git diff-tree failed ($LASTEXITCODE)" }
+            $build = $changed.Count -gt 0
+            Write-Host "Changed signed driver files: $($changed -join ', ')"
+          }
+          "build=$($build.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
+        if: steps.trigger.outputs.build == 'true'
+        with:
+          name: QueueCache-x64-Release-${{ needs.generate_version_number.outputs.version }}-unsigned
+          path: application
+      - name: Assemble the signed package and installer
+        if: steps.trigger.outputs.build == 'true'
+        id: assemble
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $compiler)) {
+            choco install innosetup --version=6.7.1 --yes --no-progress
+            if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+          $package = @(Get-ChildItem application -Filter '*.zip')
+          if ($package.Count -ne 1) { throw 'Expected the one Release package of this run' }
+          ./build/Build-SignedRelease.ps1 -ApplicationPackage $package[0].FullName -Compiler $compiler
+      - uses: actions/upload-artifact@v4
+        if: steps.trigger.outputs.build == 'true'
+        with:
+          name: QueueCache-production-${{ steps.assemble.outputs.version }}
+          path: |
+            ${{ steps.assemble.outputs.directory }}/QueueCache-${{ steps.assemble.outputs.version }}-setup.exe
+            ${{ steps.assemble.outputs.directory }}/QueueCache-${{ steps.assemble.outputs.version }}-x64-production.zip
+            ${{ steps.assemble.outputs.directory }}/QueueCache-${{ steps.assemble.outputs.version }}-x64-production.json
+          if-no-files-found: error
+  release_signed:
+    needs: [signed_release]
+    if: needs.signed_release.outputs.built == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: QueueCache-production-${{ needs.signed_release.outputs.version }}
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.signed_release.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: QueueCache ${{ needs.signed_release.outputs.version }}
+          # A draft until a maintainer has tested the installer without test mode and publishes it; the updater
+          # skips drafts (docs/DEVELOPMENT.md, publisher procedure).
+          draft: true
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+          body: 'Stable release. Its drivers (version ${{ needs.signed_release.outputs.driverVersion }}) are signed by Microsoft, so no test mode is needed. Needs native x64 Windows 11 24H2 or later, client editions. QueueCache caches volumes: installation registers the filter as the topmost volume filter, which covers every volume after a restart; each volume has its own cache, and caching stays off unless configured or restored from a saved per-volume profile. Commands sent to a physical disk (health and SMART tools, SCSI/ATA pass-through) never reach the cache. See docs/KNOWN_ISSUES.md for known issues and the verification record. The installer itself is not signed yet. The production JSON is the build record: inputs, signers and the SHA-256 of every file.'
+          files: |
+            release/QueueCache-${{ needs.signed_release.outputs.version }}-setup.exe
+            release/QueueCache-${{ needs.signed_release.outputs.version }}-x64-production.zip
+            release/QueueCache-${{ needs.signed_release.outputs.version }}-x64-production.json
           fail_on_unmatched_files: true

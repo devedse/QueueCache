@@ -163,6 +163,15 @@ Set-DriverInfo 'QueueCache variant Distribution' 'QueueCache variant Distributio
 Assert-Rejected { Assert-PackageDrivers 'package' $distribution } "qcachelab.sys is not this package's Distribution driver 0.4.1.1*" 'A stale driver'
 Set-DriverInfo '' 'QueueCache variant Distribution'
 Assert-Rejected { Assert-PackageDrivers 'package' $distribution } "qcachelab.sys is not this package's*" 'A driver from before R12'
+# A production package can reuse drivers signed for an earlier build of the same driver sources; it records their
+# version as driverVersion, and setup checks the drivers against that instead of the package version.
+$reused = [pscustomobject]@{ variant = 'Distribution'; version = '0.4.2.1'; driverVersion = '0.4.1.1' }
+Set-DriverInfo 'QueueCache variant Distribution' 'QueueCache variant Distribution'
+Assert-PackageDrivers 'package' $reused
+Assert-That ((Get-PackageDriverVersion $reused) -ceq '0.4.1.1' -and (Get-PackageDriverVersion $distribution) -ceq '0.4.1.1') 'The drivers'' version is driverVersion, or else the package version'
+Assert-Rejected { Assert-PackageDrivers 'package' ([pscustomobject]@{ variant = 'Distribution'; version = '0.4.1.1'; driverVersion = '0.4.1.2' }) } "qcachelab.sys is not this package's Distribution driver 0.4.1.2*" 'Drivers of another version than driverVersion'
+Assert-That ((Get-PackageSigning ([pscustomobject]@{ signing = 'production'; variant = 'Distribution'; driverSigned = $true; version = '0.4.2.1'; driverVersion = '0.4.1.1' })) -ceq 'production') 'A production package with older signed drivers'
+Assert-Rejected { Get-PackageSigning ([pscustomobject]@{ signing = 'production'; variant = 'Distribution'; driverSigned = $true; version = '0.4.2.1'; driverVersion = '0.4.1' }) } 'Invalid driver version.' 'A three-part driverVersion'
 
 # Synthetic PE32+ images: 0x400 bytes of headers, two 0x200-byte sections listed in reverse file order and an
 # empty one, then optionally a short tail.
@@ -425,12 +434,27 @@ try
     # --- Production assembly (PowerShell 7, as build/Assemble-ProductionPackage.ps1 requires).
     $workflow = Read-Text '.github/workflows/githubactionsbuilds.yml'
     $assembler = Read-Text 'build/Assemble-ProductionPackage.ps1'
-    Assert-That ($workflow -notmatch 'Assemble-ProductionPackage' -and @([regex]::Matches($workflow, 'secrets\.')).Count -eq @([regex]::Matches($workflow, 'secrets\.GITHUB_TOKEN')).Count) 'CI assembles no production package and holds no secret but its own token'
+    # CI builds a signed release only from drivers Microsoft already signed (signed-drivers/), on master, through
+    # build/Build-SignedRelease.ps1, which leaves every check to the assembler; it holds no secret but its own token.
+    $signedJob = $workflow.Substring((Get-IndexOf $workflow "`n  signed_release:"))
+    $signedJob = $signedJob.Substring(0, (Get-IndexOf $signedJob "`n  release_signed:"))
+    $releaser = Read-Text 'build/Build-SignedRelease.ps1'
+    Assert-That ($workflow -notmatch 'Assemble-ProductionPackage' -and @([regex]::Matches($workflow, 'Build-SignedRelease\.ps1 ')).Count -eq 1 -and
+        $signedJob -match '\./build/Build-SignedRelease\.ps1 ' -and $signedJob -match "if: github\.ref == 'refs/heads/master'" -and $signedJob -match 'fetch-depth: 0' -and
+        @([regex]::Matches($workflow, 'secrets\.')).Count -eq @([regex]::Matches($workflow, 'secrets\.GITHUB_TOKEN')).Count) 'CI assembles a production package only on master, from committed signed drivers, with no secret but its own token'
+    Assert-That ($releaser -notmatch '(?i)signtool|Set-AuthenticodeSignature|Import-Certificate|Import-PfxCertificate|New-SelfSignedCertificate|Cert:\\' -and
+        $releaser -match '& "\$PSScriptRoot/Assemble-ProductionPackage\.ps1" -SubmissionCab \$cab -SignedDrivers \$drivers -ApplicationPackage \$ApplicationPackage') 'The signed release script signs and trusts nothing and runs the assembler'
+    # Test builds are pre-releases (beta from master, alpha from branches) with their submission attached; only the
+    # signed job publishes a release that is not a pre-release.
+    Assert-That ($workflow -match 'echo "tag=\$VERSION-beta"' -and $workflow -match 'echo "tag=\$VERSION-alpha-\$slug"' -and
+        @([regex]::Matches($workflow, 'prerelease: false')).Count -eq 1 -and $workflow.IndexOf('prerelease: false') -gt $workflow.IndexOf("`n  release_signed:") -and
+        $workflow -match 'release/\*\*/\*-attestation-unsigned\.cab') 'Beta and alpha pre-releases carry their submission; only the signed job publishes Stable'
     Assert-That ($assembler -notmatch '(?i)signtool|Set-AuthenticodeSignature|Import-Certificate|Import-PfxCertificate|New-SelfSignedCertificate|Cert:\\') 'The assembler signs and trusts nothing'
     $mainAssembly = $assembler.Substring((Get-IndexOf $assembler "`n`$cab = (Resolve-Path"))
-    $steps = @('$manifest = Read-SubmissionManifest $cab', '$head -cne $manifest.commit -or $changes', 'Assert-SubmittedFiles $submitted $manifest',
+    $steps = @('$manifest = Read-SubmissionManifest $cab', '$applicationMetadata = Assert-ApplicationPackage $application',
+        '$head -cne $applicationMetadata.commit -or $changes', 'Assert-DriverSources $root $manifest.commit $head', 'Assert-SubmittedFiles $submitted $manifest',
         'Assert-ReturnedDrivers $returned $submitted', 'Test-DriverSymbols.ps1', 'Test-DriverVariant.ps1" -Variant Distribution',
-        '$applicationMetadata = Assert-ApplicationPackage $application $manifest', 'New-ProductionStage $stage', 'Test-PackageLayout.ps1" -PackageDirectory $stage -Variant Distribution',
+        'New-ProductionStage $stage', 'Test-PackageLayout.ps1" -PackageDirectory $stage -Variant Distribution',
         'Assert-PackageDrivers $stage', 'Assert-ProductionDrivers $stage', 'SHA256SUMS.txt', 'Compress-Archive', 'Build-Installer.ps1', 'ConvertTo-Json -Depth 6')
     for ($index = 1; $index -lt $steps.Count; $index++)
     {
@@ -450,10 +474,10 @@ try
         }
         $definitions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @(
                         'Read-SubmissionManifest', 'Assert-SubmittedFiles', 'Assert-ReturnedDrivers', 'Assert-ApplicationPackage',
-                        'New-ProductionMetadata', 'New-ProductionStage', 'Get-FileRecords') }, $false))
-        if ($definitions.Count -ne 7)
+                        'Assert-DriverSources', 'New-ProductionMetadata', 'New-ProductionStage', 'Get-FileRecords') }, $false))
+        if ($definitions.Count -ne 8)
         {
-            throw 'Expected the assembler''s seven checks and steps.'
+            throw 'Expected the assembler''s eight checks and steps.'
         }
         foreach ($definition in $definitions)
         {
@@ -574,7 +598,7 @@ try
         Assert-Rejected { Assert-ReturnedDrivers $returned $submitted } '*is not * with a signature added*' 'A returned driver whose code changed'
         New-Returned
 
-        # The applications: the unsigned Release package of the same commit, as its SHA256SUMS.txt lists it.
+        # The applications: an unsigned Release package from a clean tree, as its SHA256SUMS.txt lists it.
         $application = Join-Path $scratch 'application'
         function New-Application([hashtable]$Change = @{})
         {
@@ -594,36 +618,75 @@ try
             } | Set-Content -LiteralPath (Join-Path $application 'SHA256SUMS.txt') -Encoding utf8
         }
         New-Application
-        $applicationMetadata = Assert-ApplicationPackage $application $manifest
+        $applicationMetadata = Assert-ApplicationPackage $application
         Assert-That ($applicationMetadata.dotnetSdk -ceq '11.0.101') 'The application package is read'
-        foreach ($change in @(@{ commit = '0' * 40 }, @{ version = '0.4.1.2' }, @{ configuration = 'Debug' }, @{ variant = 'Distribution' },
+        foreach ($change in @(@{ commit = 'c20b776' }, @{ version = '0.4.1' }, @{ configuration = 'Debug' }, @{ variant = 'Distribution' },
                 @{ signing = 'lab' }, @{ workingTreeDirty = $true }, @{ workingTreeDirty = $null }))
         {
             New-Application $change
-            Assert-Rejected { Assert-ApplicationPackage $application $manifest } 'The application package is not the unsigned Release package*' "An application package with $($change.Keys) '$($change.Values)'"
+            Assert-Rejected { Assert-ApplicationPackage $application } 'The application package is not an unsigned Release package*' "An application package with $($change.Keys) '$($change.Values)'"
         }
+        # A later build of the applications is the assembler's to accept (Assert-DriverSources), not refused here.
+        New-Application @{ version = '0.4.2.1'; commit = 'd' * 40 }
+        Assert-That ((Assert-ApplicationPackage $application).version -ceq '0.4.2.1') 'An application package of a later build is read'
         New-Application
         Add-Content -LiteralPath (Join-Path $application 'desktop/runtimes/x.dll') -Value 'changed'
-        Assert-Rejected { Assert-ApplicationPackage $application $manifest } 'Application file desktop/runtimes/x.dll is not the one*' 'A changed application file'
+        Assert-Rejected { Assert-ApplicationPackage $application } 'Application file desktop/runtimes/x.dll is not the one*' 'A changed application file'
         New-Application
         Set-Content -LiteralPath (Join-Path $application 'controller/unlisted.dll') -Value 'unlisted'
-        Assert-Rejected { Assert-ApplicationPackage $application $manifest } 'Application file controller/unlisted.dll is not the one*' 'An unlisted application file'
+        Assert-Rejected { Assert-ApplicationPackage $application } 'Application file controller/unlisted.dll is not the one*' 'An unlisted application file'
         New-Application
         Remove-Item -LiteralPath (Join-Path $application 'desktop/runtimes/x.dll')
-        Assert-Rejected { Assert-ApplicationPackage $application $manifest } 'Application file desktop/runtimes/x.dll is missing*' 'A missing application file'
+        Assert-Rejected { Assert-ApplicationPackage $application } 'Application file desktop/runtimes/x.dll is missing*' 'A missing application file'
         New-Application
         Add-Content -LiteralPath (Join-Path $application 'SHA256SUMS.txt') -Value 'not a checksum line'
-        Assert-Rejected { Assert-ApplicationPackage $application $manifest } "Invalid line in the application package's SHA256SUMS.txt*" 'An invalid checksum line'
+        Assert-Rejected { Assert-ApplicationPackage $application } "Invalid line in the application package's SHA256SUMS.txt*" 'An invalid checksum line'
         New-Application
         Remove-Item -LiteralPath (Join-Path $application 'build-info.json')
-        Assert-Rejected { Assert-ApplicationPackage $application $manifest } 'The application package has no build-info.json*' 'An application package without build-info.json'
+        Assert-Rejected { Assert-ApplicationPackage $application } 'The application package has no build-info.json*' 'An application package without build-info.json'
         New-Application
 
         $productionMetadata = New-ProductionMetadata $manifest $applicationMetadata
         Assert-That ($productionMetadata.signing -ceq 'production' -and $productionMetadata.variant -ceq 'Distribution' -and $productionMetadata.driverSigned -and
             $productionMetadata.version -ceq '0.4.1.1' -and $productionMetadata.commit -ceq $commit -and $productionMetadata.configuration -ceq 'Release' -and
             $productionMetadata.wdkSdkPackage -ceq '10.0.28000.3231' -and $productionMetadata.submissionCabSha256 -ceq $manifest.cabSha256 -and
+            $productionMetadata.driverVersion -ceq '0.4.1.1' -and $productionMetadata.driverCommit -ceq $commit -and
             -not $productionMetadata.Contains('labWriteCache')) 'Production build-info.json'
+        $later = New-ProductionMetadata $manifest ([pscustomobject]@{ version = '0.4.2.1'; commit = 'd' * 40; dotnetSdk = '11.0.101'; wdkSdkPackage = '10.0.28000.3231' })
+        Assert-That ($later.version -ceq '0.4.2.1' -and $later.commit -ceq ('d' * 40) -and $later.driverVersion -ceq '0.4.1.1' -and $later.driverCommit -ceq $commit -and
+            (Get-PackageDriverVersion ([pscustomobject]$later)) -ceq '0.4.1.1') 'A later build records its own version and the drivers'' version and commit'
+
+        # The signed drivers fit a later commit only while the driver sources are unchanged since the submission.
+        $repo = Join-Path $scratch 'repo'
+        New-Item -ItemType Directory -Path $repo | Out-Null
+        function Invoke-TestGit
+        {
+            & git -C $repo -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false @args
+            if ($LASTEXITCODE) { throw "git $args failed" }
+        }
+        function Set-RepoFile([string]$Path, [string]$Content)
+        {
+            New-Item -ItemType File -Path (Join-Path $repo $Path) -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $repo $Path) -Value $Content
+            Invoke-TestGit add -- $Path
+            Invoke-TestGit commit -q -m "change $Path"
+            return (& git -C $repo rev-parse HEAD)
+        }
+        Invoke-TestGit init -q
+        $null = Set-RepoFile 'driver/qcache/writecache.cpp' 'one'
+        $signedCommit = Set-RepoFile 'build/packages.config' 'toolchain'
+        $appOnly = Set-RepoFile 'src/app.cs' 'app'
+        $labOnly = Set-RepoFile 'driver/powerlab/powerlab.cpp' 'lab fixture'
+        Assert-DriverSources $repo $signedCommit $signedCommit
+        Assert-DriverSources $repo $signedCommit $appOnly
+        Assert-DriverSources $repo $signedCommit $labOnly
+        $driverChange = Set-RepoFile 'driver/shared/buildvariant.h' 'changed'
+        Assert-Rejected { Assert-DriverSources $repo $signedCommit $driverChange } '*driver sources changed after*driver/shared/buildvariant.h*' 'A driver source changed since the signing'
+        Invoke-TestGit reset -q --hard $labOnly
+        $toolchain = Set-RepoFile 'build/packages.config' 'newer toolchain'
+        Assert-Rejected { Assert-DriverSources $repo $signedCommit $toolchain } '*driver sources changed after*build/packages.config*' 'A changed driver toolchain'
+        Assert-Rejected { Assert-DriverSources $repo ('e' * 40) $appOnly } '*which this checkout does not have*' 'Drivers from a commit this checkout lacks'
+        Assert-Rejected { Assert-DriverSources $repo $toolchain $appOnly } '*is not an ancestor of*' 'Drivers from a later commit than the applications'
         Assert-That ($productionMetadata.driverBuild.compilerResult -ceq 'notRecorded' -and
             $productionMetadata.driverBuild.staticAnalysisResult -ceq 'notRecorded' -and $null -eq $productionMetadata.driverBuild.compilerVersion) 'No invented compiler or analysis evidence'
         Set-Manifest @{ driverBuild = @{ compiler = 'MSVC'; compilerResult = 'succeeded'; msbuildVersion = '18.0' }; infVerifH = 'succeeded' }
@@ -672,6 +735,79 @@ try
             if ($change[0] -eq 'remove') { [IO.File]::WriteAllBytes($target, $saved) } else { Remove-Item -LiteralPath $target -Recurse }
         }
         Assert-Rejected { & $layout -PackageDirectory $stage -Variant Distribution } 'Driver variant mismatch:*' 'The restored production package'
+
+        # build/Build-SignedRelease.ps1: the newest signed set and the folder of the returned drivers.
+        $releaseAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'build/Build-SignedRelease.ps1'), [ref]$tokens, [ref]$errors)
+        if ($errors.Count)
+        {
+            throw ($errors | Out-String)
+        }
+        foreach ($definition in @($releaseAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                        $node.Name -in @('Get-SignedDriverSet', 'Expand-SignedDriverSet') }, $false)))
+        {
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+        $sets = Join-Path $scratch 'signed-drivers'
+        Assert-Rejected { Get-SignedDriverSet $sets } 'There is no*' 'No signed-drivers folder'
+        New-Item -ItemType Directory -Path $sets | Out-Null
+        Set-Content -LiteralPath (Join-Path $sets 'README.md') -Value 'notes'
+        Assert-Rejected { Get-SignedDriverSet $sets } '*holds no signed driver set*' 'An empty signed-drivers folder'
+        function New-Set([string]$Version, [string[]]$Files)
+        {
+            $folder = New-Item -ItemType Directory -Path (Join-Path $sets $Version) -Force
+            foreach ($file in $Files)
+            {
+                if ($file.EndsWith('/')) { New-Item -ItemType Directory -Path (Join-Path $folder $file) -Force | Out-Null }
+                else { Set-Content -LiteralPath (Join-Path $folder $file) -Value $file }
+            }
+        }
+        New-Set '0.4.9.1' @('Signed_1.zip')
+        New-Set '0.4.10.1' @('Signed_2.zip', 'notes.md')
+        $set = Get-SignedDriverSet $sets
+        Assert-That ($set.Version -ceq '0.4.10.1' -and (Split-Path $set.Zip -Leaf) -ceq 'Signed_2.zip') 'The numerically newest set is chosen'
+        foreach ($wrong in @(@('0.4.11.1', @('a.zip', 'b.zip')), @('0.4.12.1', @('a.zip', 'drivers/')), @('0.4.13.1', @('a.zip', 'qcachelab.sys')), @('0.4.14.1', @())))
+        {
+            New-Set $wrong[0] $wrong[1]
+            Assert-Rejected { Get-SignedDriverSet $sets } "signed-drivers/$($wrong[0])/ must hold exactly the zip*" "A set holding $($wrong[1] -join ', ')"
+            Remove-Item -LiteralPath (Join-Path $sets $wrong[0]) -Recurse -Force
+        }
+        foreach ($name in @('0.4.01.1', 'latest', '0.4.1'))
+        {
+            New-Item -ItemType Directory -Path (Join-Path $sets $name) | Out-Null
+            Assert-Rejected { Get-SignedDriverSet $sets } "*only hold folders named after a four-part driver version*$name*" "A set folder named $name"
+            Remove-Item -LiteralPath (Join-Path $sets $name)
+        }
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        function New-ReturnedZip([string]$Path, [string[]]$Entries)
+        {
+            $stream = [IO.File]::Create($Path)
+            $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+            try
+            {
+                foreach ($entry in $Entries)
+                {
+                    $writer = [IO.StreamWriter]::new($zip.CreateEntry($entry).Open())
+                    $writer.Write("content of $entry")
+                    $writer.Dispose()
+                }
+            }
+            finally
+            {
+                $zip.Dispose(); $stream.Dispose()
+            }
+        }
+        $partnerCenter = @('drivers/qcachelab/qcachelab.cat', 'drivers/qcachelab/qcachelab.inf', 'drivers/qcachelab/qcachelab.sys',
+            'drivers/qcramdisk/qcramdisk.cat', 'drivers/qcramdisk/qcramdisk.inf', 'drivers/qcramdisk/qcramdisk.sys')
+        New-ReturnedZip (Join-Path $scratch 'returned.zip') $partnerCenter
+        $found = Expand-SignedDriverSet (Join-Path $scratch 'returned.zip') (Join-Path $scratch 'returned-1')
+        Assert-That ((Split-Path $found -Leaf) -ceq 'drivers' -and (Test-Path -LiteralPath (Join-Path $found 'qcramdisk/qcramdisk.sys'))) 'Partner Center''s layout: the drivers folder holds both drivers'
+        New-ReturnedZip (Join-Path $scratch 'flat.zip') @($partnerCenter | ForEach-Object { $_.Substring(8) })
+        Assert-That ((Expand-SignedDriverSet (Join-Path $scratch 'flat.zip') (Join-Path $scratch 'returned-2')) -ceq [IO.Path]::GetFullPath((Join-Path $scratch 'returned-2'))) 'Drivers at the top of the zip'
+        New-ReturnedZip (Join-Path $scratch 'traversal.zip') @($partnerCenter + '../outside.txt')
+        Assert-Rejected { Expand-SignedDriverSet (Join-Path $scratch 'traversal.zip') (Join-Path $scratch 'returned-3') } '*entry outside its own folder*' 'A zip entry outside its folder'
+        Assert-That (-not (Test-Path -LiteralPath (Join-Path $scratch 'outside.txt'))) 'Nothing of a refused zip is extracted'
+        New-ReturnedZip (Join-Path $scratch 'partial.zip') @($partnerCenter | Where-Object { $_ -notlike '*qcramdisk.sys' })
+        Assert-Rejected { Expand-SignedDriverSet (Join-Path $scratch 'partial.zip') (Join-Path $scratch 'returned-4') } '*one folder with qcachelab/qcachelab.sys and qcramdisk/qcramdisk.sys*' 'A zip without the RAM disk driver'
 
         # License notices: required, byte for byte as this tree has them, with no other license file. A package
         # without drivers reaches these checks here.

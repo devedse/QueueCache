@@ -11,13 +11,13 @@ if ($setupChecksErrors.Count)
 }
 $setupChecksDefinitions = @($setupChecksAst.FindAll({ param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @(
-                'Get-PlatformRefusal', 'Get-PackageSigning', 'Get-DriverVersionInfo', 'Assert-PackageDrivers', 'Get-PeLayout',
+                'Get-PlatformRefusal', 'Get-PackageSigning', 'Get-PackageDriverVersion', 'Get-DriverVersionInfo', 'Assert-PackageDrivers', 'Get-PeLayout',
                 'New-DigestAlgorithm', 'Get-PeImageDigest', 'Get-SignatureFacts', 'Get-SignatureRefusal',
                 'Assert-ProductionDrivers')
         }, $false))
-if ($setupChecksDefinitions.Count -ne 10)
+if ($setupChecksDefinitions.Count -ne 11)
 {
-    throw "packaging/Install-Driver.ps1 must define each package check once; found $($setupChecksDefinitions.Count) of 10."
+    throw "packaging/Install-Driver.ps1 must define each package check once; found $($setupChecksDefinitions.Count) of 11."
 }
 foreach ($setupChecksDefinition in $setupChecksDefinitions)
 {

@@ -122,11 +122,22 @@ function Get-PackageSigning($Metadata)
     {
         throw "A $signing package must hold signed $variant drivers. Its build-info.json records variant '$($Metadata.variant)', signed: $($Metadata.driverSigned)."
     }
-    if ([string]$Metadata.version -notmatch '^\d+\.\d+\.\d+\.\d+$')
+    if ([string]$Metadata.version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or (Get-PackageDriverVersion $Metadata) -notmatch '^\d+\.\d+\.\d+\.\d+$')
     {
         throw 'Invalid driver version.'
     }
     return $signing
+}
+# The drivers' own version. A production package can reuse drivers Microsoft signed for an earlier build of the
+# same driver sources (build/Assemble-ProductionPackage.ps1 checks they did not change), so it records them as
+# driverVersion; without it, as in every lab package, the drivers are the package's version.
+function Get-PackageDriverVersion($Metadata)
+{
+    if ($Metadata.PSObject.Properties['driverVersion'])
+    {
+        return [string]$Metadata.driverVersion
+    }
+    return [string]$Metadata.version
 }
 function Get-DriverVersionInfo([string]$Path)
 {
@@ -136,12 +147,13 @@ function Get-DriverVersionInfo([string]$Path)
 # both must be the package's, so a mixed or stale set is refused.
 function Assert-PackageDrivers([string]$Package, $Metadata)
 {
+    $driverVersion = Get-PackageDriverVersion $Metadata
     foreach ($path in @((Join-Path (Join-Path $Package 'driver') 'qcachelab.sys'), (Join-Path (Join-Path $Package 'ramdisk') 'qcramdisk.sys')))
     {
         $info = Get-DriverVersionInfo $path
-        if ($info.Comments -cne "QueueCache variant $($Metadata.variant)" -or $info.FileVersion -cne $Metadata.version)
+        if ($info.Comments -cne "QueueCache variant $($Metadata.variant)" -or $info.FileVersion -cne $driverVersion)
         {
-            throw "$(Split-Path $path -Leaf) is not this package's $($Metadata.variant) driver $($Metadata.version): it records '$($info.Comments)', version $($info.FileVersion)."
+            throw "$(Split-Path $path -Leaf) is not this package's $($Metadata.variant) driver $($driverVersion): it records '$($info.Comments)', version $($info.FileVersion)."
         }
     }
 }
@@ -567,7 +579,7 @@ try
         $signing = Get-PackageSigning $metadata
         $setupNative = New-SetupNative
         $platform = Get-WindowsPlatform
-        Write-Output "Windows $($platform.Version), native machine 0x$('{0:X4}' -f $platform.NativeMachine), product type $($platform.ProductType); $signing package $($metadata.version)."
+        Write-Output "Windows $($platform.Version), native machine 0x$('{0:X4}' -f $platform.NativeMachine), product type $($platform.ProductType); $signing package $($metadata.version), drivers $(Get-PackageDriverVersion $metadata)."
         $refusal = Get-PlatformRefusal $platform $signing
         if ($refusal)
         {

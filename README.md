@@ -132,14 +132,17 @@ in an administrator terminal and restart. Windows then shows "Test Mode" on the 
 </p>
 
 To update, stop any running virtual disks, then run **Update QueueCache** on the
-desktop. It asks which builds to install: **Stable only** (recommended) or **Include
-beta builds**, newer test builds from development branches. It shows the version it
-picked and never replaces the installed version with an older one. To skip the channel
-question in an interactive console, give the choice as an argument:
+desktop. It asks which builds to install: **Stable** (recommended, drivers signed by
+Microsoft), **Also beta builds** (test builds of the main branch) or **Also alpha builds**
+(test builds of development branches). Beta and alpha builds are test-signed and install
+only with Windows test mode on; without it, the updater offers Stable only. It shows the
+version it picked and never replaces the installed version with an older one. To skip the
+channel question in an interactive console, give the choice as an argument:
 
 ```bat
 "%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel Stable
-"%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel IncludeBeta
+"%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel Beta
+"%ProgramFiles%\QueueCache\setup\Update QueueCache.cmd" -Channel Alpha
 ```
 
 For unattended checks, add `-NonInteractive`. The default is Stable. If setup is

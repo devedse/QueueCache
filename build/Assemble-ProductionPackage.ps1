@@ -1,8 +1,12 @@
 #Requires -Version 7
-# Stabilization R13: assemble the production package and its installer from the drivers Microsoft signed. The
-# publisher runs this on Windows, in a clean checkout of the commit CI built the submission from, after
-# Partner Center returned the signed drivers (docs/DEVELOPMENT.md, "Production packages and the publisher
-# handoff"). It holds no key and signs, submits or publishes nothing; it copies the returned files unchanged.
+# Stabilization R13: assemble the production package and its installer from the drivers Microsoft signed. CI runs
+# it through build/Build-SignedRelease.ps1 with the set committed under signed-drivers/, and a publisher can run it
+# by hand on Windows (docs/DEVELOPMENT.md, "Production packages and the publisher handoff"). It holds no key and
+# signs, submits or publishes nothing; it copies the returned files unchanged.
+#
+# The drivers keep the version they were submitted with. The applications can come from a later build, so a
+# release does not need a new signing for every change, but only while the driver sources are exactly those of the
+# submission (Assert-DriverSources): the package records both versions, and setup checks the drivers against theirs.
 #
 # It refuses, before it writes a package, unless:
 # - the submission CAB is the one its manifest (build/Build-DriverPackages.ps1) names: Release, Distribution
@@ -10,8 +14,9 @@
 # - the returned drivers are exactly that submission, signed: per driver its SYS, INF and CAT (and at most its
 #   PDB, unchanged) and nothing else; the INF unchanged; the SYS the submitted binary with an embedded signature
 #   added (same Authenticode digest), the same Distribution variant and version, matching the submitted PDB;
-# - the applications come from the unsigned Release package CI built from the same commit and version, as its
-#   SHA256SUMS.txt lists them (its Lab drivers are not used);
+# - the applications come from an unsigned Release package CI built from a clean tree, as its SHA256SUMS.txt lists
+#   them (its Lab drivers are not used); this checkout is clean and at that package's commit; that commit is the
+#   submission's or a later one with the same driver sources;
 # - the result passes build/Test-PackageLayout.ps1 (Distribution, production, license notices) and the
 #   installer's own production checks (packaging/Install-Driver.ps1: Microsoft's driver signatures, valid
 #   without test signing on this PC, and catalogs listing each SYS and INF).
@@ -24,8 +29,8 @@ param(
     [Parameter(Mandatory)][string]$SubmissionCab,
     # The signed drivers Partner Center returned, extracted: a qcachelab and a qcramdisk folder.
     [Parameter(Mandatory)][string]$SignedDrivers,
-    # The unsigned Release package of the same CI run (artifact QueueCache-x64-Release-<version>-unsigned): its
-    # ZIP or the folder it extracts to. Only its applications are used.
+    # An unsigned Release package from CI (artifact QueueCache-x64-Release-<version>-unsigned) of the submission's
+    # commit or a later one: its ZIP or the folder it extracts to. Only its applications are used.
     [Parameter(Mandatory)][string]$ApplicationPackage,
     [string]$Compiler
 )
@@ -120,9 +125,10 @@ function Assert-ReturnedDrivers([string]$Returned, [string]$Submitted)
     }
 }
 
-# The applications come from the unsigned Release package CI built from the same commit as the submission;
-# every application file must be the one its SHA256SUMS.txt lists. Returns its build-info.json.
-function Assert-ApplicationPackage([string]$Directory, $Manifest)
+# The applications come from an unsigned Release package CI built from a clean tree; every application file must be
+# the one its SHA256SUMS.txt lists. Returns its build-info.json. Its commit and the submission's are compared by
+# Assert-DriverSources.
+function Assert-ApplicationPackage([string]$Directory)
 {
     $path = Join-Path $Directory 'build-info.json'
     if (-not (Test-Path -LiteralPath $path -PathType Leaf))
@@ -130,12 +136,12 @@ function Assert-ApplicationPackage([string]$Directory, $Manifest)
         throw "The application package has no build-info.json: $Directory"
     }
     $metadata = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-    if ($metadata.version -cne $Manifest.version -or $metadata.commit -cne $Manifest.commit -or $metadata.configuration -cne 'Release' -or
-        $metadata.variant -cne 'Lab' -or $metadata.signing -cne 'unsigned' -or $metadata.workingTreeDirty -ne $false)
+    if ("$($metadata.version)" -notmatch '^\d+\.\d+\.\d+\.\d+$' -or "$($metadata.commit)" -notmatch '^[0-9a-f]{40}$' -or
+        $metadata.configuration -cne 'Release' -or $metadata.variant -cne 'Lab' -or $metadata.signing -cne 'unsigned' -or $metadata.workingTreeDirty -ne $false)
     {
-        throw ("The application package is not the unsigned Release package CI built from commit $($Manifest.commit) as version " +
-            "$($Manifest.version): it records version $($metadata.version), commit $($metadata.commit), $($metadata.configuration), " +
-            "variant $($metadata.variant), signing $($metadata.signing), working tree dirty: $($metadata.workingTreeDirty).")
+        throw ("The application package is not an unsigned Release package CI built from a clean tree: it records version " +
+            "$($metadata.version), commit $($metadata.commit), $($metadata.configuration), variant $($metadata.variant), " +
+            "signing $($metadata.signing), working tree dirty: $($metadata.workingTreeDirty).")
     }
     $sums = Join-Path $Directory 'SHA256SUMS.txt'
     if (-not (Test-Path -LiteralPath $sums -PathType Leaf))
@@ -185,11 +191,49 @@ function Assert-ApplicationPackage([string]$Directory, $Manifest)
     return $metadata
 }
 
+# The signed drivers are reused only while the sources that decide them are unchanged since the commit CI built the
+# submission from: the two drivers, the code they share and how their submission package is made and stamped.
+# driver/powerlab is Lab-only and never submitted. The application commit must descend from the submitted one.
+function Assert-DriverSources([string]$Repository, [string]$Submitted, [string]$Head)
+{
+    $inputs = @('driver/qcache', 'driver/ramdisk', 'driver/shared', 'build/Build-DriverPackages.ps1', 'build/Drivers.ddf', 'build/packages.config')
+    & git -C $Repository cat-file -e "$Submitted^{commit}" 2>$null
+    if ($LASTEXITCODE)
+    {
+        throw "The signed drivers were built from $Submitted, which this checkout does not have. Fetch the full history (in CI: fetch-depth 0)."
+    }
+    if ($Submitted -ceq $Head)
+    {
+        return
+    }
+    & git -C $Repository merge-base --is-ancestor $Submitted $Head
+    if ($LASTEXITCODE -eq 1)
+    {
+        throw "The signed drivers were built from $Submitted, which is not an ancestor of $Head."
+    }
+    if ($LASTEXITCODE)
+    {
+        throw "Cannot compare $Submitted with $Head (git merge-base exit $LASTEXITCODE)."
+    }
+    $changed = @(& git -C $Repository diff --name-only $Submitted $Head -- @inputs)
+    if ($LASTEXITCODE)
+    {
+        throw "Cannot compare $Submitted with $Head (git diff exit $LASTEXITCODE)."
+    }
+    if ($changed.Count)
+    {
+        throw ("The driver sources changed after the signed drivers were built from $Submitted ($($changed -join ', ')). " +
+            "Have this build's driver package (Actions artifact or release asset QueueCache-<version>-x64-attestation-unsigned.cab) signed instead.")
+    }
+}
+
 # build-info.json of the production package: the trust path setup takes from it, and where it came from.
 function New-ProductionMetadata($Manifest, $Application)
 {
-    return [ordered]@{ version = $Manifest.version; configuration = 'Release'; variant = 'Distribution'; signing = 'production'
-        architecture = 'x64'; commit = $Manifest.commit; workingTreeDirty = $false; driverIncluded = $true; driverSigned = $true
+    return [ordered]@{ version = $Application.version; configuration = 'Release'; variant = 'Distribution'; signing = 'production'
+        architecture = 'x64'; commit = $Application.commit; workingTreeDirty = $false; driverIncluded = $true; driverSigned = $true
+        # The drivers' own version and the commit CI built them from (setup's Get-PackageDriverVersion).
+        driverVersion = $Manifest.version; driverCommit = $Manifest.commit
         storageCorrectnessValidated = $false; dotnetSdk = $Application.dotnetSdk; wdkSdkPackage = $Application.wdkSdkPackage
         # Do not infer native build or analysis results from the Lab applications,
         # a successful INF check or the presence of a submission CAB.
@@ -238,16 +282,7 @@ function Get-FileRecords([string]$Directory)
 
 $cab = (Resolve-Path -LiteralPath $SubmissionCab).Path
 $manifest = Read-SubmissionManifest $cab
-$head = & git -C $root rev-parse HEAD
-if ($LASTEXITCODE)
-{
-    throw 'Cannot determine the source commit.'
-}
-$changes = & git -C $root status --porcelain --untracked-files=no
-if ($head -cne $manifest.commit -or $changes)
-{
-    throw "Run this from a clean checkout of the submitted commit $($manifest.commit); this tree is at $head$(if ($changes) { ' with changes' })."
-}
+$driverVersion = $manifest.version
 if (-not $Compiler)
 {
     $Compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -257,12 +292,44 @@ if (-not (Test-Path -LiteralPath $Compiler))
     throw 'Install Inno Setup 6 or specify -Compiler.'
 }
 $returned = (Resolve-Path -LiteralPath $SignedDrivers).Path
-$version = $manifest.version
-$run = Join-Path $root "artifacts/production/QueueCache-$version-production-$([guid]::NewGuid().ToString('N'))"
-$work = Join-Path $run 'work'
+$id = [guid]::NewGuid().ToString('N')
+$work = Join-Path $root "artifacts/production/work-$id"
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 try
 {
+    # The applications first: this checkout must be at their commit, and that commit decides whether the signed
+    # drivers still fit.
+    $application = (Resolve-Path -LiteralPath $ApplicationPackage).Path
+    if (Test-Path -LiteralPath $application -PathType Leaf)
+    {
+        $expanded = Join-Path $work 'application'
+        Expand-Archive -LiteralPath $application -DestinationPath $expanded
+        # The Actions artifact ZIP holds the package ZIP.
+        $inner = @(Get-ChildItem -LiteralPath $expanded -Force)
+        if ($inner.Count -eq 1 -and $inner[0].Extension -eq '.zip' -and -not (Test-Path -LiteralPath (Join-Path $expanded 'build-info.json')))
+        {
+            $expanded = Join-Path $work 'application-package'
+            Expand-Archive -LiteralPath $inner[0].FullName -DestinationPath $expanded
+        }
+        $application = $expanded
+    }
+    $applicationMetadata = Assert-ApplicationPackage $application
+    $version = $applicationMetadata.version
+    $head = & git -C $root rev-parse HEAD
+    if ($LASTEXITCODE)
+    {
+        throw 'Cannot determine the source commit.'
+    }
+    $changes = & git -C $root status --porcelain --untracked-files=no
+    if ($head -cne $applicationMetadata.commit -or $changes)
+    {
+        throw "Run this from a clean checkout of the application package's commit $($applicationMetadata.commit); this tree is at $head$(if ($changes) { ' with changes' })."
+    }
+    Assert-DriverSources $root $manifest.commit $head
+    Write-Host "Applications $version ($head); drivers $driverVersion ($($manifest.commit)), driver sources unchanged."
+    $run = Join-Path $root "artifacts/production/QueueCache-$version-production-$id"
+    New-Item -ItemType Directory -Path $run -Force | Out-Null
+
     # The submission as CI built it. Windows' tar reads cabinets; expand.exe is the fallback. Either way the
     # result must be exactly the manifest's eight files.
     $submitted = (New-Item -ItemType Directory -Path (Join-Path $work 'submitted')).FullName
@@ -293,28 +360,12 @@ try
         & "$PSScriptRoot/Test-DriverSymbols.ps1" -Driver $driver -Symbols (Join-Path $submitted "$name/$name.pdb")
         & "$PSScriptRoot/Test-DriverVariant.ps1" -Variant Distribution -Driver $driver
         $info = (Get-Item -LiteralPath $driver).VersionInfo
-        if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version)
+        if ($info.FileVersion -cne $driverVersion -or $info.ProductVersion -cne $driverVersion)
         {
-            throw "The signed $name driver is version $($info.FileVersion), not $version."
+            throw "The signed $name driver is version $($info.FileVersion), not the submitted $driverVersion."
         }
     }
     Write-Host 'Returned drivers verified: the submitted binaries with an embedded signature, INF and symbols unchanged.'
-
-    $application = (Resolve-Path -LiteralPath $ApplicationPackage).Path
-    if (Test-Path -LiteralPath $application -PathType Leaf)
-    {
-        $expanded = Join-Path $work 'application'
-        Expand-Archive -LiteralPath $application -DestinationPath $expanded
-        # The Actions artifact ZIP holds the package ZIP.
-        $inner = @(Get-ChildItem -LiteralPath $expanded -Force)
-        if ($inner.Count -eq 1 -and $inner[0].Extension -eq '.zip' -and -not (Test-Path -LiteralPath (Join-Path $expanded 'build-info.json')))
-        {
-            $expanded = Join-Path $work 'application-package'
-            Expand-Archive -LiteralPath $inner[0].FullName -DestinationPath $expanded
-        }
-        $application = $expanded
-    }
-    $applicationMetadata = Assert-ApplicationPackage $application $manifest
 
     $name = "QueueCache-$version-x64-production"
     $stage = Join-Path $run $name
@@ -341,7 +392,7 @@ try
     [ordered]@{ package = Split-Path $archive -Leaf; packageSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
         installer = Split-Path $installer -Leaf; installerSha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
         variant = 'Distribution'; signing = 'production'; version = $version; configuration = 'Release'; architecture = 'x64'
-        commit = $manifest.commit
+        commit = $head; driverVersion = $driverVersion; driverCommit = $manifest.commit
         submission = [ordered]@{ cab = $manifest.cab; cabSha256 = $manifest.cabSha256; files = @($manifest.files) }
         returned = @(Get-FileRecords $returned)
         driverBuild = $metadata.driverBuild
