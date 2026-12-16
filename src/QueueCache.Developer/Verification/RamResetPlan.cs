@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using QueueCache.Management;
 using QueueCache.Operations;
 
 namespace QueueCache.Developer.Verification;
@@ -45,6 +46,27 @@ public static class RamResetPlan
         [Suite + "/control", Suite + "/resets-under-load", Suite + "/queued-writes-reset", Suite + "/after-reset", Suite + "/teardown"];
 
     public static IReadOnlyList<IntegrityCase> Cases() => [new(CaseId, Operation)];
+
+    // Both controls can reset the whole path. Count every provider slot, even unpublished disks.
+    public static void RequireEmptyAdapter(IReadOnlyList<RamDiskSnapshot> disks)
+    {
+        if (disks is not [])
+            throw new InvalidDataException("ram-reset requires an empty, dedicated RAM disk adapter before creation.");
+    }
+
+    public static void RequireExclusiveDisk(IReadOnlyList<RamDiskSnapshot> disks, RamDiskSnapshot owned,
+        int port, ReadOnlySpan<byte> address)
+    {
+        if (disks is not [var disk] || disk.Flags != RamDiskFlags.Published ||
+            disk.FreezeOwner != Guid.Empty || disk.ReservedBytes != owned.ReservedBytes)
+            throw new InvalidDataException("Refusing ram-reset: the adapter must contain only the published, writable Standard test disk.");
+        // Write generation and traffic counters change throughout the phase.
+        disk.RequireSameCreation(owned);
+        if (address.Length != 8 || BinaryPrimitives.ReadUInt32LittleEndian(address) != 8 ||
+            address[4] != port || address[5] != 0 || address[6] != 0 || address[7] != owned.Slot)
+            throw new InvalidDataException("Refusing ram-reset: the SCSI address does not match the test adapter, path, target and slot.");
+    }
+
     public static int Writers(int processors) => WritersPerWorker * Math.Clamp(processors, 1, MaxWorkers);
     /// <summary>Slots start after the first MiB and end before the last, where a partition table would be.</summary>
     public static long SlotOffset(int slot) =>

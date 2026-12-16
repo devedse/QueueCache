@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using QueueCache.Developer.Verification;
+using QueueCache.Management;
 using QueueCache.Operations;
 
 /// <summary>R4 (plan 229): the ram-reset plan, slot layout, reset requests, byte oracle, witness arithmetic and check
@@ -21,6 +22,36 @@ internal static class RamResetContracts
             !new[] { "quick", "full", "managed-provider", "ram-disk", "ram-read-async-lifecycle" }.Any(other =>
                 VerificationPlan.Integrity(options with { Suite = other }).Any(c => c.Operation == RamResetPlan.Operation)),
             "plan 229: one immutable standalone ram-reset case; no other suite runs it");
+
+        // Provider enumeration includes private disks, even before Windows can see them.
+        var created = new RamDiskSnapshot(Guid.NewGuid(), Guid.NewGuid(), 7, RamResetPlan.CapacityBytes, 0,
+            RamResetPlan.CapacityBytes + (2UL << 20), Guid.Empty, RamResetPlan.SectorBytes, RamDiskFlags.None, 0, 0, 0, 0, 0, 0, 0);
+        var live = created with { Flags = RamDiskFlags.Published, WriteGeneration = 11, WriteBytes = 11UL << 20, Transfers = 22 };
+        byte[] address = [8, 0, 0, 0, 3, 0, 0, 0];
+        RamResetPlan.RequireEmptyAdapter([]);
+        RamResetPlan.RequireExclusiveDisk([live], created, 3, address);
+        reject(() => RamResetPlan.RequireExclusiveDisk([], created, 3, address));
+        reject(() => RamResetPlan.RequireExclusiveDisk([live, live], created, 3, address));
+        foreach (var candidate in new[] { created, live, live with { Flags = RamDiskFlags.Published | RamDiskFlags.DirectRegistered },
+            live with { Flags = RamDiskFlags.Published | RamDiskFlags.Frozen, FreezeOwner = Guid.NewGuid() },
+            live with { Flags = RamDiskFlags.Published | RamDiskFlags.ReadOnly } })
+        {
+            reject(() => RamResetPlan.RequireEmptyAdapter([candidate]));
+            reject(() => RamResetPlan.RequireExclusiveDisk([live, candidate with { ResourceId = Guid.NewGuid(), Slot = 1 }], created, 3, address));
+            if (candidate != live) reject(() => RamResetPlan.RequireExclusiveDisk([candidate], created, 3, address));
+        }
+        foreach (var replacement in new[] { live with { ResourceId = Guid.NewGuid() }, live with { BootEpoch = Guid.NewGuid() },
+            live with { CreationGeneration = 8 }, live with { Slot = 1 }, live with { SectorBytes = 4096 } })
+        {
+            try { RamResetPlan.RequireExclusiveDisk([replacement], created, 3, address); throw new Exception("Accepted a replaced reset fixture."); }
+            catch (IOException) { }
+        }
+        reject(() => RamResetPlan.RequireExclusiveDisk([live], created, 3, address[..7]));
+        foreach (var index in new[] { 0, 4, 5, 6, 7 })
+        {
+            var changed = address.ToArray(); changed[index]++;
+            reject(() => RamResetPlan.RequireExclusiveDisk([live], created, 3, changed));
+        }
 
         // Geometry: four writers per provider worker (at most 16 workers), every slot a whole 1 MiB inside the disk,
         // clear of its first and last MiB.

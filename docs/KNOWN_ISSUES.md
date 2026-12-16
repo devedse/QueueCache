@@ -1570,6 +1570,12 @@ preempted by that queue's worker on its processor, which would then spin on the 
 (inferred, not observed). Do not run `ram-reset` or other bus resets of a RAM disk on
 0.4.947.1. 0.4.948.1 raises the IRQL in the reset itself (above).
 
+**Reset fixture isolation (R4b, VM verification pending).** Both reset controls can
+affect other disks on the same bus. Earlier runners checked only the test disk.
+The runner now requires an empty adapter before creation and rechecks the sole
+published test disk's identity and SCSI address before each reset. Keep the adapter
+dedicated throughout the run because enumeration and reset are separate operations.
+
 **VM result on 0.4.948.1 (Driver Verifier flags `0x209bb`):** `ram-reset` passed 5/5. Under
 load Storport accepted 16 of 16 bus resets (longest 0.6 ms) and 16 of 16 break-reservation
 resets (longest 8.4 ms). Surplus write admissions of 11 MiB and 3 MiB suggest 14

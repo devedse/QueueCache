@@ -19,7 +19,8 @@ internal static class RamResetScenario
         var checks = new List<CheckResult>(); var phases = new List<RamResetPhase>(); var trace = new List<object>();
         using var provider = WindowsRamDisk.Connect();
         var budget = host.GetWriteCacheState().GlobalReservedBytes;
-        var statistics = provider.Capabilities().Flags.HasFlag(RamDiskFlags.StatisticsSupported);
+        var capabilities = provider.Capabilities();
+        var statistics = capabilities.Flags.HasFlag(RamDiskFlags.StatisticsSupported);
         var id = Guid.NewGuid(); RamDiskSnapshot? ram = null; WindowsDiskStorage? physical = null;
         var writers = new List<Writer>(); var hung = false;
         Exception? primaryFailure = null;
@@ -30,12 +31,27 @@ internal static class RamResetScenario
         });
         try
         {
-            ram = provider.Create(id, RamResetPlan.CapacityBytes, RamResetPlan.SectorBytes);
+            RamResetPlan.RequireEmptyAdapter(provider.Enumerate());
+            var created = provider.Create(id, RamResetPlan.CapacityBytes, RamResetPlan.SectorBytes);
+            if (created.ResourceId != id || created.BootEpoch != capabilities.BootEpoch)
+                throw new IOException("Cannot establish ownership of the new RAM disk.");
+            ram = created;
             trace.Add(new { Stage = "Created", Native = ram });
-            ram = provider.Publish(ram); physical = await WindowsDiskStorage.ResolveRamAsync(provider, ram, default);
+            if (created.CapacityBytes != RamResetPlan.CapacityBytes || created.SectorBytes != RamResetPlan.SectorBytes ||
+                created.Flags != RamDiskFlags.None)
+                throw new IOException("Unexpected RAM disk geometry or state before publication.");
+            var published = provider.Publish(created);
+            published.RequireSameCreation(created);
+            ram = published;
+            physical = await WindowsDiskStorage.ResolveRamAsync(provider, ram, default);
             using var control = WindowsDiskStorage.OpenHandle(physical.Path, writable: false);
-            var address = WindowsDiskStorage.Control(control, 0x41018, [], 8); // IOCTL_SCSI_GET_ADDRESS
-            if (address.Length != 8 || address[7] != ram.Slot) throw new IOException("The owned RAM disk's SCSI address does not match its slot.");
+            byte[] CheckAdapter()
+            {
+                var scsi = WindowsDiskStorage.Control(control, 0x41018, [], 8); // IOCTL_SCSI_GET_ADDRESS
+                RamResetPlan.RequireExclusiveDisk(provider.Enumerate(), created, provider.PortNumber, scsi);
+                return scsi;
+            }
+            var address = CheckAdapter();
             trace.Add(new { Stage = "Published", Native = ram, physical.Path, physical.Number, Port = address[4], PathId = address[5], TargetId = address[6], Lun = address[7] });
             Save();
             var count = RamResetPlan.Writers(Environment.ProcessorCount);
@@ -49,6 +65,7 @@ internal static class RamResetScenario
             RamResetPhase Phase(string name, byte tag, RamResetControl? reset)
             {
                 var before = Counters();
+                Exception? phaseFailure = null;
                 var stop = 0; var clock = Stopwatch.StartNew();
                 int issued = 0, accepted = 0; var refused = new List<int>(); var latency = new List<double>();
                 try
@@ -63,6 +80,7 @@ internal static class RamResetScenario
                         var limit = Stopwatch.StartNew();
                         while (issued < RamResetPlan.MaxResets && limit.Elapsed < RamResetPlan.ResetPhaseLimit && writers.All(w => w.Failure is null))
                         {
+                            CheckAdapter(); // Outside reset timing and the catch for refused reset IOCTLs.
                             var call = Stopwatch.StartNew(); issued++;
                             try { WindowsDiskStorage.Control(control, RamResetPlan.Code(kind), request, 0); accepted++; }
                             catch (System.ComponentModel.Win32Exception ex) { refused.Add(ex.NativeErrorCode); }
@@ -71,6 +89,7 @@ internal static class RamResetScenario
                         }
                     }
                 }
+                catch (Exception ex) { phaseFailure = ex; }
                 finally
                 {
                     // The writers own their buffers until they finish; never release them while one still runs.
@@ -81,7 +100,9 @@ internal static class RamResetScenario
                 }
                 if (hung)
                     throw new IOException($"{name}: a writer's request did not complete within {RamResetPlan.DrainLimit.TotalSeconds:F0} s after the last reset; " +
-                        "the owned RAM disk is left in place for inspection.");
+                        "the owned RAM disk is left in place for inspection.", phaseFailure);
+                if (phaseFailure is not null)
+                    throw new IOException($"{name}: stopped after {issued} reset calls: {phaseFailure.Message}", phaseFailure);
                 var seconds = clock.Elapsed.TotalSeconds;
                 var after = Counters();
                 var failure = writers.Select(w => w.Failure).FirstOrDefault(f => f is not null) ??
