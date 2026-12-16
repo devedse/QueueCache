@@ -26,7 +26,37 @@ internal static class ViewTests
             RenderDialogs(output, name);
         }
         Application.Current!.RequestedThemeVariant = ThemeVariant.Default;
+        ChartHover();
         Console.WriteLine("View contracts passed; screenshots in " + Path.GetFullPath(output));
+    }
+
+    // The activity chart draws only thin lines; the whole plot must still take the pointer, or the values
+    // appear only while the pointer happens to be on a grid or data line.
+    private static void ChartHover()
+    {
+        var chart = new QueueCache.Desktop.Controls.ActivityChart
+        {
+            Capacity = 10, Width = 300, Height = 140, GridBrush = Avalonia.Media.Brushes.Gray, Foreground = Avalonia.Media.Brushes.White,
+            ReadBrush = Avalonia.Media.Brushes.Blue, IncomingBrush = Avalonia.Media.Brushes.Orange, DrainedBrush = Avalonia.Media.Brushes.Green,
+            // One early spike sets a 100 MiB/s axis; the rest stay near the bottom, far from the probed point.
+            Samples = [new(100, 0, 0), .. Enumerable.Repeat(new RateSample(1, 1, 1), 9)],
+        };
+        var window = new Window { Content = chart, Width = 300, Height = 140, SizeToContent = SizeToContent.Manual };
+        window.Show();
+        for (var i = 0; i < 3; i++)
+        {
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+            Dispatcher.UIThread.RunJobs();
+        }
+        // A third of the way across (sample 3 of 0-9, 6 s old), a quarter of the way down the plot: between the top
+        // and middle grid lines, with no data line there.
+        var empty = new Point(100, 18 + (140 - 18 - 4) * 0.25);
+        Check(Avalonia.Input.InputExtensions.InputHitTest(window, empty) == chart, "the activity chart takes the pointer between its lines");
+        window.MouseMove(empty);
+        Dispatcher.UIThread.RunJobs();
+        Check(ToolTip.GetIsOpen(chart) && ToolTip.GetTip(chart) is string tip && tip.StartsWith("6 s ago\nReads 1"),
+            "hovering empty plot space shows the values at that moment");
+        window.Close();
     }
 
     private static void RenderStartup(string output, string theme)

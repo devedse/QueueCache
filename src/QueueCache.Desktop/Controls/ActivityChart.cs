@@ -51,7 +51,6 @@ public sealed class ActivityChart : Control
 
     private const double Top = 18, Bottom = 4;
 
-    /// <summary>The axis top: the largest value rounded up to 1, 2 or 5 times a power of ten (at least 1 MiB/s).</summary>
     /// <summary>A round axis top in the unit the label uses: 1/2/5 × 10ⁿ MiB/s, or GiB/s above 1,000 MiB/s
     /// (so the label reads "5 GiB/s", not "4.88 GiB/s").</summary>
     internal static double AxisTop(IEnumerable<RateSample> samples)
@@ -78,6 +77,9 @@ public sealed class ActivityChart : Control
         var height = Bounds.Height;
         if (width <= 0 || height <= Top + Bottom)
             return;
+        // Avalonia hit-tests only what is drawn: without this fill the pointer reaches the chart (and its
+        // hover values) only on the thin grid and data lines.
+        context.FillRectangle(Brushes.Transparent, new Rect(Bounds.Size));
         var samples = Samples ?? [];
         var typeface = new Typeface(FontFamily.Default);
         var plotHeight = height - Top - Bottom;
