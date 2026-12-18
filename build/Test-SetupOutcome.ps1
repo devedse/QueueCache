@@ -128,13 +128,14 @@ if ($setup -match '\bMsgBox\(' -or $setup -notmatch '(?m)^RestartApplications=no
 {
     throw 'Setup must use SuppressibleMsgBox and must not restart closed applications after a failed driver setup.'
 }
-# Only interactive app-only updates may reopen a previously running desktop.
+# Offer one checked launch option on the finish page after interactive success without a restart.
 $run = [regex]::Match($setup, '(?ms)^\[Run\]\n(.*?)(?=^\[|\z)')
-if ((Get-Routine 'function ReopenDesktop(): Boolean;') -notmatch 'Result := DesktopWasRunning and not DriverRestartRequired;' -or
-    $run.Groups[1].Value -notmatch 'Flags: nowait skipifsilent; Check: DriverSetupSucceeded and ReopenDesktop' -or
+if ((Get-Routine 'function CanOpenDesktop(): Boolean;') -notmatch 'Result := not DriverRestartRequired;' -or
+    $run.Groups[1].Value -notmatch '(?m)^Filename: "\{app\}\\desktop\\QueueCache\.Desktop\.exe"; Description: "Open QueueCache"; Flags: postinstall nowait skipifsilent runascurrentuser; Check: DriverSetupSucceeded and CanOpenDesktop$' -or
+    @([regex]::Matches($run.Groups[1].Value, 'QueueCache\.Desktop\.exe')).Count -ne 1 -or
     @($run.Groups[1].Value -split "`n" | Where-Object { $_ -match '^Filename:' -and $_ -notmatch 'Check: DriverSetupSucceeded' }).Count)
 {
-    throw 'Every [Run] entry must have Check: DriverSetupSucceeded, so nothing launches as if driver setup succeeded.'
+    throw 'Only offer Open QueueCache on the interactive finish page after successful setup without a pending restart.'
 }
 
 # The registration backup and logs stay outside the installation and nothing deletes them.

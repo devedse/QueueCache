@@ -7,7 +7,7 @@ using QueueCache.Desktop.Services;
 namespace QueueCache.Desktop.ViewModels;
 
 /// <summary>The navigation destinations.</summary>
-public enum AppPage { Overview, Caches, VirtualDisks, Diagnostics, Settings }
+public enum AppPage { Overview, Caches, VirtualDisks, Diagnostics, Updates, Settings }
 
 /// <summary>Health at a glance, RAM in use, and every item with its one figure that matters.
 /// Items that need attention come first.</summary>
@@ -305,20 +305,26 @@ public sealed partial class SettingsViewModel : ObservableObject
     partial void OnUpdateChoiceChanged(int value) => Save();
     partial void OnKeepRunningInTrayChanged(bool value) => Save();
 
+    internal void SaveDismissedRestores(Dictionary<string, DateTime> dismissed)
+    {
+        Current = Current with { DismissedRestores = new(dismissed, StringComparer.OrdinalIgnoreCase) };
+        Save();
+    }
+
     private void Save()
     {
         if (loading)
             return;
         Current = new(DesktopSettings.UpdateChoices[Math.Clamp(UpdateChoice, 0, DesktopSettings.UpdateChoices.Length - 1)], (AppTheme)Theme, KeepRunningInTray, DriverTiming, CallerPath,
-            Updates.Automatic, Updates.Channel);
+            Updates.Automatic, Updates.Channel, Current.DismissedRestores);
         try
         {
             store.Save(Current);
-            SaveError = null;
+            Updates.SaveError = SaveError = null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            SaveError = "Settings could not be saved. These changes apply only until QueueCache exits.";
+            Updates.SaveError = SaveError = "Settings could not be saved. These changes apply only until QueueCache exits.";
         }
         Changed?.Invoke(this, Current);
     }

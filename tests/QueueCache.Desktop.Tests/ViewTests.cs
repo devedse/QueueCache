@@ -86,6 +86,19 @@ internal static class ViewTests
         Check(Named<ProgressBar>(window, "StartupProgress").IsEffectivelyVisible,
             $"{theme}: real service startup shows progress");
         Save(window, output, $"startup-details-{theme}");
+        volumes.Startup = BrokerStartup.Running;
+        volumes.Profiles[^1] = volumes.Profiles[^1] with { Instance = "another disk" };
+        volumes.Restores.Add(new("C:", c.Volume.VolumeId, QueueCache.Operations.ProfileRestoreState.NotRestored,
+            "Saved identity does not match this volume. Refusing to select another volume.", DateTime.UtcNow));
+        Settle(shell.Monitor.RefreshAsync());
+        Show(window, shell, AppPage.Caches);
+        var dismiss = Named<Button>(window, "DismissRestore");
+        Check(dismiss.IsEffectivelyVisible, $"{theme}: a failed restore offers Dismiss");
+        Save(window, output, $"failed-restore-{theme}");
+        dismiss.Command!.Execute(null);
+        Dispatcher.UIThread.RunJobs();
+        Check(!dismiss.IsEffectivelyVisible && !c.ShowStatus && !Texts(window).Contains("Not restored"),
+            $"{theme}: dismiss clears the warning from the list and selected volume");
         shell.Stop();
         window.Close();
     }
@@ -183,19 +196,26 @@ internal static class ViewTests
 
         Show(window, shell, AppPage.Diagnostics);
         Save(window, output, $"diagnostics-{theme}");
-        Show(window, shell, AppPage.Settings);
-        Check(Named<ComboBox>(window, "UpdateBox").SelectedIndex == Array.IndexOf(DesktopSettings.UpdateChoices, 1d), $"{theme}: Settings shows the update interval");
+        Show(window, shell, AppPage.Updates);
         Settle(shell.Settings.Updates.EnsurePlatformAsync());
         var automatic = Named<ToggleSwitch>(window, "AutomaticUpdates");
-        Check(automatic.IsChecked == false && Named<Button>(window, "CheckUpdates").IsEffectivelyEnabled &&
+        var updateItem = Named<FANavigationView>(window, "Navigation").FooterMenuItems.OfType<FANavigationViewItem>().Single(i => Equals(i.Tag, "Updates"));
+        Check(automatic.IsChecked == true && updateItem.InfoBadge is { IsVisible: false } &&
               Named<RadioButton>(window, "BetaChannel").IsEffectivelyEnabled == shell.Settings.Updates.AllowsLab &&
               Named<RadioButton>(window, "AlphaChannel").IsEffectivelyEnabled == shell.Settings.Updates.AllowsLab,
-            $"{theme}: update channels follow local boot eligibility and manual checks default on");
+            $"{theme}: Updates defaults on and channels follow boot eligibility");
+        Save(window, output, $"updates-{theme}");
         // This fixture never starts the shell or its timers, so changing preferences cannot query GitHub.
-        automatic.IsChecked = true;
-        Dispatcher.UIThread.RunJobs();
-        Check(shell.Settings.Current.AutomaticUpdateChecks, $"{theme}: automatic check switch changes the saved preference");
         automatic.IsChecked = false;
+        Dispatcher.UIThread.RunJobs();
+        Check(!shell.Settings.Current.AutomaticUpdateChecks && Named<Button>(window, "CheckUpdates").IsEffectivelyEnabled,
+            $"{theme}: automatic check switch opts out and leaves manual checks available");
+        shell.Settings.Updates.Available = true;
+        Show(window, shell, AppPage.Settings);
+        Check(updateItem.InfoBadge!.IsEffectivelyVisible, $"{theme}: update badge is visible on the separate navigation item");
+        Save(window, output, $"update-available-{theme}");
+        shell.Settings.Updates.Available = false;
+        Check(Named<ComboBox>(window, "UpdateBox").SelectedIndex == Array.IndexOf(DesktopSettings.UpdateChoices, 1d), $"{theme}: Settings shows the update interval");
         var statusView = window.GetVisualDescendants().OfType<WindowsStatusView>().Single();
         var statusToggle = Named<ToggleSwitch>(window, "WindowsStatusToggle");
         statusToggle.IsChecked = true;

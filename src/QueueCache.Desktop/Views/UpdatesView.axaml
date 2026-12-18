@@ -3,45 +3,52 @@
              xmlns:vm="using:QueueCache.Desktop.ViewModels"
              x:Class="QueueCache.Desktop.Views.UpdatesView"
              x:DataType="vm:UpdatesViewModel">
-  <Border Classes="card">
-    <StackPanel Spacing="8">
-      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-        <StackPanel VerticalAlignment="Center" Spacing="3">
-          <TextBlock Classes="strong" Text="{Binding Installed}" />
-          <TextBlock Text="{Binding Status}" TextWrapping="Wrap" />
-        </StackPanel>
-        <Button Grid.Column="1" Name="CheckUpdates" Content="Check for updates" VerticalAlignment="Center"
-                Command="{Binding CheckCommand}" IsEnabled="{Binding !Busy}" />
-      </Grid>
-      <ProgressBar IsVisible="{Binding Downloading}" Value="{Binding Percent}" Maximum="100" />
-      <WrapPanel IsVisible="{Binding Available}">
-        <Button Content="{Binding InstallLabel}" Classes="accent" IsEnabled="{Binding !Busy}" Command="{Binding InstallCommand}" />
-        <Button Content="Cancel" Margin="8,0,0,0" IsVisible="{Binding Downloading}" Command="{Binding CancelCommand}" />
-      </WrapPanel>
-      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,6,0,0">
-        <StackPanel VerticalAlignment="Center" Spacing="3">
-          <TextBlock Text="Automatic update checks" />
+  <ScrollViewer>
+    <StackPanel Classes="page" Spacing="12">
+      <TextBlock Classes="title" Text="Updates" />
+      <TextBlock Classes="error" Text="{Binding SaveError}" TextWrapping="Wrap"
+                 IsVisible="{Binding SaveError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      <Border Classes="card">
+        <StackPanel Spacing="8">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <StackPanel VerticalAlignment="Center" Spacing="3">
+              <TextBlock Classes="strong" Text="{Binding Installed}" />
+              <TextBlock Text="{Binding Status}" TextWrapping="Wrap" />
+            </StackPanel>
+            <Button Grid.Column="1" Name="CheckUpdates" Content="Check for updates" VerticalAlignment="Center"
+                    Command="{Binding CheckCommand}" IsEnabled="{Binding !Busy}" />
+          </Grid>
+          <ProgressBar IsVisible="{Binding Downloading}" Value="{Binding Percent}" Maximum="100" />
+          <WrapPanel IsVisible="{Binding Available}">
+            <Button Content="{Binding InstallLabel}" Classes="accent" IsEnabled="{Binding !Busy}" Command="{Binding InstallCommand}" />
+            <Button Content="Cancel" Margin="8,0,0,0" IsVisible="{Binding Downloading}" Command="{Binding CancelCommand}" />
+          </WrapPanel>
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" Margin="0,6,0,0">
+            <StackPanel VerticalAlignment="Center" Spacing="3">
+              <TextBlock Text="Automatic update checks" />
+              <TextBlock Classes="caption secondary" TextWrapping="Wrap"
+                         Text="Check when QueueCache starts and every hour while it runs. You choose when to download and install." />
+            </StackPanel>
+            <ToggleSwitch Grid.Column="1" Name="AutomaticUpdates" IsChecked="{Binding Automatic}"
+                          AutomationProperties.Name="Automatic update checks" VerticalAlignment="Center" />
+          </Grid>
+          <TextBlock Classes="strong" Text="Update channel" Margin="0,6,0,0" />
+          <WrapPanel IsEnabled="{Binding !Busy}">
+            <RadioButton GroupName="Channel" Margin="0,0,20,0" Content="Stable (Microsoft-signed)"
+                         IsChecked="{Binding Stable, Mode=TwoWay}" />
+            <RadioButton GroupName="Channel" Name="BetaChannel" Margin="0,0,20,0" Content="Beta"
+                         IsChecked="{Binding Beta, Mode=TwoWay}" IsEnabled="{Binding AllowsLab}" />
+            <RadioButton GroupName="Channel" Name="AlphaChannel" Content="Alpha"
+                         IsChecked="{Binding Alpha, Mode=TwoWay}" IsEnabled="{Binding AllowsLab}" />
+          </WrapPanel>
           <TextBlock Classes="caption secondary" TextWrapping="Wrap"
-                     Text="Check when QueueCache starts and every hour while it runs. You choose when to download and install." />
+                     Text="Beta includes test builds from master. Alpha also includes development branches. Both use test-signed drivers for lab machines only and require test signing on and Secure Boot off." />
+          <WrapPanel IsHitTestVisible="False">
+            <CheckBox Margin="0,0,20,0" IsChecked="{Binding TestReady, Mode=OneWay}" Content="{Binding TestSigning}" Focusable="False" />
+            <CheckBox IsChecked="{Binding BootReady, Mode=OneWay}" Content="{Binding SecureBoot}" Focusable="False" />
+          </WrapPanel>
         </StackPanel>
-        <ToggleSwitch Grid.Column="1" Name="AutomaticUpdates" IsChecked="{Binding Automatic}"
-                      AutomationProperties.Name="Automatic update checks" VerticalAlignment="Center" />
-      </Grid>
-      <TextBlock Classes="strong" Text="Update channel" Margin="0,6,0,0" />
-      <WrapPanel IsEnabled="{Binding !Busy}">
-        <RadioButton GroupName="Channel" Margin="0,0,20,0" Content="Stable (Microsoft-signed)"
-                     IsChecked="{Binding Stable, Mode=TwoWay}" />
-        <RadioButton GroupName="Channel" Name="BetaChannel" Margin="0,0,20,0" Content="Beta"
-                     IsChecked="{Binding Beta, Mode=TwoWay}" IsEnabled="{Binding AllowsLab}" />
-        <RadioButton GroupName="Channel" Name="AlphaChannel" Content="Alpha"
-                     IsChecked="{Binding Alpha, Mode=TwoWay}" IsEnabled="{Binding AllowsLab}" />
-      </WrapPanel>
-      <TextBlock Classes="caption secondary" TextWrapping="Wrap"
-                 Text="Beta includes test builds from master. Alpha also includes development branches. Both use test-signed drivers for lab machines only and require test signing on and Secure Boot off." />
-      <WrapPanel IsHitTestVisible="False">
-        <CheckBox Margin="0,0,20,0" IsChecked="{Binding TestReady, Mode=OneWay}" Content="{Binding TestSigning}" Focusable="False" />
-        <CheckBox IsChecked="{Binding BootReady, Mode=OneWay}" Content="{Binding SecureBoot}" Focusable="False" />
-      </WrapPanel>
+      </Border>
     </StackPanel>
-  </Border>
+  </ScrollViewer>
 </UserControl>

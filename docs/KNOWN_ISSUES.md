@@ -84,6 +84,7 @@ the record even when a later run passed.
 | Strict stopped all writing for 100 s or more after a burst of random writes: every flush (NTFS sends them on its own) waited for the whole backlog ([#16](https://github.com/devedse/QueueCache/issues/16)) | ✅ | 0.4.825.1 (backlog limited to about 2 s of write-out; 0.4.810.1 sent write-through writes direct) |
 | Files read through Windows' file cache (Explorer copies, most programs) and mapped files never entered the read cache ([#19](https://github.com/devedse/QueueCache/issues/19)) | ✅ | 0.4.810.1 (page-ins of file data are kept from a driver-owned copy of the disk data; a 1 GiB re-read after Windows' standby memory is purged: 275 → 2,254 MiB/s) |
 | Detaching a virtual disk (VHD/VHDX) lost a Fast cache's pending writes: Windows removes the volume without asking first ([#21](https://github.com/devedse/QueueCache/issues/21)) | ✅ | 0.4.803.1 (written out when the file system releases the volume; `volumes/volume-detach`, plan 172) |
+| A failed startup restore warning could reappear after adding and removing a cache | ✅ | Cache changes clear the stale desktop result immediately. **Dismiss** acknowledges one failed attempt per user. Headless checks cover relaunch, later failures and active RAM retries. The live VM upgrade still needs checking. |
 | A saved cache, or a RAM disk that starts with Windows, stayed off after a restart when RAM was briefly short ([#12](https://github.com/devedse/QueueCache/issues/12)) | ✅ | 0.4.803.1 (retried every 15 s for 10 minutes; the app and `qcache volume list` show a cache waiting for RAM or not restored) |
 | A large image in RAM on a slow disk was not saved at shutdown: the service stopped trying after 110 s, without telling anyone ([#22](https://github.com/devedse/QueueCache/issues/22)) | ✅ | 0.4.803.1 (no time limit while the save makes progress; the app shows the expected time before and the outcome after the restart); 0.4.825.1: Windows waits at most 1 hour |
 | Detailed Windows shutdown messages required a manual policy edit; VHDX creation did not recommend them ([#22](https://github.com/devedse/QueueCache/issues/22)) | ✅ | Settings and VHDX creation expose the actual Windows policy, refresh external edits, report suppression/errors and explain the limits. Dynamic percentages were investigated but are not a supported feature; faster saves moved to #28 |
@@ -1168,7 +1169,7 @@ the restart decision independently of the flag suppressing the actual restart.
 On the last run, both loaded paths and hashes were unchanged. The managed service
 returned to Running, registration passed, and the count of boot registration backups
 stayed the same. Both volume caches were disabled and there were no managed disks.
-Interactive desktop reopening, an active Fast system cache and a Stable-to-Stable
+The **Open QueueCache** finish-page checkbox, an active Fast system cache and a Stable-to-Stable
 upgrade with different application versions still need Windows checks.
 
 Found by review (stabilization R8). Up to 0.4.932.1, Setup ran driver setup at
@@ -2025,11 +2026,12 @@ with no way to stay on regular releases. Only the first page was read, so a run 
 builds could hide every regular release. It installed whatever was highest, even the
 version already installed.
 
-**Current behavior.** Settings defaults to Stable and checks only GitHub's latest
+**Current behavior.** The Updates page defaults to Stable and checks only GitHub's latest
 release for the production record. Beta includes Stable and master test builds.
 Alpha also includes branch builds. Both test channels require Windows test signing
 on and Secure Boot off. Both search the paged list and prefer Stable on a version
-tie. Automatic checks at startup and hourly are opt-in. Downloads and installation
+tie. Automatic checks at startup and hourly default to on and respect saved opt-outs.
+Downloads and installation
 always require user action. The script updaters and their unattended checks have
 been retired. See [updater behavior](DEVELOPMENT.md#updates).
 

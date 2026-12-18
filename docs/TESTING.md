@@ -107,7 +107,9 @@ in section 2. Expect script exit 3010. Reinstall before restarting and check it 
 requests a restart. After the planned restart verify both loaded hashes. Reinstall
 that same build and check script exit 0, no restart request in the Inno log, unchanged
 loaded paths, hashes and class registration, and the managed service back in Running.
-For an interactive upgrade, check the desktop only reopens if running beforehand.
+For an interactive upgrade without a restart, check **Open QueueCache** starts
+checked on the Finish page. Verify it launches the app once when checked and leaves
+it closed when cleared. Verify no launch after failure, a pending restart or silent setup.
 Repeat with two Stable builds sharing signed drivers on a client with test signing off.
 The memory fixture covers changed hashes, paths, variants, INF or catalog, incomplete
 observations, pending restarts, registration changes and service startup failure.
@@ -116,7 +118,11 @@ For update channels (R14), run the desktop tests above. They simulate GitHub,
 the boot flags and the installer launch. Check zero automatic requests when off,
 one Stable request per check, enabled startup and hourly checks, cancellation,
 channel eligibility, pagination, version ties, URL, size and digest failures.
-The rendered Settings page must keep manual checks available with automatic checks off.
+The Updates page must default to automatic checks on, preserve a saved opt-out,
+allow manual checks while off and show a green navigation badge only for an available
+update. For startup restore warnings, dismiss one failure and reopen the app. A new
+failure must be visible. Adding and removing a replacement cache must leave no stale
+warning, and a pending RAM retry must remain visible.
 
 On Windows, upgrade from a build with the old updater scripts. Check the setup
 folder and public desktop for cleanup and confirm the QueueCache shortcut remains.

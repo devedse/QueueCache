@@ -71,12 +71,12 @@ public sealed class App : Application
         open.Click += (_, _) => ShowWindow();
         var flush = new NativeMenuItem("Write all pending data to disk") { Command = shell!.FlushAllCommand };
         var save = new NativeMenuItem("Save all unsaved disks") { Command = shell.SaveAllCommand };
-        var updates = new NativeMenuItem("Check for updates…");
-        updates.Click += (_, _) => { shell.Page = AppPage.Settings; ShowWindow(); };
+        var updates = new NativeMenuItem("Updates");
+        updates.Click += (_, _) => { shell.Page = AppPage.Updates; ShowWindow(); };
         shell.Settings.Updates.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(UpdatesViewModel.Available))
-                updates.Header = shell.Settings.Updates.Available ? "Update available…" : "Check for updates…";
+                updates.Header = shell.Settings.Updates.Available ? "Update available…" : "Updates";
         };
         var exit = new NativeMenuItem("Exit QueueCache");
         exit.Click += (_, _) => window?.Exit();

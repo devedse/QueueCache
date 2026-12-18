@@ -22,6 +22,10 @@ public sealed partial class ShellViewModel : ObservableObject
             HasRunningOperation ? "Wait for the current operation to finish before installing." :
             Monitor.VirtualDisks.Any(d => d.IsRunning || d.StateUnavailable)
                 ? "Stop all virtual disks and refresh their status before installing." : null);
+        if (Settings.Current.DismissedRestores is { } dismissed)
+            foreach (var entry in dismissed)
+                Monitor.DismissedRestores[entry.Key] = entry.Value;
+        Monitor.RestoreDismissed += Settings.SaveDismissedRestores;
         Overview = new OverviewViewModel(this);
         Caches = new CachesViewModel(Monitor);
         Caches.SetActive(false);
@@ -60,13 +64,14 @@ public sealed partial class ShellViewModel : ObservableObject
     partial void OnPageChanged(AppPage value)
     {
         Caches.SetActive(windowVisible && value == AppPage.Caches);
-        if (value == AppPage.Settings)
+        if (value == AppPage.Updates)
             _ = Settings.Updates.EnsurePlatformAsync();
         CurrentPage = value switch
         {
             AppPage.Caches => Caches,
             AppPage.VirtualDisks => VirtualDisks,
             AppPage.Diagnostics => Diagnostics,
+            AppPage.Updates => Settings.Updates,
             AppPage.Settings => Settings,
             _ => Overview
         };

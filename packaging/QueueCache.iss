@@ -36,7 +36,7 @@ SolidCompression=yes
 LicenseFile=..\LICENSE
 UninstallDisplayIcon={app}\desktop\QueueCache.Desktop.exe
 SetupIconFile=..\assets\branding\queuecache.ico
-; Only reopen our desktop after a verified application-only update.
+; Only the finish-page checkbox may launch the desktop.
 RestartApplications=no
 
 [Files]
@@ -52,7 +52,7 @@ Name: "{group}\QueueCache"; Filename: "{app}\desktop\QueueCache.Desktop.exe"
 Name: "{commondesktop}\QueueCache"; Filename: "{app}\desktop\QueueCache.Desktop.exe"; Check: DesktopShortcutMissing
 
 [Run]
-Filename: "{app}\desktop\QueueCache.Desktop.exe"; Flags: nowait skipifsilent; Check: DriverSetupSucceeded and ReopenDesktop
+Filename: "{app}\desktop\QueueCache.Desktop.exe"; Description: "Open QueueCache"; Flags: postinstall nowait skipifsilent runascurrentuser; Check: DriverSetupSucceeded and CanOpenDesktop
 
 [UninstallDelete]
 Type: files; Name: "{app}\desktop\QueueCache-update.exe"
@@ -101,7 +101,7 @@ var
   // The outcome of driver setup as Setup's exit code, 0 once it succeeded. It starts as unknown, so
   // a run that never reached driver setup offers no restart and reports failure.
   DriverSetupExitCode: Integer;
-  DriverRestartRequired, DesktopWasRunning: Boolean;
+  DriverRestartRequired: Boolean;
   // Why driver setup failed, for its message box and the last wizard page.
   DriverSetupFailure: String;
 
@@ -140,7 +140,6 @@ end;
 function InitializeSetup(): Boolean;
 var Refusal: String;
 begin
-  DesktopWasRunning := CheckForMutexes('Local\QueueCache.Desktop');
   DriverSetupExitCode := DriverSetupUnknownExitCode;
   DriverSetupFailure := 'Driver setup did not run. Check the driver registration before restarting. Run setup again before enabling caching.';
   // Before anything is copied; returning False exits Setup with code 1.
@@ -273,9 +272,9 @@ begin
   Result := DriverSetupSucceeded() and DriverRestartRequired;
 end;
 
-function ReopenDesktop(): Boolean;
+function CanOpenDesktop(): Boolean;
 begin
-  Result := DesktopWasRunning and not DriverRestartRequired;
+  Result := not DriverRestartRequired;
 end;
 
 // Called only when Setup would exit 0; returning 0 keeps that.

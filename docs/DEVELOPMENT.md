@@ -370,7 +370,9 @@ If the initial comparison fails or is inconclusive, setup follows the full drive
 On a match, it leaves boot registration and the provider untouched, refreshes the service
 and sign-in task, flushes the controller volume, checks the controller and driver state
 again and waits for the broker to report Running. A failure during this sequence stops setup
-before activation (101). Interactive setup reopens the desktop if it was running in this session.
+before activation (101). Successful interactive setup offers **Open QueueCache** on
+the Finish page when no restart is due. The checkbox starts checked. Silent installs
+skip it, and setup never launches the app after failure or while a restart is pending.
 
 Before driver changes, setup saves the Volume class filter list and seven service values in a v3 backup.
 New backups distinguish an empty list from an absent value. Older v3 backups with
@@ -414,8 +416,10 @@ on master ([production packages](#production-packages-and-the-publisher-handoff)
 
 The desktop app owns updates. The per-user desktop settings store saves the channel
 and **Automatic update checks**. Both the sign-in and windowed startup paths call
-`UpdatesViewModel.StartAsync`. With checks off (default), neither startup nor the
-hourly timer contacts GitHub. Opening Settings reads only the local boot state.
+`UpdatesViewModel.StartAsync`. Checks default to on for new users and desktop settings
+that predate this preference. An explicit off setting suppresses startup and hourly
+requests. Opening **Updates** reads the local boot state without initiating a request.
+A green dot beside **Updates** and the tray menu show when an update is available.
 Enabling checks starts a check immediately and schedules hourly checks while running,
 including in the tray. Disabling them stops the timer and cancels an active automatic
 check. Manual checks remain available. Concurrent checks are skipped.
@@ -653,7 +657,7 @@ file pickers, closing dialogs, navigation selection, layout breakpoints.
 Pages: **Overview** (health, RAM used, every item with its one figure that
 matters, attention first), **Caches** (volumes grouped by physical disk, the
 selected volume in detail), **Virtual disks**, and in the navigation footer
-**Diagnostics** and **Settings** (theme, update interval, keep running in the
+**Diagnostics**, **Updates** and **Settings** (theme, update interval, keep running in the
 notification area, and an **Advanced** section with developer settings). Setup registers the `QueueCache-SignIn` scheduled task, which
 starts QueueCache elevated and without its window (`--tray`) when an
 administrator signs in; Windows' Run key would silently skip an app that needs
@@ -664,6 +668,12 @@ Closing the window keeps QueueCache in the notification area
 one per Windows session. Windows fit the screen's working area, so title bars
 and dialog buttons stay reachable on small screens. Desktop settings are stored in
 `%LOCALAPPDATA%\QueueCache\desktop.json`; they never affect caches or disks.
+
+**Dismiss** on a failed startup restore records the volume ID and the failed attempt's
+UTC timestamp in the user's desktop settings. This leaves the machine's saved profile,
+identity checks and broker diagnostics untouched. A later failed attempt appears again.
+An active RAM retry has no dismissal action. Successful cache changes immediately
+invalidate the desktop's cached startup result for that volume.
 
 Settings → **Windows shutdown** and VHDX creation share the detailed Windows
 status-message control. It reads and writes the machine's `VerboseStatus` policy,

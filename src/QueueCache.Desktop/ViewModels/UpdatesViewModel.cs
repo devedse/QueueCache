@@ -34,8 +34,9 @@ public sealed partial class UpdatesViewModel : ObservableObject
 
     public string Installed => $"Installed version {running}";
     public string InstallLabel => $"Download and install {candidate?.Version}";
-    public string SettingsLabel => Available ? "Settings · Update available" : "Settings";
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(SettingsLabel), nameof(InstallLabel))] private bool available;
+    public string NavigationLabel => Available ? "Updates, update available" : "Updates";
+    [ObservableProperty] private string? saveError;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(NavigationLabel), nameof(InstallLabel))] private bool available;
     [ObservableProperty] private bool busy;
     [ObservableProperty] private bool downloading;
     [ObservableProperty] private int percent;

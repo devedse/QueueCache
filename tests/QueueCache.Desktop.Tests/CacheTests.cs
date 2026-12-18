@@ -66,7 +66,7 @@ internal static class CacheTests
         var monitor = new DashboardMonitor(volumes, new DiskFixture(), new FakeDialogs(), availableRam: () => 8UL << 30, usedLetters: () => new HashSet<char>());
         Settle(monitor.RefreshAsync());
         var c = monitor.Volumes.Single(v => v.Volume.Volume == "C:");
-        Check(c.StatusText == "Waiting for RAM" && c.ShowStatus && c.Description.Contains($"until {until.ToLocalTime():HH:mm}"),
+        Check(!c.CanDismissRestore && c.StatusText == "Waiting for RAM" && c.ShowStatus && c.Description.Contains($"until {until.ToLocalTime():HH:mm}"),
             "a saved cache that waits for free RAM at startup says until when it retries");
         volumes.Restores[0] = volumes.Restores[0] with { State = ProfileRestoreState.NotRestored, Detail = "RAM stayed short for 10 minutes after startup.", RetryUntilUtc = null };
         Settle(monitor.RefreshAsync());
@@ -74,6 +74,38 @@ internal static class CacheTests
             "a saved cache that startup gave up on says why");
         var q = monitor.Volumes.Single(v => v.Volume.Volume == "Q:");
         Check(q.StatusText != "Not restored" && q.HasCache, "a volume whose cache is running shows its cache, not an old restore result");
+        var store = new MemorySettingsStore();
+        var dialogs = new FakeDialogs { EditCache = editor => editor.Result() };
+        ShellViewModel Open() => new(volumes, new DiskFixture(), dialogs, store, () => 8UL << 30, () => new HashSet<char>());
+        var shell = Open();
+        Settle(shell.Monitor.RefreshAsync());
+        var failed = shell.Monitor.Volumes.Single(v => v.Volume.Volume == "C:");
+        Settle(failed.DismissRestoreCommand.ExecuteAsync(null));
+        Check(!failed.CanDismissRestore && !failed.ShowStatus && volumes.Restores.Count == 2 && volumes.Removes == 0,
+            "dismissal clears the warning without deleting diagnostic records or removing a cache");
+        shell.Stop();
+        shell = Open();
+        Settle(shell.Monitor.RefreshAsync());
+        failed = shell.Monitor.Volumes.Single(v => v.Volume.Volume == "C:");
+        Check(!failed.CanDismissRestore && !failed.ShowStatus, "an acknowledged restore failure stays dismissed after reopening");
+        volumes.Restores[0] = volumes.Restores[0] with { UpdatedUtc = DateTime.UtcNow.AddMinutes(2) };
+        Settle(shell.Monitor.RefreshAsync());
+        Check(failed.CanDismissRestore, "a new failure on the same volume appears again");
+        volumes.ChangeFailure = new IOException("Could not save");
+        Settle(failed.EditCacheCommand.ExecuteAsync(null));
+        Check(failed.CanDismissRestore, "a failed cache change leaves the restore message available");
+        volumes.ChangeFailure = null;
+        volumes.PendingSystem = new();
+        volumes.PendingSystem.SetResult(volumes.State);
+        Settle(failed.EditCacheCommand.ExecuteAsync(null));
+        Check(failed.HasCache && volumes.Saves == 1, "the replacement cache was added");
+        volumes.PendingSystem = null;
+        Settle(failed.RemoveCommand.ExecuteAsync(null));
+        Check(!failed.HasCache && !failed.ShowStatus && failed.Description.StartsWith("Ready for a cache") && volumes.Removes == 1,
+            "removing the replacement cache cannot resurrect a cached restore failure");
+        Settle(shell.Monitor.RefreshAsync());
+        Check(!failed.CanDismissRestore, "a late copy of the old startup result stays hidden");
+        shell.Stop();
         volumes.Restores.Clear();
         Settle(monitor.RefreshAsync());
         Check(c.StatusText != "Not restored" && c.StatusText != "Waiting for RAM", "without a restore result the volume is an ordinary uncached volume");

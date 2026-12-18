@@ -57,11 +57,11 @@ internal static class UpdateTests
             var store = new DesktopSettingsStore(settingsPath);
             File.WriteAllText(settingsPath, """{"Theme":2,"UpdateSeconds":2}""");
             var settings = new SettingsViewModel(store);
-            Check(settings.Updates.Stable && !settings.Updates.Automatic && settings.Current.Theme == AppTheme.Dark,
-                "old settings default to Stable with automatic checks off");
-            settings.Updates.Automatic = true;
+            Check(settings.Updates.Stable && settings.Updates.Automatic && settings.Current.Theme == AppTheme.Dark,
+                "old settings default to Stable with automatic checks on");
+            settings.Updates.Automatic = false;
             settings.Theme = 1;
-            Check(store.Load() is { AutomaticUpdateChecks: true, Theme: AppTheme.Light }, "update preference survives unrelated changes");
+            Check(store.Load() is { AutomaticUpdateChecks: false, Theme: AppTheme.Light }, "an explicit opt-out survives unrelated changes and reload");
             store.Save(new(Channel: UpdateChannel.Alpha));
             Check(store.Load().Channel == UpdateChannel.Alpha, "channel survives a settings round trip");
             Schedule();
@@ -76,11 +76,11 @@ internal static class UpdateTests
         using var client = new HttpClient(fake);
         var github = new GitHubUpdates(client);
         var saves = 0;
-        var vm = new UpdatesViewModel(new(), () => saves++, () => "Busy", github, () => new(true, false));
+        var vm = new UpdatesViewModel(new(AutomaticUpdateChecks: false), () => saves++, () => "Busy", github, () => new(true, false));
         Settle(vm.StartAsync());
         Settle(vm.EnsurePlatformAsync());
         Settle(vm.AutomaticCheckAsync());
-        Check(fake.Calls.Count == 0, "disabled means no startup, Settings or hourly network traffic");
+        Check(fake.Calls.Count == 0, "disabled means no startup, Updates page or hourly network traffic");
         Settle(vm.CheckCommand.ExecuteAsync(null));
         Check(fake.Calls.SequenceEqual([Latest]) && vm.Available && !vm.Busy, "manual Stable check makes one request with automatic checks off");
         Settle(vm.InstallCommand.ExecuteAsync(null));
@@ -90,7 +90,7 @@ internal static class UpdateTests
         vm.Stop();
 
         fake.Calls.Clear();
-        var auto = new UpdatesViewModel(new(AutomaticUpdateChecks: true, Channel: UpdateChannel.Beta),
+        var auto = new UpdatesViewModel(new(Channel: UpdateChannel.Beta),
             () => { }, () => null, github, () => new(true, null));
         Settle(auto.StartAsync());
         auto.Beta = true;

@@ -45,6 +45,8 @@ public sealed partial class VolumeViewModel : ObservableObject
     [ObservableProperty] private Health health = Health.Unknown;
     [ObservableProperty] private string statusText = "Connecting";
     [ObservableProperty] private string description = "";
+    [ObservableProperty] private bool canDismissRestore;
+    private ProfileRestoreStatus? displayedFailure;
     [ObservableProperty] private string? warning;
     [ObservableProperty] private string? problem;
     [ObservableProperty] private bool hasCache;
@@ -144,8 +146,14 @@ public sealed partial class VolumeViewModel : ObservableObject
     [RelayCommand] private Task Flush() => monitor.RunAsync(this, "Flushing", () => monitor.Caches.FlushAsync(Volume), "All pending writes are on the disk.");
     [RelayCommand] private Task ClearReadCache() => monitor.RunAsync(this, "Clearing the read cache", () => monitor.Caches.DropCleanAsync(Volume),
         "Read cache cleared. Writes that are not yet on disk were kept.");
-    [RelayCommand] private Task Remove() => monitor.RunAsync(this, "Writing pending data to disk and removing the cache", () => monitor.Caches.RemoveAsync(Volume),
-        "Cache removed. Its RAM is free again.");
+    [RelayCommand] private Task Remove() => monitor.RunAsync(this, "Writing pending data to disk and removing the cache", async () =>
+    {
+        await monitor.Caches.RemoveAsync(Volume);
+        monitor.ProfileChanged(Volume.VolumeId);
+        return "Cache removed. Its RAM is free again.";
+    });
+    [RelayCommand] private Task DismissRestore() => CanDismissRestore && displayedFailure is { } failure
+        ? monitor.DismissRestoreAsync(this, failure) : Task.CompletedTask;
     [RelayCommand] private Task Retry() => monitor.RunAsync(this, "Retrying disk writes", () => monitor.Caches.RetryAsync(Volume));
     [RelayCommand] private void DismissNotice() => NoticeText = null;
 
@@ -192,6 +200,7 @@ public sealed partial class VolumeViewModel : ObservableObject
             ? monitor.SavedProfile(Volume)?.Configuration : null;
         StartupPending = saved is not null && monitor.Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
         StartingCache = StartupPending && monitor.Startup == BrokerStartup.Starting;
+        displayedFailure = null;
         if (StartupPending)
         {
             Health = Health.Waiting;
@@ -209,6 +218,8 @@ public sealed partial class VolumeViewModel : ObservableObject
             monitor.RestoreStatus(Volume.VolumeId) is { State: not ProfileRestoreState.Restored } restore)
         {
             var waiting = restore.State == ProfileRestoreState.WaitingForMemory;
+            if (restore.State == ProfileRestoreState.NotRestored)
+                displayedFailure = restore;
             (Health, StatusText) = (Health.Attention, waiting ? "Waiting for RAM" : "Not restored");
             Description = waiting
                 ? $"Its saved cache is waiting for free RAM. QueueCache tries again until {restore.RetryUntilUtc?.ToLocalTime():HH:mm}."
@@ -306,6 +317,7 @@ public sealed partial class VolumeViewModel : ObservableObject
         var state = State;
         var live = state is not null && !IsStale;
         var exists = live && state!.BudgetBytes > 0;
+        CanDismissRestore = live && !IsBusy && displayedFailure is not null;
         EditText = exists ? "Cache settings" : "Add cache";
         PauseText = state?.Enabled == true ? "Pause" : "Resume";
         ShowAddCache = !HasCache && !StartupPending;

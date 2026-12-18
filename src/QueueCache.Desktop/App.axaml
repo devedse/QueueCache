@@ -27,6 +27,7 @@
     <DataTemplate DataType="vm:CachesViewModel"><views:CachesView /></DataTemplate>
     <DataTemplate DataType="vm:VirtualDisksViewModel"><views:VirtualDisksView /></DataTemplate>
     <DataTemplate DataType="vm:DiagnosticsViewModel"><views:DiagnosticsView /></DataTemplate>
+    <DataTemplate DataType="vm:UpdatesViewModel"><views:UpdatesView /></DataTemplate>
     <DataTemplate DataType="vm:SettingsViewModel"><views:SettingsView /></DataTemplate>
   </Application.DataTemplates>
 </Application>

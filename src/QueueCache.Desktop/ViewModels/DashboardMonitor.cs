@@ -209,7 +209,35 @@ public sealed partial class DashboardMonitor : ObservableObject
     }
 
     /// <summary>This startup's restore result for a saved profile, read with the volume inventory.</summary>
-    internal ProfileRestoreStatus? RestoreStatus(string volumeId) => restores.GetValueOrDefault(volumeId);
+    internal ProfileRestoreStatus? RestoreStatus(string volumeId)
+    {
+        var result = restores.GetValueOrDefault(volumeId);
+        return result is { State: ProfileRestoreState.NotRestored } &&
+            DismissedRestores.TryGetValue(volumeId, out var seen) && seen == result.UpdatedUtc ? null : result;
+    }
+
+    // Only acknowledge the exact failed attempt this user saw. The broker owns the profile and diagnostics.
+    internal Dictionary<string, DateTime> DismissedRestores { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal event Action<Dictionary<string, DateTime>>? RestoreDismissed;
+
+    internal async Task DismissRestoreAsync(VolumeViewModel volume, ProfileRestoreStatus failure)
+    {
+        if (!Owns(volume) || failure.State != ProfileRestoreState.NotRestored || RestoreStatus(volume.Volume.VolumeId) != failure)
+            return;
+        DismissedRestores[failure.VolumeId] = failure.UpdatedUtc;
+        RestoreDismissed?.Invoke(DismissedRestores);
+        await SampleVolumeAsync(volume);
+    }
+
+    // Save and Remove clear the corresponding restore record on disk. Invalidate our copy before
+    // sampling the new state, without waiting for the two-minute inventory refresh.
+    internal void ProfileChanged(string volumeId)
+    {
+        if (restores.Remove(volumeId, out var previous) && previous.State == ProfileRestoreState.NotRestored)
+            DismissedRestores[volumeId] = previous.UpdatedUtc;
+        profiles.Remove(volumeId);
+        NextInventory = DateTimeOffset.MinValue;
+    }
 
     /// <summary>Still shown somewhere: a late sample for a replaced volume is dropped.</summary>
     internal bool Owns(VolumeViewModel volume) => Volumes.Contains(volume) || diskVolumes.Contains(volume);
@@ -518,6 +546,7 @@ public sealed partial class DashboardMonitor : ObservableObject
         if (adding && (volume.StartupPending || volume.HasCache))
             throw new IOException("The cache changed while this window was open. Review its current settings before making changes.");
         await Caches.SaveAsync(volume.Volume, result.Configuration, result.Persistent, progress, addOnly: adding);
+        ProfileChanged(volume.Volume.VolumeId);
         return current.BudgetBytes == 0 ? "Cache added." : "Cache settings saved.";
     });
 

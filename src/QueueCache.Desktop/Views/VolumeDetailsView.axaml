@@ -80,8 +80,13 @@
                     Severity="{Binding NoticeSeverity, Converter={x:Static fmt:Converters.Severity}}" />
       <ProgressBar Name="StartupProgress" IsIndeterminate="{Binding StartingCache}" IsVisible="{Binding StartingCache}"
                    AutomationProperties.Name="Restoring saved cache settings" />
-      <TextBlock Name="DescriptionText" Classes="secondary" Text="{Binding Description}" TextWrapping="Wrap"
-                 IsVisible="{Binding Description, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12"
+            IsVisible="{Binding Description, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+        <TextBlock Name="DescriptionText" Classes="secondary" Text="{Binding Description}" TextWrapping="Wrap" VerticalAlignment="Center" />
+        <Button Grid.Column="1" Name="DismissRestore" Content="Dismiss" VerticalAlignment="Center"
+                Command="{Binding DismissRestoreCommand}" IsVisible="{Binding CanDismissRestore}"
+                AutomationProperties.Name="Dismiss this startup restore warning" />
+      </Grid>
 
       <views:CacheContentsView IsVisible="{Binding HasCache}" />
 

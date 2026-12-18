@@ -121,8 +121,8 @@ On these builds, Windows may ask you to confirm installation of the RAM disk dri
 
 1. Download the installer from the [latest Stable release](https://github.com/devedse/QueueCache/releases/latest)
    and run it.
-2. Restart Windows when prompted.
-3. QueueCache starts in the notification area. Open it, then:
+2. Restart Windows when prompted. If no restart is needed, leave **Open QueueCache** checked to open the app when you finish.
+3. Open QueueCache from the notification area if needed, then:
    - **Caches** → choose a drive → **Add cache**, or
    - **Virtual disks** → **New disk**.
 
@@ -133,14 +133,15 @@ On these builds, Windows may ask you to confirm installation of the RAM disk dri
 
 ### Updates
 
-Open **Settings → Updates** and choose **Check for updates**. **Automatic update
-checks** is off by default. Turn it on to check at app startup, including when
-QueueCache starts in the notification area, and hourly while running. Leave it off
-to check only when you click the button. Updates appear in Settings and the tray menu.
+Open **Updates** to choose a channel or **Check for updates**. A green dot next to
+**Updates** and a notice in the tray menu tell you when an update is available.
+**Automatic update checks** is on by default. QueueCache checks at startup, including
+when it starts in the notification area, and hourly while running. Turn it off to
+check only when you click the button. QueueCache remembers your choice.
 
 **Stable** uses Microsoft-signed drivers and is the default. **Beta** adds test
 builds from master. **Alpha** also includes development branches. These test builds
-are for lab machines only. Settings shows the current boot state and enables both
+are for lab machines only. The Updates page shows the current boot state and enables both
 test channels only with test signing on and Secure Boot off.
 
 Stop any running virtual disks, select **Download and install**, then follow setup.
