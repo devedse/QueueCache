@@ -303,7 +303,9 @@ public static class WindowsManagedBrokerService
     {
         WindowsProviderInstallation.RequireNoLiveDisks();
         if (Directory.Exists(ManagedDiskHostProtection.CatalogDirectory))
-            foreach (var record in new ManagedDiskStore(ManagedDiskHostProtection.CatalogDirectory).List())
+            // A damaged record cannot start its disk, and RequireNoLiveDisks asks the provider itself. Its files stay.
+            foreach (var record in new ManagedDiskStore(ManagedDiskHostProtection.CatalogDirectory).List((file, ex) =>
+                Log($"Update check: virtual disk record {file} is damaged and was skipped; its files are kept: {ex.Message}")))
                 if (record.Runtime is not null && record.Runtime.State != ManagedDiskState.Stopped)
                     throw new IOException($"Managed resource {record.ResourceId} is {record.Runtime.State}. Stop or reconcile every managed resource before updating/uninstalling; images and RAM are retained.");
         await StopAsync(token);

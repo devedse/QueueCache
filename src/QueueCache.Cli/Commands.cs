@@ -20,7 +20,7 @@ internal static class Commands
         {
             var problems = DriverRegistration.Inspect().Problems();
             Console.WriteLine(problems.Count == 0 ? "Filter registration: every volume (topmost volume filter)." : "Filter registration: " + string.Join(" ", problems));
-            var saved = SavedConfigurations.List();
+            var saved = SavedConfigurations.List(ReportDamaged);
             var restores = SavedConfigurations.ReadRestoreStatus();
             foreach (var item in await VolumeCatalog.ListAsync(token))
                 Console.WriteLine($"{item.Display} | {VolumeStatus(item, saved, restores)}");
@@ -144,14 +144,16 @@ internal static class Commands
             policy.Subcommands.Add(command);
         }
         var profiles = new Command("profiles", "Show saved machine configurations without applying them.");
-        profiles.SetAction(_ => { Console.WriteLine(JsonSerializer.Serialize(SavedConfigurations.List(), JsonOptions)); return 0; });
+        profiles.SetAction(_ => { Console.WriteLine(JsonSerializer.Serialize(SavedConfigurations.List(ReportDamaged), JsonOptions)); return 0; });
         policy.Subcommands.Add(profiles);
         var restore = new Command("restore", "Apply saved profiles only when the volume (GUID), its disk's PnP identity and its size still match. Used by the installer startup task.");
         restore.SetAction(async (_, token) =>
         {
-            var results = await SavedConfigurations.RestoreAsync(new ConsoleProgress(), token);
+            var damaged = false;
+            var results = await SavedConfigurations.RestoreAsync(new ConsoleProgress(), token,
+                unreadable: (name, ex) => { damaged = true; ReportDamaged(name, ex); });
             Console.WriteLine(JsonSerializer.Serialize(results, JsonOptions));
-            return results.All(r => r.Applied) ? 0 : 1;
+            return !damaged && results.All(r => r.Applied) ? 0 : 1;
         });
         policy.Subcommands.Add(restore);
         foreach (var benchmark in new[] { false, true })
@@ -218,6 +220,8 @@ internal static class Commands
             (parent ?? root).Subcommands.Add(command);
         }
     }
+    private static void ReportDamaged(string name, Exception ex) =>
+        Console.Error.WriteLine($"Saved cache settings {name} are damaged and were skipped: {ex.Message}");
     private static string VolumeStatus(VolumeDescription volume, IReadOnlyList<SavedConfiguration> saved, IReadOnlyList<ProfileRestoreStatus> restores)
     {
         // This startup's restore result, while it is waiting or did not restore the profile (#12).

@@ -21,6 +21,7 @@ internal static class ManagedDiskTests
         NativeRamAbi();
         RamDirectContracts();
         DurableCatalog();
+        DamagedProfiles();
         await LogicalTransfers();
         await CreationTransactions();
         await VhdxPayloadTests.RunAsync();
@@ -213,9 +214,11 @@ internal static class ManagedDiskTests
         try
         {
             var store = new ManagedDiskStore(root);
-            Check(store.ReadStartupSession() is null, "first startup has no fabricated coordinator marker");
+            Check(store.ReadStartupSession(out var uncertain) is null && !uncertain, "first startup has no fabricated coordinator marker");
             var startup = Guid.NewGuid(); store.SaveStartupSession(startup);
-            Check(store.ReadStartupSession() == startup, "same-session broker restart recognizes completed startup ownership");
+            Check(store.ReadStartupSession(out uncertain) == startup && !uncertain, "same-session broker restart recognizes completed startup ownership");
+            DamagedStartupMarker(root, store);
+            DamagedRecords(root);
             var startupDefinition = Definition(ManagedDiskMode.EphemeralRam) with { StartAtBoot = true };
             var stopped = new ManagedDiskRuntime(startupDefinition.ResourceId, startup, 1, startupDefinition.Mode, ManagedDiskState.Stopped, 0, null);
             Check(!ManagedDiskStartup.ShouldStartAfterReconcile(startupDefinition, false, stopped), "broker restart cannot resurrect an intentionally stopped automatic-start disk");
@@ -255,6 +258,57 @@ internal static class ManagedDiskTests
             Throws<AggregateException>(() => store.Read(definition.ResourceId));
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    // A power loss while the marker is replaced stopped the service at every later start, so no saved cache came back.
+    private static void DamagedStartupMarker(string root, ManagedDiskStore store)
+    {
+        var path = Path.Combine(root, "startup-session.json");
+        Guid earlier = Guid.NewGuid(), current = Guid.NewGuid();
+        store.SaveStartupSession(earlier); store.SaveStartupSession(current);
+        var valid = File.ReadAllBytes(path);
+        foreach (var (damage, content) in new (string, byte[]?)[] { ("empty", []), ("zero-filled", new byte[valid.Length]), ("cut short", valid[..^20]), ("missing", null) })
+        {
+            if (content is null) File.Delete(path); else File.WriteAllBytes(path, content);
+            Check(store.ReadStartupSession(out var uncertain) == earlier && uncertain, $"a {damage} startup record falls back to its previous copy, marked uncertain");
+        }
+        File.WriteAllBytes(path, new byte[valid.Length]); File.WriteAllText(path + ".previous", "");
+        Check(store.ReadStartupSession(out var both) is null && both, "with both startup records damaged the restore is unknown, not an error");
+        store.SaveStartupSession(current);
+        Check(store.ReadStartupSession(out var repaired) == current && !repaired, "the next completed restore repairs the startup record");
+        Check(SavedConfigurationsMayApply(false, false, true), "a new startup applies the saved cache");
+        Check(!SavedConfigurationsMayApply(false, true, true) && SavedConfigurationsMayApply(false, true, false), "after a damaged startup record only volumes without a cache are restored");
+        Check(!SavedConfigurationsMayApply(true, false, true) && SavedConfigurationsMayApply(true, false, false) && !SavedConfigurationsMayApply(true, false, false, saved: false),
+            "a memory retry still needs an uncached volume and its unchanged profile");
+    }
+    #pragma warning disable CA1416 // Pure decisions; no registry or driver access.
+    private static bool SavedConfigurationsMayApply(bool retry, bool uncertain, bool cached, bool saved = true) =>
+        SavedConfigurations.MayApply(retry, uncertain, () => cached, () => saved);
+    private static void DamagedProfiles()
+    {
+        var valid = System.Text.Json.JsonSerializer.Serialize(new SavedConfiguration(2, "Q:", "disk", 1L << 30, new(), true, "{00000000-0000-0000-0000-000000000001}"));
+        Check(SavedConfigurations.TryParse(valid, out var none) is { Volume: "Q:" } && none is null, "a valid saved profile is read");
+        foreach (var bad in new[] { null, "", "null", "{", valid[..^10], valid.Replace("\"Version\":2", "\"Version\":9"), new string(' ', 16385) })
+            Check(SavedConfigurations.TryParse(bad, out var error) is null && error is not null, "a damaged saved profile is reported instead of stopping the others");
+    }
+    #pragma warning restore CA1416
+    // One damaged record made every virtual disk and saved cache unavailable; a record with only its previous copy vanished.
+    private static void DamagedRecords(string parent)
+    {
+        var root = Path.Combine(parent, "damaged"); var store = new ManagedDiskStore(root);
+        var ids = new List<Guid>();
+        for (var i = 0; i < 3; i++) { var record = new ManagedDiskRecord(Definition(ManagedDiskMode.EphemeralRam)); store.Save(record); store.Save(record); ids.Add(record.ResourceId); }
+        string PathOf(int i) => Path.Combine(root, ids[i].ToString("N") + ".resource.json");
+        File.Delete(PathOf(1));
+        Check(store.List().Any(r => r.ResourceId == ids[1] && r.LastError is not null) && store.List().Count == 3, "a record with only its previous copy stays listed for recovery");
+        File.WriteAllText(PathOf(2), ""); File.WriteAllText(PathOf(2) + ".previous", "");
+        File.WriteAllText(Path.Combine(root, "not-an-id.resource.json"), "{}");
+        File.WriteAllText(PathOf(0) + ".stage-1", "unfinished");
+        var damaged = new List<string>();
+        Check(store.List((file, _) => damaged.Add(file)).Select(r => r.ResourceId).Order().SequenceEqual(ids.Take(2).Order()) && damaged.Count == 2 &&
+            damaged.Contains(Path.GetFileName(PathOf(2))), "a damaged record is reported and the other disks stay available");
+        Throws<IOException>(() => store.ListAll());
+        Check(File.Exists(PathOf(2)) && File.Exists(PathOf(2) + ".previous"), "damaged records are kept as they are");
     }
 
     private static ManagedDiskDefinition Definition(ManagedDiskMode mode) => ManagedDiskDefinition.New(mode) with

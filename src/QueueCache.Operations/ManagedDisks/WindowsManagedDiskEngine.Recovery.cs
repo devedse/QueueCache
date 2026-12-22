@@ -49,11 +49,15 @@ public sealed partial class WindowsManagedDiskEngine
             if (unknown.Length != 0)
                 WindowsManagedBrokerService.Log("Uncataloged owned RAM objects are retained for recovery: " + string.Join(", ", unknown.Select(n => n.ResourceId)));
             // Managed resources own their image-volume profiles. Regular disks retain strict saved identities.
-            if (store.ReadStartupSession() != startupSession)
+            var completed = store.ReadStartupSession(out var uncertain);
+            if (uncertain)
+                WindowsManagedBrokerService.Log("The startup record is damaged, for example by a power loss. Saved caches are restored where the volume has no cache yet, and the record is written again.");
+            if (completed != startupSession)
             {
                 try { SavedConfigurations.ClearRestoreStatus(); }
                 catch (Exception ex) { WindowsManagedBrokerService.Log("Could not clear the previous startup restore results: " + ex.Message); }
-                var restored = await SavedConfigurations.RestoreAsync(token: token);
+                // After a damaged record this may be a service restart: a cache that exists keeps its current settings.
+                var restored = await SavedConfigurations.RestoreAsync(token: token, keepExisting: uncertain, unreadable: LogUnreadableProfile);
                 foreach (var result in restored)
                 {
                     if (result.MemoryShort)
@@ -64,11 +68,18 @@ public sealed partial class WindowsManagedDiskEngine
                     if (result.MemoryShort && result.VolumeId is not null)
                         waitingProfiles.Add(result.VolumeId);
                 }
-                store.SaveStartupSession(startupSession);
+            }
+            if (completed != startupSession || uncertain)
+            {
+                // The caches are restored: failing to record that must not stop the service.
+                try { store.SaveStartupSession(startupSession); }
+                catch (Exception ex) { WindowsManagedBrokerService.Log("Could not record the completed startup restore: " + ex.Message); }
             }
         }
         finally { mutation.Release(); }
     }
+    private static void LogUnreadableProfile(string name, Exception ex) =>
+        WindowsManagedBrokerService.Log($"Saved cache settings {name} are damaged and were skipped; other saved caches continue: {ex.Message}");
     private async Task ReconcileAsync(Entry entry, CancellationToken token)
     {
         using var measured = MeasureImages(entry);

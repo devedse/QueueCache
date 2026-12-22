@@ -37,7 +37,8 @@ public sealed partial class WindowsManagedDiskEngine : IManagedDiskService, IMan
         this.startupSession = startupSession; this.hybridTransitions = hybridTransitions; mountedEpoch = startupSession;
         ManagedDiskHostProtection.CreateProtectedDirectory(ManagedDiskHostProtection.CatalogDirectory);
         store = new(ManagedDiskHostProtection.CatalogDirectory);
-        foreach (var record in store.List())
+        foreach (var record in store.List((file, ex) => WindowsManagedBrokerService.Log(
+            $"Virtual disk record {file} is damaged. This disk is unavailable; its files are unchanged and other disks and saved caches continue: {ex.Message}")))
         {
             entries.TryAdd(record.ResourceId, new(record));
             if (record.Definition.Mode == ManagedDiskMode.CachedVhdx && record.Runtime?.BootEpoch == mountedEpoch)

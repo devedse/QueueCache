@@ -55,7 +55,7 @@ public sealed class WindowsCacheTaskService : ICacheTaskService
         }
     });
     public async Task<IReadOnlyList<VolumeDescription>> ListAsync() => await VolumeCatalog.ListAsync();
-    public Task<IReadOnlyList<SavedConfiguration>> ListSavedAsync() => Task.Run<IReadOnlyList<SavedConfiguration>>(SavedConfigurations.List);
+    public Task<IReadOnlyList<SavedConfiguration>> ListSavedAsync() => Task.Run(() => SavedConfigurations.List());
     public Task<IReadOnlyList<ProfileRestoreStatus>> ListRestoreStatusAsync() => Task.Run<IReadOnlyList<ProfileRestoreStatus>>(SavedConfigurations.ReadRestoreStatus);
     public Task<WriteCacheState> ReadAsync(VolumeDescription volume) => Task.Run(() =>
     {

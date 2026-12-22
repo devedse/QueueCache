@@ -232,7 +232,7 @@ public sealed partial class WindowsManagedDiskEngine
         if (!owned) throw new IOException("Only unreferenced images created for this managed resource can be deleted here; imported sources are preserved.");
         using var pins = ManagedDiskHostProtection.Pin(directory, true);
         var candidate = WindowsVirtualDisk.Inspect(path);
-        foreach (var item in store.List())
+        foreach (var item in store.ListAll())
         {
             if (new[] { item.CommittedImage?.Identity, item.PreviousImage?.Identity, item.OriginalSource }.Any(i => i is not null && i.SameImage(candidate)))
                 throw new IOException("This image is referenced by a managed resource or retained checkpoint.");

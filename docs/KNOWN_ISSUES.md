@@ -57,6 +57,7 @@ the record even when a later run passed.
 
 | Issue | Fixed | Change and evidence |
 |---|:-:|---|
+| One damaged file kept every saved cache and virtual disk from starting | ✅ | After 0.4.980.1. A crash or power loss could damage the small file that records a completed startup restore. The disk service then stopped at every start, so no saved cache came back. A damaged record is now logged and written again; a volume that already has a cache keeps it. One damaged virtual disk record or saved cache setting no longer hides the others, and a record with only its previous copy stays listed. Deleting an image refuses while any record is unreadable. Host tests cover empty, zero-filled, cut-short and missing files. The service start itself has not been repeated on Windows with a damaged file. |
 | [Setup always requested a restart](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | 0.4.973.1 Lab reuses matching drivers and restarts the managed service. The VM requested a restart for changed or pending drivers and skipped it for unchanged drivers. |
 | Activity chart only showed values on the lines | ✅ | 0.4.971.1 Beta and 0.4.972.1 Stable. A headless test checks a pointer between gridlines. |
 | [The ordering test started on a disk that rejects file-level TRIM (R18)](#file-level-trim-on-the-test-disk-r18) | ✅ | 0.4.958.1 checks file-level TRIM before running and captures the lower error for queued requests. The VM's Q: disk still rejects this operation. Use the NTFS lab VHDX. |

@@ -96,29 +96,52 @@ public sealed class ManagedDiskStore : IManagedDiskRecordStore
         this.directory = Path.GetFullPath(directory);
         Directory.CreateDirectory(this.directory);
     }
-    public IReadOnlyList<ManagedDiskRecord> List()
+    /// <summary>Every readable, not removed resource. One damaged record never hides the others: it is passed to
+    /// <paramref name="unreadable"/> with its file name, or skipped, and its files are left as they are.</summary>
+    public IReadOnlyList<ManagedDiskRecord> List(Action<string, Exception>? unreadable = null)
     {
         var records = new List<ManagedDiskRecord>();
-        // Enumeration is bounded to catalog records, never candidate image names.
-        foreach (var path in Directory.EnumerateFiles(directory, "*.resource.json").Order())
+        // Enumeration is bounded to catalog records, never candidate image names. A crash while a record is replaced
+        // can leave only its previous committed copy, which Read recovers.
+        const string suffix = ".resource.json", previous = suffix + ".previous";
+        var names = Directory.EnumerateFiles(directory, "*" + suffix + "*").Select(path => Path.GetFileName(path)!)
+            .Where(file => file.EndsWith(suffix, StringComparison.Ordinal) || file.EndsWith(previous, StringComparison.Ordinal))
+            .Select(file => file[..file.IndexOf(suffix, StringComparison.Ordinal)]).Distinct(StringComparer.OrdinalIgnoreCase).Order();
+        foreach (var name in names)
         {
             if (records.Count >= 1024) throw new InvalidDataException("Managed disk catalog exceeds its supported limit.");
-            var name = Path.GetFileName(path).Replace(".resource.json", "", StringComparison.Ordinal);
-            if (!Guid.TryParseExact(name, "N", out var id)) throw new InvalidDataException("Invalid managed resource filename.");
-            var record = Read(id); if (!record.Removed) records.Add(record);
+            try
+            {
+                if (!Guid.TryParseExact(name, "N", out var id)) throw new InvalidDataException("Invalid managed resource filename.");
+                var record = Read(id); if (!record.Removed) records.Add(record);
+            }
+            catch (Exception ex) when (IsUnreadable(ex)) { unreadable?.Invoke(name + suffix, ex); }
         }
         return records;
     }
+    /// <summary>For decisions that need every record, such as deleting an image: refuses while one is unreadable.</summary>
+    public IReadOnlyList<ManagedDiskRecord> ListAll() => List((file, ex) =>
+        throw new IOException($"The virtual disk record {file} in {directory} is damaged, so what it refers to is unknown. Repair or remove that record first.", ex));
+    private static bool IsUnreadable(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or FormatException or ArgumentException or AggregateException;
     public bool ContainsResource(Guid id) => File.Exists(PathFor(id, "resource")) || File.Exists(PathFor(id, "resource") + ".previous");
     private sealed record StartupMarker(int Version, Guid Epoch);
-    public Guid? ReadStartupSession()
+    /// <summary>The Windows session whose startup restore completed. Null: none did. A crash or power loss can damage
+    /// this file, so an unreadable or recovered one is <paramref name="uncertain"/>, never an error: whether this
+    /// session already restored its saved caches is then unknown, and the caller must not replace a cache that exists.</summary>
+    public Guid? ReadStartupSession(out bool uncertain)
     {
+        uncertain = false;
         var path = Path.Combine(directory, "startup-session.json");
         if (!File.Exists(path) && !File.Exists(path + ".previous")) return null;
-        var marker = ReadWithPrevious<StartupMarker>(path, out var recovered);
-        if (recovered || marker.Version != 1 || marker.Epoch == Guid.Empty)
-            throw new InvalidDataException("The startup coordinator marker needs reconciliation; regular runtime settings were not reapplied.");
-        return marker.Epoch;
+        try
+        {
+            var marker = ReadWithPrevious<StartupMarker>(path, out uncertain);
+            if (marker.Version == 1 && marker.Epoch != Guid.Empty) return marker.Epoch;
+        }
+        catch (Exception ex) when (IsUnreadable(ex)) { }
+        uncertain = true;
+        return null;
     }
     public void SaveStartupSession(Guid epoch)
     {

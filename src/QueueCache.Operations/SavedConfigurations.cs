@@ -96,7 +96,9 @@ public static class SavedConfigurations
         ForgetRestore(target.VolumeId); // A startup result describes the profile that was replaced.
     }
 
-    public static IReadOnlyList<SavedConfiguration> List()
+    /// <summary>Every valid saved profile. One damaged registry value never hides the others: it is passed to
+    /// <paramref name="unreadable"/> with its name, or skipped, and stays where it is.</summary>
+    public static IReadOnlyList<SavedConfiguration> List(Action<string, Exception>? unreadable = null)
     {
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         using var key = machine.OpenSubKey(KeyPath);
@@ -105,13 +107,30 @@ public static class SavedConfigurations
         var profiles = new List<SavedConfiguration>();
         foreach (var name in key.GetValueNames())
         {
-            if (key.GetValueKind(name) != RegistryValueKind.String || key.GetValue(name) is not string json || json.Length > 16384)
+            if (TryParse(key.GetValueKind(name) == RegistryValueKind.String ? key.GetValue(name) as string : null, out var error) is { } profile)
+                profiles.Add(profile);
+            else
+                unreadable?.Invoke(name, error!);
+        }
+        return profiles;
+    }
+    /// <summary>One stored profile, or null with the reason it cannot be used.</summary>
+    internal static SavedConfiguration? TryParse(string? json, out Exception? error)
+    {
+        error = null;
+        try
+        {
+            if (json is null || json.Length > 16384)
                 throw new InvalidDataException("Invalid saved configuration.");
             var profile = JsonSerializer.Deserialize<SavedConfiguration>(json) ?? throw new InvalidDataException("Missing profile.");
             profile.Validate();
-            profiles.Add(profile);
+            return profile;
         }
-        return profiles;
+        catch (Exception ex) when (ex is not OutOfMemoryException) // Parsing and value checks only: any failure means damaged.
+        {
+            error = ex;
+            return null;
+        }
     }
 
     public static bool IsSaved(string volumeId) => List().Any(profile => profile.Matches(volumeId));
@@ -125,11 +144,14 @@ public static class SavedConfigurations
 
     /// <param name="include">Restores only these profiles (a retry); null restores every profile.</param>
     /// <param name="onlyIfNoCache">A retry: leave a volume alone whose cache was set while the restore waited.</param>
+    /// <param name="keepExisting">Whether this Windows session already restored is unknown: a volume that has a cache
+    /// keeps it and counts as restored.</param>
+    /// <param name="unreadable">Told about each damaged profile, which is skipped.</param>
     public static async Task<IReadOnlyList<RestoreResult>> RestoreAsync(IProgress<string>? progress = null, CancellationToken token = default,
-        Func<SavedConfiguration, bool>? include = null, bool onlyIfNoCache = false)
+        Func<SavedConfiguration, bool>? include = null, bool onlyIfNoCache = false, bool keepExisting = false, Action<string, Exception>? unreadable = null)
     {
         var results = new List<RestoreResult>();
-        foreach (var profile in List().Where(p => include?.Invoke(p) ?? true))
+        foreach (var profile in List(unreadable).Where(p => include?.Invoke(p) ?? true))
         {
             token.ThrowIfCancellationRequested();
             try
@@ -139,8 +161,13 @@ public static class SavedConfigurations
                 var target = await DiskTarget.InspectAsync(profile.Volume, token);
                 profile.CheckIdentity(target.Instance, target.VolumeId, target.Bytes);
                 var applied = await Task.Run(() => TryRestore(target.Instance,
-                    () => !onlyIfNoCache || (!HasCache(target) && List().Contains(profile)),
+                    () => MayApply(onlyIfNoCache, keepExisting, () => HasCache(target), () => List().Contains(profile)),
                     () => ConfigurationManager.Apply(target, profile.Configuration, profile.VolatileFlushAccepted, progress)), token);
+                if (!applied && keepExisting)
+                {
+                    results.Add(new(profile.Volume, true, "Kept the cache this volume already has.", profile.VolumeId));
+                    continue;
+                }
                 if (!applied)
                 {
                     results.Add(new(profile.Volume, false, "Its cache or saved settings changed while waiting for RAM. The retry was skipped.", profile.VolumeId));
@@ -154,6 +181,10 @@ public static class SavedConfigurations
         }
         return results;
     }
+    /// <summary>Whether a restore may set this volume's cache: at a new startup always, in a retry only while it has
+    /// none and its profile is still saved, and after a damaged startup record only while it has none.</summary>
+    internal static bool MayApply(bool onlyIfNoCache, bool keepExisting, Func<bool> hasCache, Func<bool> stillSaved) =>
+        onlyIfNoCache ? !hasCache() && stillSaved() : !keepExisting || !hasCache();
     // Keep the retry decision and Apply on the same thread under the editor's
     // configuration mutex. Apply takes the same mutex recursively.
     internal static bool TryRestore(string instance, Func<bool> stillCurrent, Action apply)

@@ -214,7 +214,8 @@ public static class VerificationWorker
             throw new IOException("A routed paging-marked I/O request failed during the active window.");
         return delta;
     }
-    public static string Profiles() => JsonSerializer.Serialize(SavedConfigurations.List().OrderBy(p => p.Instance));
+    public static string Profiles() => JsonSerializer.Serialize(SavedConfigurations.List((name, ex) =>
+        throw new InvalidDataException($"Saved cache settings {name} are damaged; this run could not restore them.", ex)).OrderBy(p => p.Instance));
     /// <summary>Returns the state once the cache is disabled: the point at which every pending byte must have
     /// been drained. Later states of a re-enabled cache can legitimately hold new writes from Windows.</summary>
     public static WriteCacheState FlushForRestoration(Action flushVolume, Action flushCache, Action disableCache,
