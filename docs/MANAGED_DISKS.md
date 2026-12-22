@@ -114,10 +114,10 @@ restart the app says whether the shutdown save finished; `disk status` shows it
 as `LastShutdownSave` (#22).
 
 A disk image with its own Fast cache needs no save option: its cached writes go to the
-image file during a normal restart. On the VM (0.4.984.1, December 22, one run) a
-1 GiB image with 203 MiB of its writes still only in RAM came back complete, as did a
-second image that had been flushed first: 200 MiB and 400 small files each, and both
-file systems were clean. Both images were on a volume without a cache. A power cut or a
+image file during a normal restart. On the VM (0.4.984.1 and 0.4.988.1, December 22, one
+run each) a 1 GiB image with 203 MiB of its writes still only in RAM came back complete,
+as did a second image that had been flushed first: 200 MiB and 400 small files each, and
+both file systems were clean. Both images were on a volume without a cache. A power cut or a
 Windows crash still loses what was only in RAM.
 
 The shutdown-percentage investigation is complete for [#22](https://github.com/devedse/QueueCache/issues/22):

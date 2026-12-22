@@ -64,7 +64,7 @@ the record even when a later run passed.
 | A disk image whose start failed late, for example with too little free RAM for its cache, stayed attached and needed recovery | ✅ | After 0.4.986.1. The cleanup opened the volume it had just locked, which Windows refuses. It now uses the locking handle, so the image is detached and can start again. |
 | `qcache disk cache` dropped a disk image's write ordering at its next start, without a message | ✅ | After 0.4.984.1. The stored choice is kept, and `--write-ordering` sets it. |
 | A power loss while setup copied the driver could leave a damaged file, and setup then failed every time (exit 41) | ✅ | After 0.4.984.1. Setup replaces a copy whose hash is wrong. |
-| A failed update left the virtual-disk service stopped until Windows restarted | ✅ | After 0.4.984.1. Setup starts it again if it failed before replacing the RAM disk driver. |
+| A failed update left the virtual-disk service stopped until Windows restarted | ✅ | After 0.4.986.1. Setup starts it again if it failed before replacing the RAM disk driver. |
 | A shadow copy of a RAM disk, taken while Direct writes were being turned on, could miss later writes | ✅ | After 0.4.984.1, not yet in a Stable release. Found by reading the code. A model of every order of the three operations showed the gap before the fix and none after it. The race was not forced on Windows. |
 | One damaged file kept every saved cache and virtual disk from starting | ✅ | After 0.4.980.1. A crash or power loss could damage the small file that records a completed startup restore. The disk service then stopped at every start, so no saved cache came back. A damaged record is now logged and written again; a volume that already has a cache keeps it. One damaged virtual disk record or saved cache setting no longer hides the others, and a record with only its previous copy stays listed. Deleting an image refuses while any record is unreadable. Host tests cover empty, zero-filled, cut-short and missing files. On the VM (0.4.982.1) the saved cache came back after a restart with both copies damaged, and a cache with changed settings kept them. |
 | [Setup always requested a restart](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | 0.4.973.1 Lab reuses matching drivers and restarts the managed service. The VM requested a restart for changed or pending drivers and skipped it for unchanged drivers. |
@@ -2206,6 +2206,28 @@ generation, still enabled. `quick` on the ordinary Q: volume then completed 1/1 
 restoration.
 
 ### Correctness qualification
+
+**VM, 0.4.986.1 and 0.4.988.1 Lab (2026-12-22).** The driver source is the same in both
+builds. On 0.4.986.1, with Driver Verifier `0x209bb` on both drivers and matching loaded
+hashes, `ram-disk`, `image-in-ram`, `vhdx-backed`, `managed-cli`,
+`ram-read-async-lifecycle`, `flush-order`, `trim-cache` and `volumes` (6/6) passed. The
+focused campaign with `stress-races` passed 6/6 phases with restoration. This round also
+found the last two problems fixed in 0.4.988.1: the service that stayed stopped after a
+failed setup, and the failed disk image start that stayed attached.
+
+On 0.4.988.1, without Driver Verifier:
+
+- Setup with a damaged staged driver file held open failed with exit code 101 and left the
+  service running and the registration unchanged. With the file released, setup replaced
+  it and finished.
+- `vhdx-backed` (plan 241) passed, including the start refused for lack of RAM.
+- A disk image kept write ordering on in the driver after a budget-only `disk cache` and
+  after a stop and start.
+- An unforced restart with the app's window open and 203 MiB of a disk image's writes only
+  in RAM kept every byte, as on 0.4.984.1 ([how it works](MANAGED_DISKS.md#saving-at-shutdown)).
+
+Not exercised on Windows: the shadow copy race itself, and a failing volume list in the
+app (covered by a desktop test).
 
 **VM, 0.4.962.1 Lab (2026-12-16).** Plan 237 `device-power` completed 1/1 (healthy and
 failed-drain-outstanding-write) with Driver Verifier `0x209bb` on the staged filter and
