@@ -49,6 +49,15 @@ if ($entries[-1] -notmatch '^Source: "Install-Driver\.ps1"; DestDir: "\{app\}\\s
 {
     throw 'Driver setup must run once, from the AfterInstall of the last [Files] entry, before Setup asks NeedRestart.'
 }
+# Setup.exe's preflight has already stopped the virtual-disk service when Install-Driver.ps1 starts, so a failure
+# before activation starts it again without asking whether it ran, unless new drivers wait for a restart.
+$stopped = [regex]::Match($installer, '(?ms)^    if \(-not \$activating\)\n    \{\n(.*?)^    \}').Groups[1].Value
+if ((Get-Routine 'function PrepareToInstall(var NeedsRestart: Boolean): String;') -notmatch '--managed-update-preflight' -or
+    $stopped -notmatch '(?s)if \(-not \(Test-DriverRestartPending\) -and \(Get-Service -Name ''QueueCache\.ManagedDisks''[^\n]*\n.*try \{ Resume-ManagedService;.*exit 41' -or
+    $installer -notmatch '(?m)^    Set-DriverRestartPending\n    & \$controller --managed-provider-install')
+{
+    throw 'Install-Driver.ps1 must start the virtual-disk service again when it stops before activation and no restart is pending.'
+}
 # From then on a cancel would roll back files the new registration relies on.
 $cancel = $driverSetup.IndexOf('WizardForm.CancelButton.Enabled := False;')
 if ($cancel -lt 0 -or $cancel -gt $driverSetup.IndexOf('RunDriverSetup(False, Code)'))

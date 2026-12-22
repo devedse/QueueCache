@@ -669,7 +669,6 @@ function Resume-ManagedService
     finally { $broker.Dispose() }
 }
 $activating = $false
-$resumeService = $false
 try
 {
     if (-not [Environment]::Is64BitProcess)
@@ -699,8 +698,6 @@ try
             throw '-TrustTestCertificate (setup /TRUSTTESTCERTIFICATE) is for test-signed lab builds. This production build never trusts a certificate.'
         }
     }
-    $brokerWasRunning = (Get-Service -Name 'QueueCache.ManagedDisks' -ErrorAction SilentlyContinue).Status -eq 'Running'
-    $resumeService = -not $Uninstall -and $brokerWasRunning
     Native $controller @('--managed-update-preflight')
     if ($Uninstall)
     {
@@ -856,7 +853,6 @@ try
         Write-Output 'Test certificate trusted (/TRUSTTESTCERTIFICATE).'
     }
     UpdatePath $false
-    $resumeService = $false # From here the service waits for the restart that loads the new drivers.
     Set-DriverRestartPending
     & $controller --managed-provider-install "$package\ramdisk\qcramdisk.inf"
     if ($LASTEXITCODE -notin @(0, 3010)) { throw "RAM provider installation failed: $LASTEXITCODE" }
@@ -929,9 +925,10 @@ catch
     if (-not $activating)
     {
         Write-Output 'Setup stopped before changing the boot filter registration.'
-        if ($resumeService)
+        # Setup.exe stopped the service before it started this script. With no restart pending, the loaded drivers are
+        # still the registered ones, so virtual disks can be used again now instead of after a restart.
+        if (-not (Test-DriverRestartPending) -and (Get-Service -Name 'QueueCache.ManagedDisks' -ErrorAction SilentlyContinue))
         {
-            # The preflight stopped the service. The loaded drivers are unchanged, so virtual disks can be used again.
             try { Resume-ManagedService; Write-Output 'Managed service running again.' }
             catch { Write-Output "The managed service did not start again: $_. Restart Windows to use virtual disks." }
         }
