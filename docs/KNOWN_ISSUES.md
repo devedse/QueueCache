@@ -57,7 +57,9 @@ the record even when a later run passed.
 
 | Issue | Fixed | Change and evidence |
 |---|:-:|---|
-| One damaged file kept every saved cache and virtual disk from starting | ✅ | After 0.4.980.1. A crash or power loss could damage the small file that records a completed startup restore. The disk service then stopped at every start, so no saved cache came back. A damaged record is now logged and written again; a volume that already has a cache keeps it. One damaged virtual disk record or saved cache setting no longer hides the others, and a record with only its previous copy stays listed. Deleting an image refuses while any record is unreadable. Host tests cover empty, zero-filled, cut-short and missing files. The service start itself has not been repeated on Windows with a damaged file. |
+| [Page-file data could be overwritten by a deleted file's old writes](#a-page-file-write-drops-older-cached-writes-of-its-clusters) | ✅ | After 0.4.980.1, not yet in a Stable release. Only with write ordering off, and mainly without TRIM. The same test crashed Windows on the Stable driver and passed on 0.4.982.1. |
+| Rare hangs around TRIM and memory changes with write ordering | ✅ | After 0.4.980.1, not yet in a Stable release. TRIM and Release waited without a timeout on an event that other threads also clear. Configure could restart the save-point numbers while a flush for them was still running. Both were found by reading the code. Neither race has been forced in a test. |
+| One damaged file kept every saved cache and virtual disk from starting | ✅ | After 0.4.980.1. A crash or power loss could damage the small file that records a completed startup restore. The disk service then stopped at every start, so no saved cache came back. A damaged record is now logged and written again; a volume that already has a cache keeps it. One damaged virtual disk record or saved cache setting no longer hides the others, and a record with only its previous copy stays listed. Deleting an image refuses while any record is unreadable. Host tests cover empty, zero-filled, cut-short and missing files. On the VM (0.4.982.1) the saved cache came back after a restart with both copies damaged, and a cache with changed settings kept them. |
 | [Setup always requested a restart](#setup-no-longer-restarts-or-reports-success-after-driver-setup-fails) | ✅ | 0.4.973.1 Lab reuses matching drivers and restarts the managed service. The VM requested a restart for changed or pending drivers and skipped it for unchanged drivers. |
 | Activity chart only showed values on the lines | ✅ | 0.4.971.1 Beta and 0.4.972.1 Stable. A headless test checks a pointer between gridlines. |
 | [The ordering test started on a disk that rejects file-level TRIM (R18)](#file-level-trim-on-the-test-disk-r18) | ✅ | 0.4.958.1 checks file-level TRIM before running and captures the lower error for queued requests. The VM's Q: disk still rejects this operation. Use the NTFS lab VHDX. |
@@ -953,6 +955,47 @@ recovery: a faulted cache must be inspected and recovered explicitly.
 <a id="fixed-with-a-remaining-verification-gap"></a>
 
 ## Fixes and remaining verification gaps
+
+### A page-file write drops older cached writes of its clusters
+
+With write ordering off, a page-file write goes straight to the disk. It did not
+check whether older data for the same sectors was still waiting in RAM. That could
+happen when a file was written, deleted before its data reached the disk, and the
+page file then grew into the freed space. QueueCache later wrote the deleted file's
+data over live page-file data. Windows can then crash, or a program can read wrong
+memory.
+
+Normally Windows sends a TRIM after a delete, which drops those writes. The problem
+therefore needs a drive without TRIM, TRIM switched off, or a refused TRIM, plus a
+page file that grows within the time data waits in RAM. The default drain writes data
+out within seconds, so the window is short. A Deferred drain makes it long. Before
+31 October 2026, page-file growth first wrote out the whole cache, which hid the
+missing check. Removing that stall exposed it. The published Stable driver 0.4.968.1
+is affected, in Fast and Strict mode. Write ordering is not affected, because it
+checks for overlapping data.
+
+A page-file write now drops older cached data for its own sectors, as a TRIM does.
+It waits only for an overlapping write that is already on its way to the disk, or for
+a read still using that data. When nothing is waiting to be written, it takes no lock.
+Diagnostics V37 count these writes, the bytes dropped and the waits.
+
+Both drivers ran the same test on the VM (22 December 2026), with TRIM and memory
+compression off, a 4 GiB Fast cache on C: and a Deferred drain. It wrote a 3 GiB file,
+deleted it, then used enough memory to grow the page file. In both runs all 64 sampled
+clusters of the deleted file now belonged to `pagefile.sys`, and about 11 GiB of test
+memory was correct before QueueCache wrote anything out.
+
+- **Stable driver 0.4.968.1:** 3,083 MiB of old data was still waiting. Seconds after
+  it was written out, Windows stopped with `MEMORY_MANAGEMENT` (0x1A, first parameter
+  0x3F): a page read from the page file had the wrong checksum. The reported page was
+  number 0x40000, the first page beyond the original 1 GiB page file.
+- **0.4.982.1:** 770 page-file writes found old data and dropped exactly 3,221,225,472
+  bytes, the whole deleted file. Two full memory checks after the write-out found no
+  wrong page in 2,965,504, and Windows kept running.
+
+Two checks in `flush-order` cover the drop and the wait (plan 238). They passed under
+Driver Verifier. The wait was not reached in the real page-file run. Strict mode uses
+the same code, but was not tested separately.
 
 ### TRIM no longer waits for unrelated drain writes
 

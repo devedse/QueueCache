@@ -27,6 +27,7 @@ Contents: [Decisions](#current-decisions-and-when-to-repeat-tests) ·
 | Asynchronous split RAM-disk reads | **Accepted, default adaptive** (1M Q8T1 +79.84%; Q1 and four readers unchanged). | Changes to provider workers, the Direct read path or chunking; a `ram-read-async` or `ram-read-async-lifecycle` regression. |
 | Cached read-hit bookkeeping (copy flag 4) | **Accepted, default on** (1M Q8T1 +7.92%, Q1T1 +4.52%, four readers +3.46%). | Changes to the read-hit path, pinning, recency lists or the slot index; a `cache-read-bookkeeping` regression. |
 | Large RAM-disk writes | **No speedup available on this VM**: four writers ≤ +5% over one; queued writes already exceed user-mode copy rates into cold memory. Split writes (September) and streaming stores (plan 120) both rejected. | Different hardware with a measured gap between `ram-write-reference` disk writes and its memory-copy rows. |
+| Large writes into a full cache | **Accepted, on by default** (0.4.982.1): evict all the blocks a write needs in one pass, then count again. 1 MiB writes that evict 256 blocks went from 259 to 127 µs ([results](#write-eviction)). | Changes to the write admission loop, eviction order or protected reads. |
 | Inline split RAM-disk reads | Retained for queue depth 1, several submitters, paging and synchronous callers. | As above. |
 | Shared whole-read queue (and the two earlier whole-read offloads) | Removed: each gave a whole 1 MiB read to one worker. | Not as such. |
 | Caller backoff | 256. A selective NTFS/ReFS policy is closed without an experiment: best measured gain +5.26% (NTFS mixed Q8), +3.79% (ReFS), at the 5% bar, while touching ordering/flush paths. | New workload evidence of a material gain. |
@@ -120,6 +121,30 @@ state. PrimoCache also has a post-run Ceph near-full warning; its onset and
 effect are unknown; the warnings cleared after restoration. Controls and exact runs are in the decisions table and the sections below.
 
 ## Results, newest first
+
+<a id="write-eviction"></a>
+### Large writes into a full cache (December 22)
+
+Once the cache is full, every new write must first drop older clean blocks. The write
+counted its blocks again after each dropped block, so a 1 MiB write did 256 counts of
+256 blocks. It now drops the whole shortfall in one pass and counts once more. Which
+blocks are dropped, their order and the protection for recent reads are unchanged.
+
+| 1 MiB unbuffered writes, one at a time | Before (0.4.968.1 driver) | After (0.4.982.1) |
+|---|---:|---:|
+| Into a cache full of clean data (256 blocks dropped per write) | 259 µs (3,858 MiB/s) | 127 µs (7,874 MiB/s) |
+| Over data already in the cache (nothing dropped) | 81 µs | 99 µs |
+| Extra time for dropping blocks | 178 µs | 28 µs |
+
+Method: the test VM, Q: with a 1 GiB Fast cache and a Deferred drain, so nothing
+was written to the disk during the timed writes. 384 writes per repetition, median of
+nine repetition medians, both drivers measured within 12 minutes and about a minute
+after a restart. Each write evicted the same 98,304 blocks per repetition. The rewrite
+row is the control: that path did not change and was slower in the second run, so
+host drift does not explain the gain. The two builds also differ in variant
+(Distribution before, Lab after). Writes that fit in free space, small writes and
+speeds limited by the disk do not gain. Programs that write far more than the cache
+holds still end at the disk's speed.
 
 <a id="c-ordering-final-32"></a>
 ### Write ordering off versus on, final build (#32, November 1)

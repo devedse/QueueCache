@@ -78,6 +78,7 @@ internal static class VerificationCommands
                                  --budget-mib 256, non-OS NTFS lab. Native/service witnesses and byte oracles.
               flush-order        Ordering and paging checks on lab NTFS with file-level TRIM (use the lab VHDX).
                                  V36 reports lower NTSTATUS and range details for failed ordered TRIMs.
+                                 Also page-file writes over older cached data with ordering off (V37).
                                  Injects deliberate faults, restores mode; no power-cut claim or DiskSpd.
               flush-order-cost   Ordering off and on, alternating order; full telemetry/byte oracle.
                                  --budget-mib 2048 --repeats 3 (about 15 min), Verifier off, 15-minute warm boot; no DiskSpd.
