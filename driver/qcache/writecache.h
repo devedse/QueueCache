@@ -246,6 +246,10 @@ struct QC_DIAGNOSTICS
     ULONGLONG PagingAdmissionSources[QcPagingSources];
     // V36 (R18): last failed lower ordered TRIM, zero until OrderedTrimFailures advances.
     QC_ORDERED_TRIM_FAILURE LastOrderedTrimFailure;
+    // V37: page-file writes (ordering off) that found cached data not yet on the disk for their own sectors, left by a
+    // file deleted before the page file grew into its clusters; the bytes dropped instead of written later over the
+    // page file; and those writes that first waited for a lower write already issued or a read of such a block.
+    ULONGLONG PageFileOverlaps, PageFileDiscardedBytes, PageFileOverlapWaits;
 };
 static constexpr ULONG QcDiagnosticsV1Size = 80;
 static constexpr ULONG QcDiagnosticsV2Size = 216;
@@ -282,7 +286,9 @@ static constexpr ULONG QcDiagnosticsV32Size = 1560;
 static constexpr ULONG QcDiagnosticsV33Size = 1600;
 static constexpr ULONG QcDiagnosticsV34Size = 1704;
 static constexpr ULONG QcDiagnosticsV35Size = 1736;
-static_assert(sizeof(QC_DIAGNOSTICS) == 1768);
+static constexpr ULONG QcDiagnosticsV36Size = 1768;
+static_assert(sizeof(QC_DIAGNOSTICS) == 1792);
+static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PageFileOverlaps) == QcDiagnosticsV36Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, LastOrderedTrimFailure) == QcDiagnosticsV35Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingAdmissionSources) == QcDiagnosticsV34Size);
 static_assert(FIELD_OFFSET(QC_DIAGNOSTICS, PagingReadSources) == QcDiagnosticsV33Size);
@@ -825,6 +831,10 @@ void QcCacheRecordUsageRequest(QC_CACHE* cache, DEVICE_USAGE_NOTIFICATION_TYPE t
 void QcCacheRecordUsageCompletion(QC_CACHE* cache, DEVICE_USAGE_NOTIFICATION_TYPE type, BOOLEAN inPath,
                                   NTSTATUS status);
 bool QcCacheRecordPagingIo(QC_CACHE* cache, PIRP irp);
+bool QcCachePreparePageFileWrite(QC_CACHE* cache, LONGLONG first, ULONG length);
+#if QCACHE_LAB_CONTROLS
+bool QcCacheLabPageFileWrite(QC_CACHE* cache, PIRP irp);
+#endif
 LONG QcCachePagingPathCount(QC_CACHE* cache);
 void QcCachePerformance(QC_CACHE* cache, QC_PERFORMANCE* output);
 // Per-chunk usage (Used/Dirty/Read slots; Ordered: slots whose next slot holds the next disk block).

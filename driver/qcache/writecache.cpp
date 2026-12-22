@@ -184,6 +184,9 @@ static void Publish(QC_CACHE* c)
     // V35 is sampled live. Publish V36 only when its V29 count changes, under the same snapshot lock.
     if (c->Diagnostics.OrderedTrimFailures != c->DiagnosticsSnapshot.OrderedTrimFailures)
         c->DiagnosticsSnapshot.LastOrderedTrimFailure = c->Diagnostics.LastOrderedTrimFailure;
+    c->DiagnosticsSnapshot.PageFileOverlaps = c->Diagnostics.PageFileOverlaps; // V37
+    c->DiagnosticsSnapshot.PageFileDiscardedBytes = c->Diagnostics.PageFileDiscardedBytes;
+    c->DiagnosticsSnapshot.PageFileOverlapWaits = c->Diagnostics.PageFileOverlapWaits;
     RtlCopyMemory(&c->DiagnosticsSnapshot, &c->Diagnostics, QcDiagnosticsV34Size);
     c->Performance.Version = 5;
     c->Performance.Size = sizeof(QC_PERFORMANCE);
@@ -1450,6 +1453,25 @@ static void WaitForCacheProgress(QC_CACHE* c, PIRP blockedRequest)
     else
         KeWaitForSingleObject(&c->Changed, Executive, KernelMode, FALSE, &interval);
 }
+// Mutex held; released while waiting. Changed is one manual-reset event that several threads clear before they wait,
+// so a waiter can miss its signal: every wait on it is timed and the caller checks its condition again. No request is
+// serviced meanwhile (WaitForCacheProgress does that for the request worker).
+static void WaitForChange(QC_CACHE* c)
+{
+    KeClearEvent(&c->Changed);
+    ReleaseCache(c);
+    LARGE_INTEGER interval;
+    interval.QuadPart = -1000000;
+    KeWaitForSingleObject(&c->Changed, Executive, KernelMode, FALSE, &interval);
+    AcquireCache(c);
+}
+// Mutex held; released while waiting. Freeing the cache's memory restarts the group numbers. A TRIM can seal a group
+// while the cache is disabled, so drainer zero may still be flushing it: let that finish first (plan 197).
+static void WaitForGroupFlush(QC_CACHE* c)
+{
+    while (c->EpochFlushInFlight && !c->Gone)
+        WaitForChange(c);
+}
 // Strict (#16): pieces of unwritten data the drain completes per second of time with drain writes in
 // flight (idle gaps excluded), over windows of at least half a second; a window that completed fewer
 // than 8 pieces (a long contiguous run) keeps the previous rate. Mutex held, after a completed batch.
@@ -1541,6 +1563,7 @@ static void Drainer(PVOID context)
             }
 #endif
             c->EpochFlushInFlight = TRUE;
+            const auto resets = c->EpochResets;
 #if QCACHE_LAB_CONTROLS
             const bool inject = c->InjectFault == 3;
             if (inject) c->InjectFault = 0;
@@ -1555,17 +1578,23 @@ static void Drainer(PVOID context)
                 LowerIo(c, IRP_MJ_FLUSH_BUFFERS);
             const auto flushTicks = flushStart ? Tick() - flushStart : 0;
             AcquireCache(c);
-            c->EpochFlushInFlight = FALSE;
+            // The group numbers restarted meanwhile (only once the volume is gone, WaitForGroupFlush): this flush
+            // belongs to none of today's groups, so it neither advances nor faults them. FreeSlots cleared the flag.
+            const bool current = c->EpochResets == resets;
+            if (current)
+                c->EpochFlushInFlight = FALSE;
             c->Diagnostics.EpochFlushTicks += flushTicks;
             if (NT_SUCCESS(status))
             {
                 ++c->Diagnostics.EpochFlushes;
-                AdvanceFrontier(c);
+                if (current)
+                    AdvanceFrontier(c);
             }
             else
             {
                 ++c->Diagnostics.EpochFlushFailures;
-                Fault(c, status); // Keep the boundary for explicit Retry, like a failed drain.
+                if (current)
+                    Fault(c, status); // Keep the boundary for explicit Retry, like a failed drain.
             }
             Publish(c);
             KeSetEvent(&c->Changed, IO_NO_INCREMENT, FALSE);
@@ -2352,6 +2381,12 @@ static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
     if (!NT_SUCCESS(started))
         return started;
     AcquireCache(c);
+    WaitForGroupFlush(c); // As QcRelease: FreeSlots restarts the group numbers.
+    if (c->Gone)
+    {
+        ReleaseCache(c);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
     if (c->Enabled || c->State.DirtyBytes || c->State.InFlightBytes || !NT_SUCCESS(c->State.LastError))
     {
         ReleaseCache(c);
@@ -2665,15 +2700,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
         if (!NT_SUCCESS(status))
             return status;
         AcquireCache(c);
-        // Freeing resets the group counters. A TRIM can seal a group while the cache is
-        // disabled, so drainer zero may still be flushing it; let that finish first (plan 197).
-        while (c->EpochFlushInFlight && !c->Gone)
-        {
-            KeClearEvent(&c->Changed);
-            ReleaseCache(c);
-            KeWaitForSingleObject(&c->Changed, Executive, KernelMode, FALSE, nullptr);
-            AcquireCache(c);
-        }
+        WaitForGroupFlush(c);
         FreeSlots(c);
         Publish(c);
         ReleaseCache(c);
@@ -3445,10 +3472,16 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
         auto writeUsed = c->DirtySlots + c->CleanCount[0];
         const auto admissionLimit = QcAdmissionWriteLimit(
             WriteLimit(c), QcCachePagingPathCount(c) > 0, pagingIo);
-        if (needed > c->Capacity - c->Count && c->Options.Allocation == QcAutomatic && EvictForWrite(c, blocks))
-            continue;
-        if (c->Options.Allocation == QcFixed &&
-            (needed > c->Capacity - c->Count || writeUsed + newWriteOccupancy > admissionLimit) && Evict(c, 0))
+        // Free the whole shortfall in one pass, then recount. Recounting every block of the request after each evicted
+        // one took most of the time to admit a large write into a full cache. Each eviction frees one slot and checks
+        // the protected reads itself; evicting a block of this request only adds to the recount.
+        const auto shortfall = QcWriteShortfall(c->Options, needed, c->Capacity - c->Count,
+                                                writeUsed + newWriteOccupancy, admissionLimit);
+        ULONG evicted = 0;
+        while (evicted < shortfall &&
+               (c->Options.Allocation == QcAutomatic ? EvictForWrite(c, blocks) : Evict(c, 0)))
+            ++evicted;
+        if (evicted)
             continue;
         // Strict (#16): a write that adds dirty data waits while the backlog holds as many separate pieces as
         // the drain completes in about two seconds, so a later flush finishes in seconds. Overwrites of dirty
@@ -4503,6 +4536,96 @@ static void TrimCached(QC_CACHE* c, const DEVICE_DATA_SET_RANGE* ranges, ULONG m
             TrimSlot(c, i, mask, cleanOnly);
     }
 }
+#if QCACHE_LAB_CONTROLS
+// Dispatch. A paging write inside an owned QcRangesLabPaging range stands in for a page-file write, so the checks can
+// drive the forwarded path below without a page file on the test volume. DirectWrite applies the same override.
+bool QcCacheLabPageFileWrite(QC_CACHE* c, PIRP irp)
+{
+    const auto stack = IoGetCurrentIrpStackLocation(irp);
+    if (!ReadNoFence(&c->ForceDirectPaging) || stack->MajorFunction != IRP_MJ_WRITE || !(irp->Flags & IRP_PAGING_IO) ||
+        KeGetCurrentIrql() > APC_LEVEL)
+        return false;
+    const auto first = stack->Parameters.Write.ByteOffset.QuadPart;
+    const auto end = first + stack->Parameters.Write.Length;
+    bool inside = false;
+    KIRQL irql;
+    KeAcquireSpinLock(&c->RangeLock, &irql);
+    if (c->ForceDirectPaging)
+        for (ULONG i = 0; i < c->ForceDirectCount; ++i)
+            if (c->ForceDirect[i].Start <= first && c->ForceDirect[i].Start + c->ForceDirect[i].Length >= end)
+                inside = true;
+    KeReleaseSpinLock(&c->RangeLock, irql);
+    return inside;
+}
+#endif
+// Dispatch, PASSIVE_LEVEL or APC_LEVEL, no lock held: before a page-file write is forwarded past the cache. The file
+// system may just have given the page file clusters of a deleted file whose cached writes are still in RAM (TRIM off,
+// refused by the disk, or not sent yet), and page-file growth does not drain. Written out later, they would overwrite
+// this newer page. So drop them, as TRIM does, and wait only for overlapping lower writes already issued and for reads
+// or copies still using a block. Neither needs another page-out, and nothing unrelated is waited for.
+// False: ordering was switched on meanwhile, so the request takes the ordered path.
+// Nothing dirty or in flight: forward without Mutex, which Configure holds while it allocates (it runs only then).
+bool QcCachePreparePageFileWrite(QC_CACHE* c, LONGLONG first, ULONG length)
+{
+    if (!length || first < 0 || first > MAXLONGLONG - length ||
+        (!ReadNoFence64(reinterpret_cast<volatile LONG64*>(&c->State.DirtyBytes)) &&
+         !ReadNoFence64(reinterpret_cast<volatile LONG64*>(&c->State.InFlightBytes))))
+        return true;
+    const auto end = first + length;
+    bool overlapped = false, waited = false, forward = true;
+    ULONGLONG discarded = 0;
+    AcquireCache(c);
+    for (;;)
+    {
+        if (FlushOrdering(c))
+        {
+            forward = false;
+            break;
+        }
+        bool busy = false;
+        if (c->Capacity)
+            for (auto block = first - first % Chunk; block < end; block += Chunk)
+                for (auto i = c->Buckets[Bucket(c, block)]; i != NoSlot;)
+                {
+                    const auto slot = &c->Slots[i];
+                    const auto next = slot->HashNext;
+                    const auto index = i;
+                    i = next;
+                    if (slot->Offset.QuadPart != block)
+                        continue;
+                    if (slot->InFlight || slot->Filling || (slot->Dirty && slot->Pins))
+                    {
+                        overlapped = busy = true;
+                        continue;
+                    }
+                    if (slot->Dirty)
+                    {
+                        const auto before = c->State.DirtyBytes;
+                        overlapped = true;
+                        TrimSlot(c, index, QcTrimMask(block, first, length));
+                        discarded += before - c->State.DirtyBytes;
+                    }
+                    else
+                        TrimSlot(c, index, 0); // A clean copy is stale too.
+                }
+        if (!busy || c->Gone)
+            break;
+        waited = true;
+        WakeDrainers(c);
+        WaitForChange(c);
+    }
+    if (overlapped)
+    {
+        ++c->Diagnostics.PageFileOverlaps;
+        c->Diagnostics.PageFileDiscardedBytes += discarded;
+        if (waited)
+            ++c->Diagnostics.PageFileOverlapWaits;
+        Publish(c);
+        KeSetEvent(&c->Changed, IO_NO_INCREMENT, FALSE); // A writer may wait for the room this freed.
+    }
+    ReleaseCache(c);
+    return forward;
+}
 // Hands an asynchronous lower TRIM to an offload thread. The caller (inside this
 // TRIM's own ordered processing, with offloads blocked) holds no lock.
 static bool OffloadTrim(QC_CACHE* c, PIRP irp, ULONG fence, LONGLONG low, LONGLONG high)
@@ -4774,12 +4897,7 @@ static bool TryTrim(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes, NTSTATUS* resul
     // lower writes that overlap a trimmed range, NOT all queued payload: waiting for
     // every in-flight batch stalled Eager writes behind each TRIM (plan 158).
     while (TrimOverlapsInFlight(c, ranges, merged) && !c->Gone)
-    {
-        KeClearEvent(&c->Changed);
-        ReleaseCache(c);
-        KeWaitForSingleObject(&c->Changed, Executive, KernelMode, FALSE, nullptr);
-        AcquireCache(c);
-    }
+        WaitForChange(c);
     auto status = c->Gone ? STATUS_DEVICE_NOT_CONNECTED : c->State.LastError;
     const auto mode = static_cast<ULONG>(InterlockedCompareExchange(&c->TrimMode, 0, 0));
     if (FlushOrdering(c) && c->WriteEpoch >= MAXULONGLONG - 2)

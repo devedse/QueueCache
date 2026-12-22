@@ -12,7 +12,7 @@ namespace QueueCache.Developer.Verification;
 public static class PagingOrderScenario
 {
     private const int Block = 4096, Offset = 4 << 20;
-    public const int CheckCount = 9;
+    public const int CheckCount = 11;
     private static CachePagingOrder Order(CacheDiagnostics d) => d.PagingOrder ?? throw new InvalidDataException("Missing V28 paging-order evidence.");
     public static void ValidateBypass(CacheDiagnostics before, CacheDiagnostics after)
     {
@@ -79,18 +79,69 @@ public static class PagingOrderScenario
             throw new IOException("An overlap elsewhere removed an untouched safe range: its next write did not bypass.");
         Bytes(file, Offset, Pattern(pattern));
     }
+    private static CachePageFileOverlap Overlap(CacheDiagnostics d) =>
+        d.PageFileOverlap ?? throw new InvalidDataException("Missing V37 page-file overlap evidence.");
+    /// <summary>Plan 238, ordering off: a page-file write over an older cached write that is not on the disk yet. It is
+    /// forwarded past the cache exactly once, and the older bytes are dropped, never written afterwards.
+    /// <paramref name="issued"/>: the older write was already submitted and held; the page-file write waited until it
+    /// retired, so it reached the disk last.</summary>
+    public static void ValidateOverlap(CacheDiagnostics before, CacheDiagnostics after, bool issued)
+    {
+        var a = Overlap(before); var b = Overlap(after);
+        if (before.FlushOrder is not { Mode: 0 } || after.FlushOrder is not { Mode: 0 } ||
+            after.PagingFileBypasses != before.PagingFileBypasses + 1 || b.Writes != a.Writes + 1)
+            throw new InvalidDataException($"The overlapping page-file write was not recognised once with ordering off. Before: {a}; after: {b}.");
+        if (issued
+            ? b.Waited != a.Waited + 1 || b.DiscardedBytes != a.DiscardedBytes || before.LabGate is not { State: 2, OldRetireSeq: 0 } || after.LabGate is not { OldRetireSeq: > 0 }
+            : b.Waited != a.Waited || b.DiscardedBytes != a.DiscardedBytes + Block)
+            throw new InvalidDataException(issued
+                ? $"The page-file write did not wait for the older write already issued. Before: {a}; after: {b}."
+                : $"The older cached write was not dropped at once. Before: {a}; after: {b}.");
+    }
+    private static async Task<IReadOnlyList<CheckResult>> OverlapAsync(DiskTarget target, CacheDevice d, string path, AlignedFile file,
+        DiskRange range, long offset, string evidence, Action<ulong> gate)
+    {
+        // Everything is on the disk and the cache's memory is freed: the bytes read back are the disk's.
+        void OnDisk(byte[] expected)
+        {
+            d.Control(WriteCacheAction.Flush); d.Control(WriteCacheAction.Disable); d.Control(WriteCacheAction.Release);
+            Bytes(file, offset, expected);
+        }
+        Apply(target, d, DrainAlgorithm.Deferred, ordering: false);
+        d.SetSpecialRanges([range], SpecialRangeKind.LabPaging);
+        file.Write(offset, Pattern(19));
+        var before = d.GetDiagnostics(); MapWrite(path, offset, Pattern(20)); var after = d.GetDiagnostics();
+        RunStorage.AtomicJson(evidence + ".pagefile-overlap-discarded.json", new { Before = before, After = after });
+        ValidateOverlap(before, after, issued: false);
+        OnDisk(Pattern(20));
+
+        Apply(target, d, DrainAlgorithm.Eager, ordering: false);
+        d.SetSpecialRanges([range], SpecialRangeKind.LabPaging); gate(2000);
+        file.Write(offset, Pattern(21)); await Held(d);
+        before = d.GetDiagnostics(); var clock = Stopwatch.StartNew();
+        MapWrite(path, offset, Pattern(22)); var seconds = clock.Elapsed.TotalSeconds; after = d.GetDiagnostics();
+        RunStorage.AtomicJson(evidence + ".pagefile-overlap-issued.json", new { Before = before, After = after, Seconds = seconds });
+        ValidateOverlap(before, after, issued: true);
+        d.Control(WriteCacheAction.LabGate, value: 0);
+        OnDisk(Pattern(22));
+        return
+        [
+            new("flush-order/pagefile-overlap-discarded", "PASS", "Ordering off: a page-file write dropped the older cached write of its sectors; after writing everything out and freeing the cache, the disk held the page-file data."),
+            new("flush-order/pagefile-overlap-waits-for-issued", "PASS", $"Ordering off: a page-file write waited {seconds:F3}s for an older write of its sectors that was already issued, and reached the disk after it.")
+        ];
+    }
     private static void Reset(CacheDevice d)
     {
         d.Control(WriteCacheAction.LabGate, value: 0);
         d.SetSpecialRanges([], SpecialRangeKind.ForceDirect);
         d.Control(WriteCacheAction.Disable); d.Control(WriteCacheAction.Release);
     }
-    private static void Apply(DiskTarget target, CacheDevice d, DrainAlgorithm drain)
+    private static void Apply(DiskTarget target, CacheDevice d, DrainAlgorithm drain, bool ordering = true)
     {
         Reset(d);
         ConfigurationManager.Apply(target, new CacheConfiguration(64, CachePreset.Fast)
         {
-            WriteOrdering = true,
+            WriteOrdering = ordering,
             Options = new(Drain: drain, MaxDirtyAgeMs: 3600000, BatchKiB: 4, Parallelism: 2, RetainWrites: false)
         }, true);
     }
@@ -249,6 +300,7 @@ public static class PagingOrderScenario
             if (Order(final).OverlapFound != 0 || Order(final).TableFull != 0)
                 throw new IOException("Safe-range overlap or unexpected capacity exhaustion was recorded.");
             checks.Add(new("flush-order/paging-no-safe-overlap", "PASS", "No safe-range pending overlap was observed; hooks are cleared on exit."));
+            checks.AddRange(await OverlapAsync(target, d, path, file, c, Offset + 2 * Block, evidence, milliseconds => Gate(milliseconds)));
         }
         finally { Reset(d); }
         return checks;

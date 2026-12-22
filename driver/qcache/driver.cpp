@@ -1032,6 +1032,7 @@ static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP ir
     QC_DIAGNOSTICS diagnostics;
     QcCacheDiagnostics(&ext->Cache, &diagnostics);
     auto returned = outputLength >= sizeof(diagnostics) ? sizeof(diagnostics) :
+        outputLength >= QcDiagnosticsV36Size ? QcDiagnosticsV36Size :
         outputLength >= QcDiagnosticsV35Size ? QcDiagnosticsV35Size :
         outputLength >= QcDiagnosticsV34Size ? QcDiagnosticsV34Size :
         outputLength >= QcDiagnosticsV33Size ? QcDiagnosticsV33Size :
@@ -1082,7 +1083,8 @@ static __declspec(noinline) NTSTATUS DiagnosticsReply(QC_EXTENSION* ext, PIRP ir
         returned == QcDiagnosticsV28Size ? 28 : returned == QcDiagnosticsV29Size ? 29 :
         returned == QcDiagnosticsV30Size ? 30 : returned == QcDiagnosticsV31Size ? 31 :
         returned == QcDiagnosticsV32Size ? 32 : returned == QcDiagnosticsV33Size ? 33 :
-        returned == QcDiagnosticsV34Size ? 34 : returned == QcDiagnosticsV35Size ? 35 : 36;
+        returned == QcDiagnosticsV34Size ? 34 : returned == QcDiagnosticsV35Size ? 35 :
+        returned == QcDiagnosticsV36Size ? 36 : 37;
     diagnostics.Size = static_cast<ULONG>(returned);
     RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &diagnostics, returned);
     IoReleaseRemoveLock(&ext->RemoveLock, irp);
@@ -1273,7 +1275,11 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
 #if QCACHE_LAB_CONTROLS
         !(DiagnosticMode & 4) &&
 #endif
-        QcCacheRecordPagingIo(&ext->Cache, irp);
+        (QcCacheRecordPagingIo(&ext->Cache, irp)
+#if QCACHE_LAB_CONTROLS
+         || QcCacheLabPageFileWrite(&ext->Cache, irp)
+#endif
+        );
 #endif
     if (stack->MajorFunction == IRP_MJ_PNP)
     {
@@ -1493,7 +1499,11 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
     // forwarded requests, like observations.
     // Ordered page-file writes need the safe-range fence/learning path. Page-ins
     // still bypass the worker so lower drivers can fault pages while it waits.
-    if (pagingFile && (stack->MajorFunction != IRP_MJ_WRITE || ReadNoFence(&ext->Cache.FlushOrderMode) == 0))
+    // An unordered page-file write first drops older cached data for its own sectors (QcCachePreparePageFileWrite).
+    if (pagingFile && (stack->MajorFunction != IRP_MJ_WRITE ||
+                       (ReadNoFence(&ext->Cache.FlushOrderMode) == 0 &&
+                        QcCachePreparePageFileWrite(&ext->Cache, stack->Parameters.Write.ByteOffset.QuadPart,
+                                                    stack->Parameters.Write.Length))))
     {
         InterlockedIncrement64(&ext->Cache.PagingFileBypasses);
         return Forward(ext, irp);

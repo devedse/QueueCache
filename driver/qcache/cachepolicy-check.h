@@ -245,3 +245,16 @@ static_assert(QcForwardOffWorker(IRP_MJ_PNP) && QcForwardOffWorker(IRP_MJ_SHUTDO
                   !QcForwardOffWorker(IRP_MJ_POWER) && !QcForwardOffWorker(IRP_MJ_READ) &&
                   !QcForwardOffWorker(IRP_MJ_WRITE) && !QcForwardOffWorker(IRP_MJ_FLUSH_BUFFERS),
               "Only range-less PnP/shutdown/control requests are called from the lower-call work item");
+
+// The eviction shortfall of a write (QcWriteShortfall): one eviction frees one slot, and with a fixed allocation also
+// one block of the write pool, so the larger of the two is enough and zero means the preflight needs none.
+constexpr bool WriteShortfallChecks()
+{
+    auto automatic = QcDefaultOptions(), fixed = QcDefaultOptions();
+    fixed.Allocation = QcFixed;
+    return QcWriteShortfall(automatic, 256, 256, 900, 100) == 0 && QcWriteShortfall(automatic, 256, 0, 0, 100) == 256 &&
+        QcWriteShortfall(automatic, 256, 255, 900, 100) == 1 && QcWriteShortfall(fixed, 1, 1, 100, 100) == 0 &&
+        QcWriteShortfall(fixed, 1, 1, 101, 100) == 1 && QcWriteShortfall(fixed, 8, 2, 103, 100) == 6 &&
+        QcWriteShortfall(fixed, 8, 6, 109, 100) == 9;
+}
+static_assert(WriteShortfallChecks(), "Write eviction shortfall regression");

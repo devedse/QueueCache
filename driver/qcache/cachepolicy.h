@@ -76,6 +76,14 @@ constexpr ULONG QcAdmissionWriteLimit(ULONG writeLimit, bool, bool)
     // retain the full quota; no unused paging reserve is held in nonpaged RAM.
     return writeLimit;
 }
+// Clean blocks a write must evict before its preflight can pass. Each eviction frees one slot; with a fixed
+// allocation it evicts retained writes, so it also lowers the write pool's use by one.
+constexpr ULONG QcWriteShortfall(const QC_OPTIONS& o, ULONG needed, ULONG freeSlots, ULONG writeUse, ULONG writeLimit)
+{
+    const ULONG slots = needed > freeSlots ? needed - freeSlots : 0;
+    const ULONG pool = o.Allocation == QcFixed && writeUse > writeLimit ? writeUse - writeLimit : 0;
+    return slots > pool ? slots : pool;
+}
 // Strict (#16): a flush writes out every dirty block before it completes, and the drain needs at least
 // one disk write for each separate piece of unwritten data. So Strict holds at most the pieces its
 // drain completes in QcStrictFlushTargetMs at the measured rate (0: not measured yet, then

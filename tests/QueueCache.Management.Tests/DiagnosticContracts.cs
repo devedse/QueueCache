@@ -38,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 237, "plan 237 adds the owned Lab device power check");
+        Check(VerificationPlan.Version == 238, "plan 238 adds two page-file overlap checks with ordering off");
         RunDisableRetryContracts(Check, Reject);
         var managedOwner = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
         Check(SystemPreflightGuard.ManagedOwnerRefusal('Q', null) is null &&
@@ -334,7 +334,7 @@ internal static class DiagnosticContracts
         // The V35 fixture has one sent failure and one dropped request, but no lower status.
         Check(v35.OrderedTrims is { Failures: 1, Dropped: 1 } && v35.LastOrderedTrimFailure is null,
             "V35 has no failure detail even when the counter is nonzero");
-        var failureWire = new byte[CacheDiagnostics.CurrentWireSize];
+        var failureWire = new byte[CacheDiagnostics.OrderedTrimFailureWireSize];
         admissionWire.CopyTo(failureWire, 0);
         BinaryPrimitives.WriteUInt32LittleEndian(failureWire, 36);
         BinaryPrimitives.WriteUInt32LittleEndian(failureWire.AsSpan(4), 1768);
@@ -373,6 +373,19 @@ internal static class DiagnosticContracts
         Reject(() => CacheDiagnostics.Decode(failureWire));
         TrimFailure(0, 0, 0, 0);
         Check(CacheDiagnostics.Decode(failureWire).LastOrderedTrimFailure is null, "a drop alone supplies no lower status");
+        var withoutFailure = CacheDiagnostics.Decode(failureWire);
+        var overlapWire = new byte[CacheDiagnostics.PageFileOverlapWireSize];
+        failureWire.CopyTo(overlapWire, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(overlapWire, 37);
+        BinaryPrimitives.WriteUInt32LittleEndian(overlapWire.AsSpan(4), 1792);
+        for (var i = 0; i < 3; ++i)
+            BinaryPrimitives.WriteUInt64LittleEndian(overlapWire.AsSpan(1768 + i * 8), (ulong)(3 - i) << (i == 1 ? 12 : 0));
+        var v37 = CacheDiagnostics.Decode(overlapWire);
+        Check(withoutFailure.PageFileOverlap is null && v37.PageFileOverlap == new CachePageFileOverlap(3, 8192, 1) &&
+            (v37 with { PageFileOverlap = null }) == withoutFailure, "V37 appends the page-file overlap counters after unchanged V36");
+        Reject(() => CacheDiagnostics.Decode(overlapWire[..^1]));
+        BinaryPrimitives.WriteUInt64LittleEndian(overlapWire.AsSpan(1784), 4);
+        Reject(() => CacheDiagnostics.Decode(overlapWire)); // More waits than overlapping writes.
         Reject(() => CacheDiagnostics.Decode(admissionWire[..^1]));
         Reject(() => CacheDiagnostics.Decode(admissionWire[..1704]));
         BinaryPrimitives.WriteUInt32LittleEndian(admissionWire, 34);
@@ -456,6 +469,22 @@ internal static class DiagnosticContracts
             Reject(() => PagingOrderScenario.ValidateLearnFinished(learnPending, wrong));
         var clearing = pagingBefore with { PagingOrder = pagingBefore.PagingOrder with
             { Clears = 1, SafeRanges = 0, LastClearReason = 7 } };
+        // Plan 238: with ordering off, a page-file write drops older cached data or waits for the write already issued.
+        var overlapBefore = learnBefore with { FlushOrder = learnBefore.FlushOrder! with { Mode = 0 }, PagingFileBypasses = 5,
+            PageFileOverlap = new(2, 4096, 0), LabGate = new(2, 1, 10, 11, 0, 0, 0, 0) };
+        var overlapDropped = overlapBefore with { PagingFileBypasses = 6, PageFileOverlap = new(3, 8192, 0) };
+        PagingOrderScenario.ValidateOverlap(overlapBefore, overlapDropped, issued: false);
+        var overlapWaited = overlapBefore with { PagingFileBypasses = 6, PageFileOverlap = new(3, 4096, 1), LabGate = overlapBefore.LabGate! with { State = 3, OldRetireSeq = 12 } };
+        PagingOrderScenario.ValidateOverlap(overlapBefore, overlapWaited, issued: true);
+        foreach (var (badOverlap, issued) in new (CacheDiagnostics, bool)[]
+        {
+            (overlapBefore, false), (overlapWaited, false), (overlapDropped, true), // Not recognised, or the other outcome.
+            (overlapDropped with { PagingFileBypasses = 5 }, false), (overlapDropped with { PageFileOverlap = null }, false),
+            (overlapDropped with { PageFileOverlap = new(3, 4096, 0) }, false), (overlapDropped with { FlushOrder = overlapDropped.FlushOrder! with { Mode = 1 } }, false),
+            (overlapWaited with { LabGate = overlapWaited.LabGate! with { OldRetireSeq = 0 } }, true), // It overtook the older write.
+            (overlapWaited with { PageFileOverlap = new(3, 4096, 0) }, true)
+        })
+            Reject(() => PagingOrderScenario.ValidateOverlap(overlapBefore, badOverlap, issued));
         PagingOrderScenario.ValidateClear(pagingBefore, clearing, 7);
         Reject(() => PagingOrderScenario.ValidateClear(pagingBefore, clearing, 9));
         // Plan 220: only the overlapping part is removed, so ranges may remain (one more when a range split).
@@ -716,11 +745,11 @@ internal static class DiagnosticContracts
             drainStart.AddMilliseconds(250), drainStart.AddSeconds(140)));
         Reject(() => TelemetryCoverage.Validate(completeDrain.Where((_, i) => i is < 60 or > 63).ToArray(),
             drainStart.AddMilliseconds(250), drainStart.AddSeconds(140)));
-        Check(VerificationPlan.Integrity(new("Q:", "flush-order")).SequenceEqual([new IntegrityCase("flush-order-v236", "flush-order")]) &&
+        Check(VerificationPlan.Integrity(new("Q:", "flush-order")).SequenceEqual([new IntegrityCase("flush-order-v238", "flush-order")]) &&
             VerificationPlan.InjectsLabFaults("flush-order"), "ordering suite runs only its owned checks and records deliberate fault recovery");
         var orderCampaign = VerificationCampaignPlan.Create(new(new("Q:", "quick", Repeats: 1), "experiment", "W:", FocusSuite: "flush-order", PauseBackingCache: true));
         Check(orderCampaign.Count == 1 && orderCampaign[0].Role == CampaignTargetRole.NtfsLab &&
-            orderCampaign[0].ExpectedCases.SequenceEqual(["flush-order-v236"]), "ordering experiment pauses the backing cache and targets only the disposable lab role");
+            orderCampaign[0].ExpectedCases.SequenceEqual(["flush-order-v238"]), "ordering experiment pauses the backing cache and targets only the disposable lab role");
         var orderRecovery = new RecoverySnapshot(1, new DiskTarget('Q', 99990, 8L << 30, "fixture"),
             new(0, 0, 8UL << 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), false, "[]", DateTimeOffset.UnixEpoch, "fixture", FlushOrderMode: 0);
         Check(VerificationWorker.RestorationMismatches(orderRecovery, orderRecovery.State, orderRecovery.State, "[]", 0,
