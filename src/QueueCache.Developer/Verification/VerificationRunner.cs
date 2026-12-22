@@ -891,7 +891,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                 var sorted = values.Order().ToArray();
                 return (sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2;
             }
-            storage.Write("aggregates.json", performance.GroupBy(c => new { c.Workload, c.Allocation, c.Drain, c.DelayMs, c.QueueDepth, c.Writer, c.ApplicationFlush, c.Resident, c.Timing, c.Threads, c.CopyFlags, c.BatchKiB, c.Parallelism })
+            storage.Write("aggregates.json", performance.GroupBy(c => c.Configuration)
                 .Select(g => new
                 {
                     Configuration = g.Key,

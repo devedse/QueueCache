@@ -753,7 +753,13 @@ public sealed partial class DashboardMonitor : ObservableObject
         var record = disk.Record;
         var definition = record.Definition;
         var expected = ManagedDiskExpected.From(record.Runtime!);
-        var listed = await Caches.ListAsync();
+        IReadOnlyList<VolumeDescription> listed;
+        try { listed = await Caches.ListAsync(); }
+        catch (Exception ex)
+        {
+            disk.Notify("Cannot open the cache settings, because reading the volumes failed: " + ex.Message, NoticeSeverity.Error);
+            return;
+        }
         var descriptor = listed.SingleOrDefault(v => record.VolumePath?.Equals(v.VolumePath, StringComparison.OrdinalIgnoreCase) == true)
             ?? new VolumeDescription(definition.PreferredLetter + ":", definition.Label, "NTFS", checked((long)definition.CapacityBytes),
                 record.VolumePath ?? @"\\?\Volume{00000000-0000-0000-0000-000000000000}\", record.PhysicalDiskNumber ?? 0, "Disk image", "remembered disk image",

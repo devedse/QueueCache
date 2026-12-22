@@ -431,6 +431,10 @@ Unsent drops and successful sends leave the last failure intact. The record
 is null before any failure and on older drivers, where a new failure reports
 status unavailable. All 28 ordering checks remain mandatory.
 
+Plan 240 changes only `aggregates.json`: a median now combines repeats of exactly one
+configuration. Earlier plans merged the stages of the `cache-layout` suites and the two
+write-buffer variants of `sequential-resident`. Results per case were always correct.
+
 Plan 239 changes two `ordering-faults` checks that failed for reasons outside the driver:
 
 - After Retry, a check may wait up to 5 s for the cache to become clean, but only if

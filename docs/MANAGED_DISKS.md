@@ -209,7 +209,7 @@ one-shot; startup and later Start operations never repeat it.
 | `disk export <id> --path <new.vhdx>` | Verified standalone export; startup pointer unchanged |
 | `disk export <id> --path <new.vhdx> --commit` | Use verified export as the committed startup image |
 | `disk format <id> --accept-erase [--label Name]` | Erase the exact owned NTFS volume; for image-in-RAM this changes only RAM until Save |
-| `disk cache <id> --budget-mib N --preset Strict` | Apply/remember backed-image cache settings; all ordinary allocation/drain options are available |
+| `disk cache <id> --budget-mib N --preset Strict` | Apply/remember backed-image cache settings; all ordinary allocation/drain options are available. Write ordering keeps its stored value unless `--write-ordering` or `--write-ordering false` is given |
 | `disk configure <id> --letter S --label Name [--size-mib N]` | Edit a stopped creation recipe; capacity changes apply only to a fresh pure RAM creation, never an existing image |
 | `disk startup <id> --enabled true` | Remember automatic startup without starting/formatting immediately |
 | `disk startup <id> --save-before-stop true --save-on-shutdown false` | Image-in-RAM stop policy and optional save at shutdown ([below](#saving-at-shutdown)) |

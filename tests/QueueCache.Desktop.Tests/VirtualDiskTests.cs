@@ -46,7 +46,8 @@ internal static class VirtualDiskTests
     {
         var disks = DiskFixture.Sample();
         var dialogs = new FakeDialogs();
-        var monitor = new DashboardMonitor(new VolumeFixture(), disks, dialogs, availableRam: () => 8UL << 30, usedLetters: () => new HashSet<char>());
+        var volumes = new VolumeFixture();
+        var monitor = new DashboardMonitor(volumes, disks, dialogs, availableRam: () => 8UL << 30, usedLetters: () => new HashSet<char>());
         Settle(monitor.RefreshAsync());
         var image = monitor.VirtualDisks.Single(d => d.IsImage);
         var ram = monitor.VirtualDisks.Single(d => d.IsRamDisk);
@@ -95,6 +96,16 @@ internal static class VirtualDiskTests
         Settle(image.FormatCommand.ExecuteAsync(null));
         Check(dialogs.Asked[^1].Message.Contains("only the RAM copy") && dialogs.Asked[^1].Message.Contains("imported image remains unchanged") &&
               disks.Requests[^1] is { Action: ManagedDiskAction.Format, AcceptErase: true }, "Format explains that the image file is unchanged until saved");
+
+        // Opening the cache settings reads the volumes first; a failure there is reported on the disk, not thrown.
+        volumes.InventoryFailure = new TimeoutException("Windows did not list the volumes.");
+        dialogs.LastCacheEditor = null;
+        Settle(cached.EditCacheCommand.ExecuteAsync(null));
+        Check(dialogs.LastCacheEditor is null && cached.NoticeSeverity == NoticeSeverity.Error &&
+              cached.NoticeText!.Contains("Windows did not list the volumes."), "a failed volume list is reported instead of opening the cache settings");
+        volumes.InventoryFailure = null;
+        Settle(cached.EditCacheCommand.ExecuteAsync(null));
+        Check(dialogs.LastCacheEditor is not null, "the cache settings open once the volumes can be read");
 
         dialogs.Answers.Enqueue("forget");
         Settle(cached.ForgetCommand.ExecuteAsync(null));

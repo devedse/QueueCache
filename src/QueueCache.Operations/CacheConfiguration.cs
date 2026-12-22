@@ -17,6 +17,11 @@ public sealed record CacheConfiguration(int BudgetMiB = 4096, CachePreset Preset
     /// RAM until everything before an application flush is on the disk, to keep NTFS undamaged after a crash.
     /// Null keeps the driver's current mode, which <see cref="WriteCacheState"/> does not report.</summary>
     public bool? WriteOrdering { get; init; }
+
+    /// <summary>Null means "not named here". A disk image's cache starts on a new device each time, so its stored
+    /// settings must keep the earlier choice instead of losing it. Strict has no write ordering.</summary>
+    public CacheConfiguration KeepingWriteOrdering(CacheConfiguration? stored) =>
+        WriteOrdering is null && Preset == CachePreset.Fast && stored?.WriteOrdering is { } kept ? this with { WriteOrdering = kept } : this;
     public static CacheConfiguration FromState(WriteCacheState state, CacheDiagnostics? diagnostics = null) =>
         new((int)(state.BudgetBytes >> 20), state.UnsafeDefer ? CachePreset.Fast : CachePreset.Strict, state.Enabled)
         {

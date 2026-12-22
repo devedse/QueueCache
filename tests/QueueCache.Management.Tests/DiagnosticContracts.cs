@@ -38,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 239, "plan 239 makes two ordering-faults checks independent of disk layout and NTFS timing");
+        Check(VerificationPlan.Version == 240, "plan 240 keeps layout stages and write buffers apart in the medians");
         RunDisableRetryContracts(Check, Reject);
         var managedOwner = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
         Check(SystemPreflightGuard.ManagedOwnerRefusal('Q', null) is null &&
@@ -1887,6 +1887,13 @@ internal static class DiagnosticContracts
     /// <summary>Plan 120: RAM write reference with memory-copy probes, and the cached read attribution suite.</summary>
     private static void ReadMissContracts(Action<bool, string> check, Action<Action> reject)
     {
+        // Plan 240: a median combines only repeats of one configuration, never layout stages or write buffers.
+        foreach (var suite in new[] { "cache-layout", "cache-layout-reset", "cache-layout-steady", "cache-layout-full", "sequential-resident", "performance" })
+        {
+            var planned = VerificationPlan.Performance(new("Q:", suite, BudgetMiB: 2048, Repeats: 3, DiskSpd: Environment.ProcessPath));
+            check(planned.Count > 0 && planned.GroupBy(c => c.Configuration).All(g => g.Select(c => c.Repeat).Distinct().Count() == g.Count() &&
+                g.Select(c => (c.Layout, c.PrecomputedWriteBuffer)).Distinct().Count() == 1), $"{suite} medians combine only repeats");
+        }
         var options = new VerificationOptions("Q:", "cache-read-misses", BudgetMiB: 2048, Repeats: 3, DiskSpd: Environment.ProcessPath);
         VerificationPlan.Validate(options);
         var cases = VerificationPlan.Performance(options);

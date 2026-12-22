@@ -27,7 +27,17 @@ internal static class ViewTests
         }
         Application.Current!.RequestedThemeVariant = ThemeVariant.Default;
         ChartHover();
+        ClosingTheWindow();
         Console.WriteLine("View contracts passed; screenshots in " + Path.GetFullPath(output));
+    }
+
+    // Closing the window keeps QueueCache in the notification area, but Windows shutting down must not be refused.
+    private static void ClosingTheWindow()
+    {
+        Check(MainWindow.ClosesToTray(false, WindowCloseReason.WindowClosing), "the user closing the window hides it");
+        Check(!MainWindow.ClosesToTray(false, WindowCloseReason.OSShutdown) && !MainWindow.ClosesToTray(false, WindowCloseReason.ApplicationShutdown),
+            "Windows shutting down or signing out closes the window");
+        Check(!MainWindow.ClosesToTray(true, WindowCloseReason.WindowClosing), "closing from code closes the window");
     }
 
     // The activity chart draws only thin lines; the whole plot must still take the pointer, or the values

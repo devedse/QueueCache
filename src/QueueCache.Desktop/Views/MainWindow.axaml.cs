@@ -81,11 +81,16 @@ public sealed partial class MainWindow : Window
             Navigation.SelectedItem = item;
     }
 
+    /// <summary>Only the user closing the window hides it. Cancelling the close when Windows shuts down or the user
+    /// signs out would refuse that shutdown.</summary>
+    internal static bool ClosesToTray(bool programmatic, WindowCloseReason reason) =>
+        !programmatic && reason is not (WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown);
+
     private void OnClosing(object? sender, WindowClosingEventArgs e)
     {
         if (Shell is not { } shell)
             return;
-        if (!exiting && shell.Settings.KeepRunningInTray && !e.IsProgrammatic)
+        if (!exiting && shell.Settings.KeepRunningInTray && ClosesToTray(e.IsProgrammatic, e.CloseReason))
         {
             // Closing the window keeps QueueCache in the notification area (Settings can turn this off).
             e.Cancel = true;

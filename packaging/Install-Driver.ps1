@@ -669,6 +669,7 @@ function Resume-ManagedService
     finally { $broker.Dispose() }
 }
 $activating = $false
+$resumeService = $false
 try
 {
     if (-not [Environment]::Is64BitProcess)
@@ -698,6 +699,8 @@ try
             throw '-TrustTestCertificate (setup /TRUSTTESTCERTIFICATE) is for test-signed lab builds. This production build never trusts a certificate.'
         }
     }
+    $brokerWasRunning = (Get-Service -Name 'QueueCache.ManagedDisks' -ErrorAction SilentlyContinue).Status -eq 'Running'
+    $resumeService = -not $Uninstall -and $brokerWasRunning
     Native $controller @('--managed-update-preflight')
     if ($Uninstall)
     {
@@ -824,9 +827,11 @@ try
     # loaded. SCM uses the new ImagePath on the next boot; no live replacement.
     $relative = "System32\drivers\QueueCache-$($metadata.version)-$($hash.Substring(0,12)).sys"
     $destination = Join-Path $env:windir $relative
-    if (-not (Test-Path -LiteralPath $destination))
+    # The name holds the version and hash, so only this content belongs in it. A power loss during an earlier attempt
+    # can leave a damaged copy: replace it. Windows refuses that while such a file is loaded, and setup then stops.
+    if (-not (Test-Path -LiteralPath $destination) -or (Get-FileHash -LiteralPath $destination).Hash -ne $hash)
     {
-        Copy-Item -LiteralPath $source -Destination $destination
+        Copy-Item -LiteralPath $source -Destination $destination -Force
     }
     if ((Get-FileHash -LiteralPath $destination).Hash -ne $hash) { throw 'Staged driver verification failed.' }
     # The driver's System log events take their text from its message table (qcachemsg.mc). Point
@@ -851,6 +856,7 @@ try
         Write-Output 'Test certificate trusted (/TRUSTTESTCERTIFICATE).'
     }
     UpdatePath $false
+    $resumeService = $false # From here the service waits for the restart that loads the new drivers.
     Set-DriverRestartPending
     & $controller --managed-provider-install "$package\ramdisk\qcramdisk.inf"
     if ($LASTEXITCODE -notin @(0, 3010)) { throw "RAM provider installation failed: $LASTEXITCODE" }
@@ -923,6 +929,12 @@ catch
     if (-not $activating)
     {
         Write-Output 'Setup stopped before changing the boot filter registration.'
+        if ($resumeService)
+        {
+            # The preflight stopped the service. The loaded drivers are unchanged, so virtual disks can be used again.
+            try { Resume-ManagedService; Write-Output 'Managed service running again.' }
+            catch { Write-Output "The managed service did not start again: $_. Restart Windows to use virtual disks." }
+        }
         exit 41
     }
     try

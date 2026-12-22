@@ -117,10 +117,14 @@ internal sealed class VolumeFixture : ICacheTaskService
     public Exception? ChangeFailure;
     /// <summary>Thrown by Q:'s state reads: the driver does not answer.</summary>
     public Exception? ReadFailure;
+    /// <summary>Thrown by the volume inventory, as Windows' storage queries do when they fail or time out.</summary>
+    public Exception? InventoryFailure;
 
     public Task<IReadOnlyList<VolumeDescription>> ListAsync()
     {
         InventoryReads++;
+        if (InventoryFailure is not null)
+            return Task.FromException<IReadOnlyList<VolumeDescription>>(InventoryFailure);
         return PendingInventory?.Task ?? Task.FromResult<IReadOnlyList<VolumeDescription>>(Volumes.ToArray());
     }
     public BrokerStartup Startup = BrokerStartup.Running;

@@ -49,11 +49,13 @@ public sealed partial class WindowsManagedDiskEngine
                     message = record.Definition.Mode == ManagedDiskMode.ImageInRam ? "RAM copy formatted. Save a checkpoint to retain this change; the source image is preserved." : "Owned NTFS volume formatted."; break;
                 case ManagedDiskAction.ChangeCache:
                     if (record.Definition.Mode != ManagedDiskMode.CachedVhdx || request.Cache is null) throw new IOException("Only a backed VHDX has an independent cache configuration.");
-                    request.Cache.Validate(request.AcceptVolatileWrites);
-                    var changed = record.Definition with { Cache = request.Cache, AcceptVolatileWrites = request.AcceptVolatileWrites };
+                    // A request that does not name write ordering keeps the choice stored for this disk.
+                    var settings = request.Cache.KeepingWriteOrdering(record.Definition.Cache);
+                    settings.Validate(request.AcceptVolatileWrites);
+                    var changed = record.Definition with { Cache = settings, AcceptVolatileWrites = request.AcceptVolatileWrites };
                     changed.Validate();
                     if (record.Runtime!.State != ManagedDiskState.Stopped)
-                    { ValidateLive(entry); await CacheTasks.SaveAsync(changed.PreferredLetter + ":", request.Cache, false, request.AcceptVolatileWrites, token: token, managedOwner: record.ResourceId); }
+                    { ValidateLive(entry); await CacheTasks.SaveAsync(changed.PreferredLetter + ":", settings, false, request.AcceptVolatileWrites, token: token, managedOwner: record.ResourceId); }
                     Update(entry, entry.Record with { Definition = changed }); message = "Backing-volume cache settings applied and remembered."; break;
                 case ManagedDiskAction.SetStartup:
                     var startup = record.Definition with { StartAtBoot = request.StartAtBoot ?? record.Definition.StartAtBoot,

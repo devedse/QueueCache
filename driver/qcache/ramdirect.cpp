@@ -56,12 +56,12 @@ static void Note(QC_RAM_BINDING* binding, ULONG reason, ULONG detail = 0)
     if (InterlockedCompareExchange(&binding->Reason, static_cast<LONG>(reason), 0) == 0)
         binding->Detail = detail;
 }
-// Writes only; reads stay Direct. Waits for Direct writes already past their check.
+// Writes only; reads stay Direct. Waits for Direct writes already past their check, also when writes were not on: a
+// bind may be turning them on at this moment, and one could then have passed its check before SnapshotSeen was set.
 static void EndWrites(QC_RAM_BINDING* binding, ULONG reason)
 {
-    if (!(InterlockedAnd(&binding->Access, ~static_cast<LONG>(QcRamDirectWrites)) & QcRamDirectWrites))
-        return;
-    Note(binding, reason);
+    if (InterlockedAnd(&binding->Access, ~static_cast<LONG>(QcRamDirectWrites)) & QcRamDirectWrites)
+        Note(binding, reason);
     LARGE_INTEGER interval = {};
     interval.QuadPart = -10; // 1 us
     while (ReadNoFence(&binding->Writing))
@@ -237,8 +237,9 @@ QcRamDirectResult QcRamDirectTransfer(QC_RAM_BINDING* binding, PIRP irp)
             }
             else
             {
-                InterlockedIncrement(&binding->Writing); // Before re-checking Access: see EndWrites.
-                if ((InterlockedOr(&binding->Access, 0) & QcRamDirectWrites) && QcRamStoreBeginWrite(store) == QcRamAdmission::Admitted)
+                InterlockedIncrement(&binding->Writing); // Before re-checking Access and SnapshotSeen: see EndWrites.
+                if ((InterlockedOr(&binding->Access, 0) & QcRamDirectWrites) && !ReadNoFence(&binding->SnapshotSeen) &&
+                    QcRamStoreBeginWrite(store) == QcRamAdmission::Admitted)
                 {
                     QcRamStoreChanged(store);
                     Copy(binding, store, at, buffer, length, true);
@@ -273,7 +274,7 @@ void QcRamDirectObserveControl(QC_RAM_BINDING* binding, ULONG code)
     if (code == QcVolsnapFlushAndHoldWrites)
     {
         // A shadow copy is being taken: its copy-on-write lives below this filter.
-        binding->SnapshotSeen = TRUE;
+        InterlockedExchange(&binding->SnapshotSeen, TRUE); // Before EndWrites looks for Direct writes.
         EndWrites(binding, QcRamDirectSnapshot);
         return;
     }
@@ -382,7 +383,7 @@ void QcRamDirectBind(QC_RAM_BINDING* binding, PDEVICE_OBJECT lower, const GUID& 
         return;
 
     // Identity and stack checks send requests down the stacks: no lock may be held.
-    bool writes = !(flags & QcRamDirectBindReadsOnly) && !binding->SnapshotSeen;
+    bool writes = !(flags & QcRamDirectBindReadsOnly) && !ReadNoFence(&binding->SnapshotSeen);
     ULONG reason = writes ? QcRamDirectNoReason : QcRamDirectSnapshot, detail = 0;
     UCHAR extentBuffer[sizeof(QC_VOLUME_DISK_EXTENTS) + sizeof(QC_DISK_EXTENT)] = {};
     auto extents = reinterpret_cast<QC_VOLUME_DISK_EXTENTS*>(extentBuffer);
@@ -471,6 +472,9 @@ void QcRamDirectBind(QC_RAM_BINDING* binding, PDEVICE_OBJECT lower, const GUID& 
         if (!writes)
             Note(binding, reason, detail);
         InterlockedExchange(&binding->Access, static_cast<LONG>(QcRamDirectReads | (writes ? QcRamDirectWrites : 0)));
+        // A shadow copy may have started since SnapshotSeen was read above, while writes were still off.
+        if (writes && ReadNoFence(&binding->SnapshotSeen))
+            EndWrites(binding, QcRamDirectSnapshot);
     }
     ExReleaseFastMutex(&ViewLock);
     Release(view);

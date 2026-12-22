@@ -66,7 +66,7 @@ struct QC_RAM_BINDING
     PIO_REMOVE_LOCK RemoveLock; // The device's; a pending Direct read holds it until completion.
     ULONGLONG Offset, Length; // Volume extent on the RAM disk.
     UCHAR Signature[8];       // Boot sector OEM name at bind; BitLocker changes it.
-    BOOLEAN SnapshotSeen;     // A flush-and-hold passed this volume (sticky).
+    volatile LONG SnapshotSeen; // A flush-and-hold passed this volume (sticky); no Direct write starts after it.
     QC_RAM_VIEW* View;        // Registry lock.
     GUID Resource;
     WCHAR Driver[32];

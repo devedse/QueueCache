@@ -133,6 +133,12 @@ new CacheConfiguration(8192).Validate(true);
 Reject(() => new CacheConfiguration(131073).Validate(true), "oversized configuration budget");
 Reject(() => new CacheConfiguration(64, (CachePreset)99).Validate(true), "unknown preset");
 new CacheConfiguration(64) { WriteOrdering = true }.Validate(true);
+// A disk image's stored cache keeps its write ordering when a change does not name it ("qcache disk cache --budget-mib").
+var storedOrdering = new CacheConfiguration(64) { WriteOrdering = true };
+Check(new CacheConfiguration(128).KeepingWriteOrdering(storedOrdering) is { BudgetMiB: 128, WriteOrdering: true } &&
+    new CacheConfiguration(128) { WriteOrdering = false }.KeepingWriteOrdering(storedOrdering).WriteOrdering == false &&
+    new CacheConfiguration(128, CachePreset.Strict).KeepingWriteOrdering(storedOrdering).WriteOrdering is null &&
+    new CacheConfiguration(128).KeepingWriteOrdering(null).WriteOrdering is null, "an unnamed write-ordering choice keeps the stored one");
 new CacheConfiguration(64, CachePreset.Strict) { WriteOrdering = false }.Validate(false);
 Reject(() => new CacheConfiguration(64, CachePreset.Strict) { WriteOrdering = true }.Validate(false), "write ordering is Fast-only");
 Check(CacheConfiguration.FromState(confirmed).WriteOrdering is null, "a configuration rebuilt from state alone keeps the driver's ordering");

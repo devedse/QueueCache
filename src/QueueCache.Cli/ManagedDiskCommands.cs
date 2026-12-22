@@ -250,14 +250,16 @@ internal static class ManagedDiskCommands
         public readonly Option<int> Low = new("--low-percent") { DefaultValueFactory = _ => 40 }, High = new("--high-percent") { DefaultValueFactory = _ => 80 },
             Age = new("--max-dirty-age-ms") { DefaultValueFactory = _ => 5000 }, Idle = new("--idle-ms") { DefaultValueFactory = _ => 250 },
             Batch = new("--batch-kib") { DefaultValueFactory = _ => 2048 }, Parallel = new("--drain-parallelism") { DefaultValueFactory = _ => 8 };
+        public readonly Option<bool> Ordering = new("--write-ordering") { Description = "Fast only: keep later writes in RAM until everything before an application flush is on the disk, so NTFS stays undamaged after a crash. Not given: a new disk starts with it off, 'disk cache' keeps the disk's current choice. Turn it off with --write-ordering false." };
         private readonly Option[] options;
         public CacheBinding(Command command)
         {
-            options = [Budget, Preset, Accept, Disabled, Allocation, WritePercent, Drain, Discard, NoPromotion, Low, High, Age, Idle, Batch, Parallel];
+            options = [Budget, Preset, Accept, Disabled, Allocation, WritePercent, Drain, Discard, NoPromotion, Low, High, Age, Idle, Batch, Parallel, Ordering];
             foreach (var option in options) command.Options.Add(option);
         }
         public bool WasSpecified(ParseResult p) => options.Any(o => p.GetResult(o) is { Implicit: false });
         public CacheConfiguration Read(ParseResult p) => new(p.GetValue(Budget), p.GetValue(Preset), !p.GetValue(Disabled))
-        { Options = new(p.GetValue(Allocation), p.GetValue(WritePercent), !p.GetValue(Discard), !p.GetValue(NoPromotion), p.GetValue(Drain), p.GetValue(Low), p.GetValue(High), p.GetValue(Age), p.GetValue(Idle), p.GetValue(Batch), p.GetValue(Parallel)) };
+        { Options = new(p.GetValue(Allocation), p.GetValue(WritePercent), !p.GetValue(Discard), !p.GetValue(NoPromotion), p.GetValue(Drain), p.GetValue(Low), p.GetValue(High), p.GetValue(Age), p.GetValue(Idle), p.GetValue(Batch), p.GetValue(Parallel)),
+            WriteOrdering = p.GetResult(Ordering) is { Implicit: false } ? p.GetValue(Ordering) : null };
     }
 }
