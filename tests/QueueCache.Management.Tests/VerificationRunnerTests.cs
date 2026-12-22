@@ -46,7 +46,7 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 238, "plan 238 adds two page-file overlap checks with ordering off");
+        Check(VerificationPlan.Version == 239, "plan 239 makes two ordering-faults checks independent of disk layout and NTFS timing");
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&
@@ -423,6 +423,19 @@ internal static class VerificationRunnerTests
             }
             catch (IOException) { }
         }
+        // Plan 239: after Retry only a newer write may still be newerDraining; old data left behind fails at once.
+        var retried = new QueueCache.Management.WriteCacheState(0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 0, 0, 0, 0, 0, 0);
+        var newerDraining = retried with { DirtyBytes = 4096, InFlightBytes = 4096 };
+        Check(QueueCache.Operations.OrderingFaultScenarios.Recovered(retried, false) &&
+            !QueueCache.Operations.OrderingFaultScenarios.Recovered(newerDraining, false) &&
+            !QueueCache.Operations.OrderingFaultScenarios.Recovered(newerDraining, true) &&
+            QueueCache.Operations.OrderingFaultScenarios.Recovered(retried with { DirtyBytes = 4096 }, true) &&
+            !QueueCache.Operations.OrderingFaultScenarios.Recovered(retried with { LastError = -1 }, true) &&
+            QueueCache.Operations.OrderingFaultScenarios.NewerWriteDraining(999, newerDraining, false) &&
+            !QueueCache.Operations.OrderingFaultScenarios.NewerWriteDraining(1000, newerDraining, false) &&
+            !QueueCache.Operations.OrderingFaultScenarios.NewerWriteDraining(999, newerDraining with { LastError = -1 }, false) &&
+            !QueueCache.Operations.OrderingFaultScenarios.NewerWriteDraining(999, retried, false),
+            "Retry recovery waits only for writes accepted after it");
         var shortGate = new QueueCache.Management.CacheLabGate(3, 1, 1, 2, 3, 0, 0, 0);
         Check(QueueCache.Operations.OrderingFaultScenarios.VerifyShortSparse(shortGate, true, true, 6144, 2048)
             .Contains("stayed dirty"), "short sparse completion keeps the whole version dirty");

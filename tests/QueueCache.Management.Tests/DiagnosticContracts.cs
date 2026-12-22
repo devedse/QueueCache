@@ -38,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 238, "plan 238 adds two page-file overlap checks with ordering off");
+        Check(VerificationPlan.Version == 239, "plan 239 makes two ordering-faults checks independent of disk layout and NTFS timing");
         RunDisableRetryContracts(Check, Reject);
         var managedOwner = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
         Check(SystemPreflightGuard.ManagedOwnerRefusal('Q', null) is null &&

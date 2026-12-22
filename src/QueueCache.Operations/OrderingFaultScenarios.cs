@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -238,14 +239,28 @@ public static class OrderingFaultScenarios
     {
         device.Control(WriteCacheAction.LabGate, value: 0);
         device.SetSpecialRanges([], SpecialRangeKind.ForceDirect);
+        var accepted = device.GetWriteCacheState().AcceptedBytes;
         device.Control(WriteCacheAction.Retry);
         if (deferred)
             device.Control(WriteCacheAction.Flush);
         var state = device.GetWriteCacheState();
-        if (state.LastError != 0 || state.InFlightBytes != 0 || !deferred && state.DirtyBytes != 0)
+        // NTFS repeats its failed log write right after the barrier, so a newer write may be draining here (plan 239).
+        // Only then wait for it. Data left without any newer write is what Retry should have drained: fail at once.
+        for (var waited = Stopwatch.StartNew();
+             NewerWriteDraining(accepted, state, deferred) && waited.ElapsedMilliseconds < 5000;
+             state = device.GetWriteCacheState())
+            Thread.Sleep(1);
+        if (!Recovered(state, deferred))
             throw new IOException($"{label}: Retry did not restore a clean healthy cache " +
                 $"(error 0x{state.LastError:X8}, dirty {state.DirtyBytes}, in flight {state.InFlightBytes}).");
     }
+
+    internal static bool Recovered(WriteCacheState state, bool deferred) =>
+        state.LastError == 0 && state.InFlightBytes == 0 && (deferred || state.DirtyBytes == 0);
+
+    /// <summary>The cache is healthy but not clean, and it accepted a write since just before Retry.</summary>
+    internal static bool NewerWriteDraining(ulong acceptedBeforeRetry, WriteCacheState state, bool deferred) =>
+        state.LastError == 0 && !Recovered(state, deferred) && state.AcceptedBytes != acceptedBeforeRetry;
 
     private static void ReleaseAndRead(CacheDevice device, string path, long offset, byte[] actual)
     {
@@ -413,8 +428,13 @@ public static class OrderingFaultScenarios
                     device.GetWriteCacheState().ThrottleWaits > throttleBefore, 15000) || writer.IsCompleted)
                 throw new IOException($"{label}: the writer never became capacity-blocked.");
             Thread.Sleep(300); // Let the blocked request settle in the capacity wait.
-            cancelled = writerFile.CancelPending();
-            if (!writer.Wait(TimeSpan.FromSeconds(10)))
+            // NTFS splits a write whose range lies in two extents into associated requests, and cancelling the write
+            // does not reach those: it completes normally. So cancel again until a write in one extent is hit (plan 239).
+            var deadline = Stopwatch.StartNew();
+            do
+                cancelled |= writerFile.CancelPending();
+            while (!writer.Wait(100) && deadline.ElapsedMilliseconds < 10000);
+            if (!writer.IsCompleted)
                 throw new IOException($"{label}: the cancelled capacity-blocked write did not complete within 10 s.");
         }
         finally

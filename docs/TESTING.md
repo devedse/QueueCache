@@ -431,6 +431,15 @@ Unsent drops and successful sends leave the last failure intact. The record
 is null before any failure and on older drivers, where a new failure reports
 status unavailable. All 28 ordering checks remain mandatory.
 
+Plan 239 changes two `ordering-faults` checks that failed for reasons outside the driver:
+
+- After Retry, a check may wait up to 5 s for the cache to become clean, but only if
+  the cache accepted a write since just before Retry (NTFS repeats its failed log
+  write at that moment). Old data left without a newer write still fails at once.
+- `cancel-capacity-blocked-write` repeats the cancellation until it reaches a write.
+  NTFS splits a write that lies in two places on the disk into separate requests, and
+  a cancellation of the original write does not reach those.
+
 Plan 238 (`flush-order-v238`) adds two page-file checks with write ordering off, so
 the suite has 30 mandatory checks. A page-file write is forwarded past the cache, so
 it must not leave older cached data for its own sectors behind. `pagefile-overlap-discarded`
