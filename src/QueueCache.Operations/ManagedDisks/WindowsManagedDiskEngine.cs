@@ -331,13 +331,15 @@ public sealed partial class WindowsManagedDiskEngine : IManagedDiskService, IMan
             if (entry.Disk is not null)
                 foreach (var volume in WindowsDiskStorage.Volumes(entry.Disk.Number))
                 {
-                    locks.Add(WindowsDiskStorage.LockVolume(volume, entry.Disk.Number, true));
+                    // Only the locking handle can reach a locked volume: release through it, then dismount.
+                    var locked = WindowsDiskStorage.LockVolume(volume, entry.Disk.Number); locks.Add(locked);
                     if (record.Definition.Mode == ManagedDiskMode.CachedVhdx)
                     {
                         var owner = ManagedDiskHostProtection.OwnerOfVolume(VolumeIds.Parse(volume));
                         if (owner is not null) ManagedDiskConfiguration.RequireCacheOwner(owner, record.ResourceId);
-                        using var cache = CacheDevice.OpenVolumeName(volume, true); cache.Control(WriteCacheAction.Release);
+                        using var cache = locked.Cache(); cache.Control(WriteCacheAction.Release);
                     }
+                    locked.Dismount();
                 }
             if (record.VolumePath is not null) WindowsDiskStorage.RemoveLetter(record.VolumePath, record.Definition.PreferredLetter);
             entry.Disk?.Dispose(); entry.Disk = null;

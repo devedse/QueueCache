@@ -431,6 +431,10 @@ Unsent drops and successful sends leave the last failure intact. The record
 is null before any failure and on older drivers, where a new failure reports
 status unavailable. All 28 ordering checks remain mandatory.
 
+Plan 241 adds `backed-vhdx-failed-start-undone` to `vhdx-backed`, once per sector size. A
+start whose cache does not fit in RAM must leave the image detached, the disk stopped and
+no RAM reserved, and the next start must have every byte.
+
 Plan 240 changes only `aggregates.json`: a median now combines repeats of exactly one
 configuration. Earlier plans merged the stages of the `cache-layout` suites and the two
 write-buffer variants of `sequential-resident`. Results per case were always correct.

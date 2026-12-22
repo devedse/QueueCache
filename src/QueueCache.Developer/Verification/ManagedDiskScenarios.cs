@@ -152,6 +152,21 @@ internal static class ManagedDiskScenarios
                     await ActAsync(ManagedDiskAction.Stop); await ActAsync(ManagedDiskAction.Start);
                     if (!File.ReadAllBytes(file).SequenceEqual(bytes)) throw new IOException("Fast backed VHDX explicit flush/detach/reopen differs.");
                     Pass("backed-vhdx-persistence-" + allocation + tag, "Independent shared cache, Strict and explicit Fast flush/detach/reopen preserve the owned byte oracle.");
+                    if (allocation == ImageAllocation.Dynamic && !initializeRaw)
+                    {
+                        // The cache is applied after the volume is published, so this start fails with everything attached.
+                        await ActAsync(ManagedDiskAction.Stop); await ChangeCacheAsync(MemoryBudget.MaximumMiB);
+                        var refused = false;
+                        try { await ActAsync(ManagedDiskAction.Start); }
+                        catch (IOException ex) { refused = true; trace.Add(new { Stage = "OversizedCacheRefused", Error = ex.Message }); }
+                        var undone = await RecordAsync(); trace.Add(new { Stage = "FailedStartUndone", Record = undone });
+                        if (!refused || undone.Runtime?.State != ManagedDiskState.Stopped || undone.PhysicalDiskNumber is not null ||
+                            hostCache.GetWriteCacheState().GlobalReservedBytes != originalBudget)
+                            throw new IOException($"A start whose cache does not fit in RAM was not undone: refused {refused}, {undone.Runtime?.State}, {undone.LastError}");
+                        await ChangeCacheAsync(64); await ActAsync(ManagedDiskAction.Start);
+                        if (!File.ReadAllBytes(file).SequenceEqual(bytes)) throw new IOException("The disk image differs after a failed start.");
+                        Pass("backed-vhdx-failed-start-undone", "A start whose cache does not fit in RAM detaches the image and returns its RAM; the next start has every byte.");
+                    }
                 }
                 else
                 {
@@ -181,6 +196,12 @@ internal static class ManagedDiskScenarios
                 RunStorage.AtomicJson(evidence, trace);
                 if (cleanup is not null) throw new IOException("Managed product fixture cleanup failed; preserve the recorded owned resource and images.",
                     primaryFailure is null ? cleanup : new AggregateException(primaryFailure, cleanup));
+            }
+            async Task ChangeCacheAsync(int budgetMiB)
+            {
+                var record = await RecordAsync();
+                await service.ExecuteAsync(new(id, ManagedDiskAction.ChangeCache, ManagedDiskExpected.From(record.Runtime!),
+                    Cache: new(budgetMiB, CachePreset.Fast), AcceptVolatileWrites: true));
             }
             async Task<ManagedDiskRecord> RecordAsync() => (await service.ListAsync()).Single(r => r.ResourceId == id);
             void Pass(string name, string detail) { name += "-" + sectorBytes; checks.Add(new(name, "PASS", detail)); Console.WriteLine(name + ": " + detail); }

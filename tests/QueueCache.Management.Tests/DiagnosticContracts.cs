@@ -38,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 240, "plan 240 keeps layout stages and write buffers apart in the medians");
+        Check(VerificationPlan.Version == 241, "plan 241 checks that a disk image start without enough RAM is undone");
         RunDisableRetryContracts(Check, Reject);
         var managedOwner = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
         Check(SystemPreflightGuard.ManagedOwnerRefusal('Q', null) is null &&
