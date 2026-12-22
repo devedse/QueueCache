@@ -993,9 +993,15 @@ memory was correct before QueueCache wrote anything out.
   bytes, the whole deleted file. Two full memory checks after the write-out found no
   wrong page in 2,965,504, and Windows kept running.
 
-Two checks in `flush-order` cover the drop and the wait (plan 238). They passed under
+Two checks in `flush-order` cover the drop and the wait (plan 238), and passed under
 Driver Verifier. The wait was not reached in the real page-file run. Strict mode uses
 the same code, but was not tested separately.
+
+The `focused` campaign with `stress-races` also passed under Driver Verifier on the
+final build (0.4.984.1, same driver code). An earlier campaign run stopped in
+`ordering-faults`. That suite failed twice in 24 runs, in two checks that depended on
+NTFS timing and on where a file lay on the disk. Probes gave the same results on the
+driver without this change (0.4.981.1). Plan 239 corrects both checks.
 
 ### TRIM no longer waits for unrelated drain writes
 
