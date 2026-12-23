@@ -16,7 +16,7 @@ public static class FlushOrderScenario
 {
     private const int Block = 4096, MiB = 1 << 20, Offset = 4 * MiB;
     private const long HeldTrimOffset = Offset + 2 * Block;
-    public const int CheckCount = 19 + PagingOrderScenario.CheckCount, WriteThroughCheckCount = 11;
+    public const int CheckCount = 20 + PagingOrderScenario.CheckCount, WriteThroughCheckCount = 11;
     public const ulong On = 1, WriteThrough = 2;
 
     /// <summary>Mode 1 runs every check, including the per-cache setting. Lab mode 2 (#31) runs the driver
@@ -195,6 +195,48 @@ public static class FlushOrderScenario
             b.QuotaWriteBarriers <= a.QuotaWriteBarriers || b.LowerWriteAttempts <= a.LowerWriteAttempts ||
             b.LowerFlushAttempts < a.LowerFlushAttempts + 2 || state.LastError != 0)
             throw new InvalidDataException("The oversized write did not exercise its ordered direct fallback and lower durability boundaries.");
+    }
+
+    /// <summary>Plan 242: the disk's own memory may still hold writes from before the cache was enabled, and no group
+    /// counts them. So the first filesystem flush after enabling ends a group, with a lower flush, although the cache
+    /// accepted nothing. Counters are compared with those before enabling: Windows may flush first.</summary>
+    public static void ValidateFirstFlush(CacheDiagnostics beforeEnable, CacheDiagnostics flushed, CacheDiagnostics after)
+    {
+        var a = beforeEnable.FlushOrder ?? throw new InvalidDataException("Missing pre-enable ordering evidence.");
+        var b = flushed.FlushOrder ?? throw new InvalidDataException("Missing first-flush ordering evidence.");
+        var c = after.FlushOrder ?? throw new InvalidDataException("Missing post-flush ordering evidence.");
+        if (b.Mode != On || b.Seals <= a.Seals)
+            throw new InvalidDataException("The first filesystem flush after enabling did not end a group: writes from before could be lost behind it.");
+        if (c.Flushes <= a.Flushes || c.FlushFailures != a.FlushFailures || c.DrainingEpoch < b.CurrentEpoch)
+            throw new InvalidDataException("The group of the first filesystem flush did not finish with a lower flush.");
+    }
+
+    private static CheckResult CheckFirstFlush(DiskTarget target, CacheDevice device, string path, string evidence)
+    {
+        // NTFS may write on its own just then, which ends a group anyway and proves nothing: try again.
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            Reset(device);
+            using var file = new AlignedFile(path, Block, create: false, shareAll: true);
+            file.Write(Offset, Pattern(51));
+            file.Flush(); // Also writes the file's own metadata now, not after enabling.
+            var before = device.GetDiagnostics();
+            var accepted = device.GetWriteCacheState().AcceptedBytes;
+            Apply(target, device, On);
+            file.Flush();
+            var flushed = device.GetDiagnostics();
+            if (device.GetWriteCacheState().AcceptedBytes != accepted)
+                continue;
+            device.Control(WriteCacheAction.Flush);
+            var after = device.GetDiagnostics();
+            RunStorage.AtomicJson(evidence + ".first-flush.json", new { BeforeEnable = before, Flushed = flushed, After = after, Attempt = attempt });
+            ValidateFirstFlush(before, flushed, after);
+            Reset(device);
+            AssertRead(file, Offset, Pattern(51));
+            return new("flush-order/first-flush-covers-earlier-writes", "PASS",
+                "The first filesystem flush after enabling ended a group and finished with a lower flush although the cache had accepted nothing.");
+        }
+        throw new IOException("The volume wrote by itself in all five attempts, so the first flush after enabling is unproven.");
     }
 
     public static async Task<IReadOnlyList<CheckResult>> RunAsync(DiskTarget target, CacheDevice device,
@@ -438,6 +480,7 @@ public static class FlushOrderScenario
             if (mode == On)
             {
                 checks.Add(await CheckSetting(target, device, evidence));
+                checks.Add(CheckFirstFlush(target, device, path, evidence));
                 checks.AddRange(await PagingOrderScenario.RunAsync(target, device, workDirectory, evidence));
             }
             if (mode == WriteThrough)

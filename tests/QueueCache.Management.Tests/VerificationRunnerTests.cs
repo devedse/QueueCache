@@ -526,6 +526,24 @@ internal static class VerificationRunnerTests
             catch (IOException) { }
         }
         const int insufficient = unchecked((int)0xC000009A);
+        Check(QueueCache.Operations.OrderingFaultScenarios.VerifyPageInAfterFailedDrain(true, insufficient, null, true, 3, 11)
+            .Contains("8 page-in(s) went to the disk"), "file data still loads from the disk after a failed disk write");
+        foreach (var (failed, error, readError, matches, pageIns) in new (bool, int, string?, bool, ulong?)[]
+        {
+            (false, insufficient, null, true, 11UL),        // false success
+            (true, 0, null, true, 11UL),                    // cache not faulted
+            (true, insufficient, "refused", false, 3UL),    // the read was refused
+            (true, insufficient, null, false, 11UL),        // wrong bytes
+            (true, insufficient, null, true, 3UL),          // nothing was loaded from the disk
+        })
+        {
+            try
+            {
+                QueueCache.Operations.OrderingFaultScenarios.VerifyPageInAfterFailedDrain(failed, error, readError, matches, 3, pageIns);
+                throw new Exception("A refused or unexercised page-in after a failed drain was accepted.");
+            }
+            catch (IOException) { }
+        }
         Check(QueueCache.Operations.OrderingFaultScenarios.VerifyAllocationExhaustion(0, 249, true, insufficient, 1 << 20, 1 << 20, 5.1)
             .Contains("STATUS_INSUFFICIENT_RESOURCES"), "exhausted IRP allocation faults with the dirty version retained");
         foreach (var (after, flushFailed, error, dirty) in new (ulong?, bool, int, ulong)[]

@@ -429,9 +429,9 @@ flags in hex, the merged range count and the first range length in bytes.
 The raw fields are `NtStatus`, `Flags`, `RangeCount` and `FirstRangeBytes`.
 Unsent drops and successful sends leave the last failure intact. The record
 is null before any failure and on older drivers, where a new failure reports
-status unavailable. All 28 ordering checks remain mandatory.
+status unavailable. All 31 ordering checks are mandatory (28 before plan 242).
 
-Plan 242 changes what several checks can see, not what they run:
+Plan 242 changes what several checks can see, and adds two:
 
 - The disk-image and RAM disk checks (`vhdx-backed`, `image-in-ram`, `ram-disk`, `managed-provider`)
   write a file in which no two 512-byte sectors are equal, and every rewrite changes every sector.
@@ -441,6 +441,10 @@ Plan 242 changes what several checks can see, not what they run:
 - `pressure` fails if a cache with 0% writes flushes the disk for its writes.
 - `compare-drain-read` divides the disk's bytes by the time they cover, and the sustained 8 GiB
   rate ends with the last write. [Published rates were corrected](PERFORMANCE.md#read-window-rate-correction).
+- `ordering-faults` gains `page-in-after-failed-drain`: with the cache faulted, file data that it does
+  not hold must still load from the disk.
+- `flush-order` gains `first-flush-covers-earlier-writes`: the first file-system flush after enabling
+  must end a group, although the cache accepted nothing.
 - After a suite was stopped, the original settings are restored even if removing the suite's own
   RAM disks failed, and restoration also disarms a waiting lab fault, resets the TRIM mode and
   releases the second volume of `stress-races`. That suite may now start on a cached volume.
@@ -541,9 +545,9 @@ backup/restore tasks. Check the actual task intervals, not just a schedule whose
 timezone may differ. Keep unrelated intentionally offline pools separate from
 the pool serving the VM. Flag competing work or recovery during scored windows;
 do not attribute all cluster traffic to the test or silently mix affected arms.
-Since plan 173, the retained correctness suites contain 94 subchecks: 22 partial
-reads, 9 paging, 42 policies, 13 pressure and 8 ordering/faults. A focused
-`stress-races` campaign adds its five checks, for 99 in total. Plan 173 (#19) turned
+Since plan 242, the retained correctness suites contain 95 subchecks: 22 partial
+reads, 9 paging, 42 policies, 13 pressure and 9 ordering/faults. A focused
+`stress-races` campaign adds its five checks, for 100 in total. Plan 173 (#19) turned
 `paging-coherence/mapped-read-not-kept` into `mapped-read-kept` and added
 `buffered-reread-from-ram`: a file read through Windows' file cache is kept, and after
 Windows' standby memory is purged the next read comes from RAM.

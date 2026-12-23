@@ -119,6 +119,25 @@ public static class OrderingFaultScenarios
             $"STATUS_INSUFFICIENT_RESOURCES; {dirtyBytes} dirty bytes (including the owned {ownedBytes}) were retained.";
     }
 
+    /// <summary>After a failed disk write, Windows must still be able to load file data that the cache does not hold
+    /// (plan 242): on C: that includes the programs needed to press Retry.</summary>
+    internal static string VerifyPageInAfterFailedDrain(bool flushFailed, int lastError, string? readError, bool matches,
+        ulong? forwardedBefore, ulong? forwardedAfter)
+    {
+        if (forwardedBefore is null || forwardedAfter is null)
+            throw new NotSupportedException("Page-in evidence requires Diagnostics V8.");
+        if (!flushFailed || lastError == 0)
+            throw new IOException($"The simulated failure did not fault the cache (flush failed {flushFailed}, last error 0x{lastError:X8}).");
+        if (readError is not null)
+            throw new IOException($"Windows could not load file data after a failed disk write: {readError}");
+        if (!matches)
+            throw new IOException("The file data loaded after a failed disk write was wrong.");
+        if (forwardedAfter.Value <= forwardedBefore.Value)
+            throw new IOException("No page-in reached the disk; the case was not exercised.");
+        return $"With the cache faulted (0x{lastError:X8}), {forwardedAfter - forwardedBefore} page-in(s) went to the disk " +
+            "and the file's bytes matched.";
+    }
+
     /// <summary>A failed old drain must stop the newer overlapping paging write before submission.</summary>
     internal static string VerifyFailedOldDrain(CacheLabGate? gate, bool directFailed, bool faulted, ulong dirtyBytes)
     {
@@ -176,7 +195,8 @@ public static class OrderingFaultScenarios
             RunAllocationExhaustion(target, device, workDirectory),
             RunDirectWriteFailure(target, device, workDirectory),
             RunReleaseUnderLoad(target, device, workDirectory),
-            RunPagingMapFailure(target, device, workDirectory)
+            RunPagingMapFailure(target, device, workDirectory),
+            RunPageInAfterFailedDrain(target, device, workDirectory)
         ];
         // ReFS answers the injected write failures as a real disk error: it takes the volume offline until it is
         // mounted again (event 134), and a later volume flush fails. Remount it so the volume is usable again.
@@ -567,6 +587,66 @@ public static class OrderingFaultScenarios
         using var view = map.CreateViewAccessor(0, FileBytes, MemoryMappedFileAccess.ReadWrite);
         view.WriteArray(Offset, data, 0, data.Length);
         view.Flush();
+    }
+
+    private static CheckResult RunPageInAfterFailedDrain(DiskTarget target, CacheDevice device, string workDirectory)
+    {
+        const string label = "ordering-faults/page-in-after-failed-drain";
+        // Written unbuffered with the cache released: neither QueueCache nor Windows holds this file, so an ordinary
+        // read loads it from the volume.
+        var readPath = Path.Combine(workDirectory, "page-in.bin");
+        var expected = new byte[FileBytes];
+        new Random(105071).NextBytes(expected);
+        using (var file = new AlignedFile(readPath, MiB, create: true))
+        {
+            for (var offset = 0; offset < FileBytes; offset += MiB)
+                file.Write(offset, expected.AsSpan(offset, MiB).ToArray());
+            file.Flush();
+        }
+        // Opened before the failure, so that only the data itself is read during it.
+        using var reader = new FileStream(readPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
+        var (path, data) = WriteDeferred(target, device, workDirectory, "page-in-dirty.bin", 105097, label);
+        var flushFailed = false;
+        string evidence;
+        try
+        {
+            device.Control(WriteCacheAction.LabFault, value: FaultExhaustedAllocation);
+            try
+            {
+                device.Control(WriteCacheAction.Flush);
+            }
+            catch (Win32Exception)
+            {
+                flushFailed = true;
+            }
+            finally
+            {
+                device.Control(WriteCacheAction.LabFault, value: 0);
+            }
+            var before = device.GetDiagnostics().LowerSources?.PagingForwardedReads;
+            var actual = new byte[FileBytes];
+            string? readError = null;
+            try
+            {
+                reader.ReadExactly(actual);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                readError = exception.Message;
+            }
+            // Still faulted after the read: nothing cleared the error meanwhile.
+            evidence = VerifyPageInAfterFailedDrain(flushFailed, device.GetWriteCacheState().LastError, readError,
+                actual.AsSpan().SequenceEqual(expected), before, device.GetDiagnostics().LowerSources?.PagingForwardedReads);
+        }
+        finally
+        {
+            Recover(device, label, deferred: true);
+        }
+        var released = new byte[MiB];
+        ReleaseAndRead(device, path, Offset, released);
+        if (!released.AsSpan().SequenceEqual(data))
+            throw new IOException($"{label}: after Retry the owned 1 MiB did not match after release.");
+        return new(label, "PASS", evidence + " Retry drained the failed write and its bytes matched after release.");
     }
 
     private static CheckResult RunDirectWriteFailure(DiskTarget target, CacheDevice device, string workDirectory)

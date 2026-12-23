@@ -953,6 +953,17 @@ internal static class DiagnosticContracts
             LabGate = new(2, 1, 1, 2, 0, 0, 0, 0)
         };
         FlushOrderScenario.ValidateHeld(heldOrder);
+        // Plan 242: seals 4 -> 5 with nothing accepted, then the lower flush of that group.
+        var firstBefore = heldOrder with { FlushOrder = new(0, 7, 7, 4, 3, 0, 0, 0, 7) };
+        var firstFlushed = heldOrder with { FlushOrder = new(1, 8, 7, 5, 3, 0, 0, 0, 7) };
+        var firstDone = heldOrder with { FlushOrder = new(1, 8, 8, 5, 4, 0, 0, 0, 7) };
+        FlushOrderScenario.ValidateFirstFlush(firstBefore, firstFlushed, firstDone);
+        Reject(() => FlushOrderScenario.ValidateFirstFlush(firstBefore,
+            firstFlushed with { FlushOrder = firstFlushed.FlushOrder! with { Seals = 4 } }, firstDone));
+        foreach (var wrong in new[] { firstDone.FlushOrder! with { Flushes = 3 }, firstDone.FlushOrder! with { DrainingEpoch = 7 },
+            firstDone.FlushOrder! with { FlushFailures = 1 } })
+            Reject(() => FlushOrderScenario.ValidateFirstFlush(firstBefore, firstFlushed, firstDone with { FlushOrder = wrong }));
+        Reject(() => FlushOrderScenario.ValidateFirstFlush(firstBefore with { FlushOrder = null }, firstFlushed, firstDone));
         Reject(() => FlushOrderScenario.ValidateHeld(heldOrder with { FlushOrder = heldOrder.FlushOrder! with { MaxSubmittedEpoch = 2 } }));
         var faultOrder = heldOrder with { FlushOrder = heldOrder.FlushOrder! with { FlushFailures = 1 } };
         var faultState = new WriteCacheState(1, unchecked((int)0xC0000185), 8UL << 30, 64UL << 20, 64UL << 20, 4096, 0, 64UL << 20, 2, 8192, 4096, 0, 0, 1, 0, 8192);
