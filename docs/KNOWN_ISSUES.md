@@ -1258,7 +1258,8 @@ On the last run, both loaded paths and hashes were unchanged. The managed servic
 returned to Running, registration passed, and the count of boot registration backups
 stayed the same. Both volume caches were disabled and there were no managed disks.
 The **Open QueueCache** finish-page checkbox, an active Fast system cache and a Stable-to-Stable
-upgrade with different application versions still need Windows checks.
+upgrade with different application versions were checked on 23 December 2026
+([below](#update-queuecache-asks-whether-to-include-beta-builds)).
 
 Found by review (stabilization R8). Up to 0.4.932.1, Setup ran driver setup at
 `ssPostInstall` and showed a message,
@@ -2125,8 +2126,16 @@ been retired. See [updater behavior](DEVELOPMENT.md#updates).
 
 **Desktop verification.** Headless tests cover the automatic switch, eligibility,
 request counts, channel selection, pagination, version ties, and rejection of
-incorrect URLs, lengths and hashes. Windows interactive installation from the
-app and cleanup of the previous scripts still need a live upgrade check.
+incorrect URLs, lengths and hashes. Cleanup of the previous scripts still needs a live
+upgrade check.
+
+**Windows 11 VM, Stable 0.4.1002.1 (23 December 2026).** With a hand-built production package
+of 0.4.1000.1 installed and a 4 GiB Fast cache active on C:, the app offered the published
+release. **Download and install** downloaded it, checked it and started setup. Setup verified the
+Microsoft signatures, found the same drivers and asked for no restart. **Open QueueCache** on
+the last page opened the new version, which reported that it is up to date. The cache on C: was
+active, no download was left behind and no related errors were logged. Not tested: an update from
+Stable 0.4.979.1, which has other drivers and needs a restart.
 
 **Remaining release work.** Pin the release workflow's dependencies, reduce its permissions, sign
 the installer and verify the expected publisher before the updater launches it
