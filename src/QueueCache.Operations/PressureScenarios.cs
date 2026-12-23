@@ -235,10 +235,18 @@ public static class PressureScenarios
         if (!cached && (after.ThrottleWaits != before.ThrottleWaits ||
             diagnosticsAfter.Attribution!.QuotaWriteBarriers <= diagnosticsBefore.Attribution!.QuotaWriteBarriers))
             throw new IOException(label + ": Fixed 0% did not use its explicit quota fallback");
-        // With nothing waiting to be written, a write that only goes to the disk must not flush the disk as well.
-        if (!cached && diagnosticsAfter.Attribution!.LowerFlushAttempts - diagnosticsBefore.Attribution!.LowerFlushAttempts >= (ulong)(length / TransferBytes) / 2)
+        // With nothing waiting to be written, a write that only goes to the disk must not flush the disk as well. Write
+        // ordering, which the volume may already use, does flush it to keep that write behind earlier ones.
+        if (!cached && diagnosticsAfter.FlushOrder is not { Mode: not 0 } && diagnosticsAfter.Attribution!.LowerFlushAttempts - diagnosticsBefore.Attribution!.LowerFlushAttempts >= (ulong)(length / TransferBytes) / 2)
             throw new IOException(label + ": Fixed 0% flushed the disk for its writes: " +
                 $"{diagnosticsAfter.Attribution!.LowerFlushAttempts - diagnosticsBefore.Attribution!.LowerFlushAttempts} flushes for {length / TransferBytes} writes");
+        // Nothing is held in RAM, so a flush has to reach the disk, in Fast mode too.
+        if (!cached)
+        {
+            file.Flush();
+            if (RequiredDiagnostics(device, label).Attribution!.LowerFlushAttempts <= diagnosticsAfter.Attribution!.LowerFlushAttempts)
+                throw new IOException(label + ": Fixed 0% reported a flush as done without sending it to the disk");
+        }
         var writeLimit = options.Allocation == CacheAllocation.Automatic ? before.PayloadCapacity :
             before.PayloadCapacity * (ulong)options.WritePercent / 100;
         ValidateCapacityBounds(cached, before.PayloadCapacity, writeLimit, peakDirty, peakInFlight,

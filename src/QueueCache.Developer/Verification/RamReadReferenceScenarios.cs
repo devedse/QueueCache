@@ -313,28 +313,34 @@ internal static class RamReadReferenceScenarios
             throw new InvalidDataException("Duplicate RAM reference ownership IDs.");
         var service = new ManagedDiskBrokerClient(); var removed = new List<Guid>();
         RunStorage.AtomicJson(evidence + ".before.json", new { Records = await service.ListAsync(), Ownership = journal });
-        foreach (var definition in journal.Definitions)
+        try
         {
-            var record = (await service.ListAsync()).SingleOrDefault(r => r.ResourceId == definition.ResourceId);
-            if (record is null) continue;
-            RamReadReferenceEvidence.ValidateOwnedDefinition(definition, record.Definition, journal.OriginalResources);
-            if (record.Runtime is { State: not ManagedDiskState.Stopped } runtime)
+            foreach (var definition in journal.Definitions)
             {
-                if (runtime.State != ManagedDiskState.Ready) throw new IOException("RAM reference is not Ready/Stopped; preserve the fixture and inspect recorded state.");
-                await service.ExecuteAsync(new(record.ResourceId, ManagedDiskAction.Stop, ManagedDiskExpected.From(runtime),
-                    ManagedDiskStopIntent.DiscardThenStop, AcceptDiscard: true), new ProgressLog());
+                var record = (await service.ListAsync()).SingleOrDefault(r => r.ResourceId == definition.ResourceId);
+                if (record is null) continue;
+                RamReadReferenceEvidence.ValidateOwnedDefinition(definition, record.Definition, journal.OriginalResources);
+                if (record.Runtime is { State: not ManagedDiskState.Stopped } runtime)
+                {
+                    if (runtime.State != ManagedDiskState.Ready) throw new IOException("RAM reference is not Ready/Stopped; preserve the fixture and inspect recorded state.");
+                    await service.ExecuteAsync(new(record.ResourceId, ManagedDiskAction.Stop, ManagedDiskExpected.From(runtime),
+                        ManagedDiskStopIntent.DiscardThenStop, AcceptDiscard: true), new ProgressLog());
+                }
+                record = (await service.ListAsync()).Single(r => r.ResourceId == definition.ResourceId);
+                RamReadReferenceEvidence.ValidateOwnedDefinition(definition, record.Definition, journal.OriginalResources);
+                await service.ExecuteAsync(new(record.ResourceId, ManagedDiskAction.RemoveDefinition,
+                    record.Runtime is null ? null : ManagedDiskExpected.From(record.Runtime)), new ProgressLog());
+                removed.Add(record.ResourceId);
             }
-            record = (await service.ListAsync()).Single(r => r.ResourceId == definition.ResourceId);
-            RamReadReferenceEvidence.ValidateOwnedDefinition(definition, record.Definition, journal.OriginalResources);
-            await service.ExecuteAsync(new(record.ResourceId, ManagedDiskAction.RemoveDefinition,
-                record.Runtime is null ? null : ManagedDiskExpected.From(record.Runtime)), new ProgressLog());
-            removed.Add(record.ResourceId);
         }
-        foreach (var volume in journal.CacheVolumes)
+        finally // Also when a RAM disk could not be removed: nothing else restores these volumes.
         {
-            using var device = new CacheDevice(volume, writable: true);
-            device.Control(WriteCacheAction.LabFault); device.Control(WriteCacheAction.LabDelay);
-            device.Control(WriteCacheAction.Disable); device.Control(WriteCacheAction.Release);
+            foreach (var volume in journal.CacheVolumes)
+            {
+                using var device = new CacheDevice(volume, writable: true);
+                device.Control(WriteCacheAction.LabFault); device.Control(WriteCacheAction.LabDelay);
+                device.Control(WriteCacheAction.Disable); device.Control(WriteCacheAction.Release);
+            }
         }
         var resources = (await service.ListAsync()).Select(r => r.ResourceId).Order().ToArray();
         var reserved = host.GetWriteCacheState().GlobalReservedBytes;

@@ -213,7 +213,7 @@ public static class FlushOrderScenario
 
     private static CheckResult CheckFirstFlush(DiskTarget target, CacheDevice device, string path, string evidence)
     {
-        // NTFS may write on its own just then, which ends a group anyway and proves nothing: try again.
+        // NTFS may write or TRIM on its own just then, which ends a group anyway and proves nothing: try again.
         for (var attempt = 1; attempt <= 5; attempt++)
         {
             Reset(device);
@@ -225,7 +225,8 @@ public static class FlushOrderScenario
             Apply(target, device, On);
             file.Flush();
             var flushed = device.GetDiagnostics();
-            if (device.GetWriteCacheState().AcceptedBytes != accepted)
+            if (device.GetWriteCacheState().AcceptedBytes != accepted || flushed.OrderedTrims != before.OrderedTrims ||
+                flushed.FlushOrder?.TrimWaits != before.FlushOrder?.TrimWaits)
                 continue;
             device.Control(WriteCacheAction.Flush);
             var after = device.GetDiagnostics();
@@ -234,9 +235,9 @@ public static class FlushOrderScenario
             Reset(device);
             AssertRead(file, Offset, Pattern(51));
             return new("flush-order/first-flush-covers-earlier-writes", "PASS",
-                "The first filesystem flush after enabling ended a group and finished with a lower flush although the cache had accepted nothing.");
+                "The first filesystem flush after enabling ended a group and finished with a lower flush although the cache had accepted neither a write nor a TRIM.");
         }
-        throw new IOException("The volume wrote by itself in all five attempts, so the first flush after enabling is unproven.");
+        throw new IOException("The volume wrote or trimmed by itself in all five attempts, so the first flush after enabling is unproven.");
     }
 
     public static async Task<IReadOnlyList<CheckResult>> RunAsync(DiskTarget target, CacheDevice device,

@@ -435,6 +435,8 @@ public static class VerificationWorker
                         systemDevice.Control(WriteCacheAction.LabCallerBackoff, value: systemBackoff);
                     if (original.CopyFlags is { } systemCopyFlags)
                         systemDevice.Control(WriteCacheAction.LabCopyFlags, value: systemCopyFlags);
+                    if (original.TrimMode is { } systemTrimMode)
+                        systemDevice.Control(WriteCacheAction.LabTrimMode, value: systemTrimMode);
                     systemDevice.Control(WriteCacheAction.FlushPolicy, value: original.State.UnsafeDefer ? 1UL : 0UL);
                     if (original.State.Options is not null)
                         systemDevice.SetOptions(original.State.Options);
@@ -445,7 +447,8 @@ public static class VerificationWorker
                     var systemRestoredCopyFlags = systemDevice.GetDiagnostics().CopyFlags;
                     RunStorage.AtomicJson(job.Reply + ".copy-flags.json", new { Expected = original.CopyFlags, Actual = systemRestoredCopyFlags });
                     var mismatches = RestorationMismatches(original, systemDrained, restored, Profiles(),
-                        systemDevice.GetPerformance().TimingEnabled, systemRestoredBackoff, systemRestoredCopyFlags);
+                        systemDevice.GetPerformance().TimingEnabled, systemRestoredBackoff, systemRestoredCopyFlags,
+                        trimMode: systemDevice.GetDiagnostics().DrainPriority?.TrimMode);
                     if (mismatches.Count != 0)
                         throw new IOException("System restoration mismatch: " + string.Join("; ", mismatches));
                     var requiredOracles = job.ImageOraclePaths ?? [];

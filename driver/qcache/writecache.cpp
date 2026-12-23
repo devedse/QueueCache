@@ -736,14 +736,14 @@ static NTSTATUS LowerIo(QC_CACHE* c, ULONG major, QC_SLOT* slot = nullptr)
 #endif
     QcCacheRecordLowerAttempt(c, major);
     auto status = IoCallDriver(c->Lower, irp);
-    // A disk without a flush handler refuses at once. Like Windows' file systems: it has no cache of its own to write out.
-    if (major == IRP_MJ_FLUSH_BUFFERS && status == STATUS_INVALID_DEVICE_REQUEST)
-        return STATUS_SUCCESS;
     if (status == STATUS_PENDING)
         KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, nullptr);
     // A request that fails without ever being pending leaves iosb unset: only the returned status tells.
     if (NT_SUCCESS(status))
         status = iosb.Status;
+    // A disk that does not know the flush request has no cache of its own to write out. Windows' file systems agree.
+    if (major == IRP_MJ_FLUSH_BUFFERS && status == STATUS_INVALID_DEVICE_REQUEST)
+        return STATUS_SUCCESS;
     if (!NT_SUCCESS(status))
         return status;
     if (slot && iosb.Information != slot->Length)
@@ -3412,8 +3412,9 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
     // writes out everything before it. NTFS writes its log record before the metadata it covers.
     if (c->Enabled && writeThrough && !c->UnsafeDefer && needed <= WriteLimit(c))
         return DirectWrite(c, irp, offset.QuadPart, length);
-    // Nothing waits to be written and no order is kept, so a write over the write share (every one, with 0% writes)
-    // needs neither a drain nor a flush of the disk. It goes to the disk as it would without a cache.
+    // Nothing waits to be written, so a write over the write share needs neither a drain nor a flush of the disk. It goes
+    // to the disk as it would without a cache. Not under write ordering, which promises an order between this write and
+    // earlier ones that the disk may still hold in its own cache.
     if (c->Enabled && needed > WriteLimit(c) && !FlushOrdering(c) && !c->State.DirtyBytes && !c->State.InFlightBytes &&
         !c->QueuedTrims)
     {
@@ -3868,14 +3869,17 @@ static NTSTATUS Read(QC_CACHE* c, PIRP irp, bool hitOnly = false, bool allowRead
         irp->IoStatus.Information = 0;
         return STATUS_SUCCESS;
     }
-    const bool resident = !pagingIo || ResidentRange(c, start, end);
+    // After a failed disk write only data that the disk does not have yet still counts: the page-in of clean cached data
+    // goes to the disk below, instead of failing with the old write error. On C: Windows must still load programs,
+    // Retry's included, and those are the most likely to be cached.
+    const bool resident = !pagingIo ||
+        (NT_SUCCESS(c->State.LastError) ? ResidentRange(c, start, end) : PendingRange(c, start, end));
     // A page-in of ordinary file data (Windows' file cache or a mapped file) is kept like
     // any other miss (#19), always from a driver-owned copy of the disk data (StagedRead):
     // a clustered page-in's own buffer can repeat the memory manager's shared dummy page
     // (DistinctPages), so it is never the source. Paging-file reads, forced-direct ranges
     // and requests of unknown origin are not kept (ApplicationPaging).
-    // Nor is anything after a failed disk write: the page-in then goes to the disk below, instead of
-    // failing with the old write error. On C: Windows must still load programs, Retry's included.
+    // Nor is anything after a failed disk write.
     const bool keepPaging = pagingIo && !hitOnly && length <= QcStagedReadMaxBytes && c->Enabled &&
         NT_SUCCESS(c->State.LastError) && ApplicationPaging(c, irp, start, end);
     if (pagingIo && !resident && !keepPaging)
@@ -5315,7 +5319,9 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
     {
         AcquireCache(c);
         ++c->Diagnostics.ApplicationFlushes;
-        const bool defer = c->Enabled && c->UnsafeDefer;
+        // With 0% writes every write is already on its way to the disk, so its flush has to go there too: nothing else
+        // would keep the file system's order in the disk's own cache, and nothing in RAM could be lost instead.
+        const bool defer = c->Enabled && c->UnsafeDefer && WriteLimit(c) != 0;
         const auto error = c->State.LastError;
         if (defer && NT_SUCCESS(error))
         {

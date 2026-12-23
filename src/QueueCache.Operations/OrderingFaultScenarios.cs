@@ -119,8 +119,8 @@ public static class OrderingFaultScenarios
             $"STATUS_INSUFFICIENT_RESOURCES; {dirtyBytes} dirty bytes (including the owned {ownedBytes}) were retained.";
     }
 
-    /// <summary>After a failed disk write, Windows must still be able to load file data that the cache does not hold
-    /// (plan 242): on C: that includes the programs needed to press Retry.</summary>
+    /// <summary>After a failed disk write, Windows must still be able to load file data that the disk has, whether or not
+    /// it is cached too (plan 242): on C: that includes the programs needed to press Retry.</summary>
     internal static string VerifyPageInAfterFailedDrain(bool flushFailed, int lastError, string? readError, bool matches,
         ulong? forwardedBefore, ulong? forwardedAfter)
     {
@@ -135,7 +135,7 @@ public static class OrderingFaultScenarios
         if (forwardedAfter.Value <= forwardedBefore.Value)
             throw new IOException("No page-in reached the disk; the case was not exercised.");
         return $"With the cache faulted (0x{lastError:X8}), {forwardedAfter - forwardedBefore} page-in(s) went to the disk " +
-            "and the file's bytes matched.";
+            "and the file's bytes matched, for its cached and its uncached half.";
     }
 
     /// <summary>A failed old drain must stop the newer overlapping paging write before submission.</summary>
@@ -592,8 +592,7 @@ public static class OrderingFaultScenarios
     private static CheckResult RunPageInAfterFailedDrain(DiskTarget target, CacheDevice device, string workDirectory)
     {
         const string label = "ordering-faults/page-in-after-failed-drain";
-        // Written unbuffered with the cache released: neither QueueCache nor Windows holds this file, so an ordinary
-        // read loads it from the volume.
+        // Written unbuffered with the cache released, so QueueCache holds nothing of this file yet.
         var readPath = Path.Combine(workDirectory, "page-in.bin");
         var expected = new byte[FileBytes];
         new Random(105071).NextBytes(expected);
@@ -606,6 +605,18 @@ public static class OrderingFaultScenarios
         // Opened before the failure, so that only the data itself is read during it.
         using var reader = new FileStream(readPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
         var (path, data) = WriteDeferred(target, device, workDirectory, "page-in-dirty.bin", 105097, label);
+        // QueueCache now keeps the first half clean, as it does with much-used programs; the second half stays uncached.
+        var actual = new byte[FileBytes];
+        var cachedBefore = device.GetWriteCacheState().CleanReadBytes;
+        using (var file = new AlignedFile(readPath, MiB, create: false, sharedReadOnly: true))
+        {
+            var part = new byte[MiB];
+            for (var offset = 0; offset < FileBytes / 2; offset += MiB)
+                file.Read(offset, part);
+        }
+        if (device.GetWriteCacheState().CleanReadBytes < cachedBefore + FileBytes / 2)
+            throw new IOException($"{label}: the cache did not keep the first half of the file, so its case was not exercised.");
+        StandbyMemory.Purge(); // A virus scanner may have loaded the file into Windows' own memory.
         var flushFailed = false;
         string evidence;
         try
@@ -624,7 +635,6 @@ public static class OrderingFaultScenarios
                 device.Control(WriteCacheAction.LabFault, value: 0);
             }
             var before = device.GetDiagnostics().LowerSources?.PagingForwardedReads;
-            var actual = new byte[FileBytes];
             string? readError = null;
             try
             {
