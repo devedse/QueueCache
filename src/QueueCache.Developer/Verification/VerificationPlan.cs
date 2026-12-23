@@ -24,7 +24,8 @@ public sealed record PerformanceCase(
 {
     public string WriteBufferArgument => PrecomputedWriteBuffer ? "-Z1M" : "-Zr";
     /// <summary>What a median may combine: repeats of one configuration, never two layout stages or write buffers.</summary>
-    public PerformanceCase Configuration => this with { Id = "", Repeat = 0 };
+    /// <remarks>Not a property: the manifest stores the cases, and one that returns another case never ends.</remarks>
+    public PerformanceCase WithoutRepeat() => this with { Id = "", Repeat = 0 };
 }
 
 public sealed record DrainDecisionCase(

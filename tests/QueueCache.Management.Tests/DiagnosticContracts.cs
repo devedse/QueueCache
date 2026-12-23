@@ -1906,9 +1906,20 @@ internal static class DiagnosticContracts
         foreach (var suite in new[] { "cache-layout", "cache-layout-reset", "cache-layout-steady", "cache-layout-full", "sequential-resident", "performance" })
         {
             var planned = VerificationPlan.Performance(new("Q:", suite, BudgetMiB: 2048, Repeats: 3, DiskSpd: Environment.ProcessPath));
-            check(planned.Count > 0 && planned.GroupBy(c => c.Configuration).All(g => g.Select(c => c.Repeat).Distinct().Count() == g.Count() &&
+            check(planned.Count > 0 && planned.GroupBy(c => c.WithoutRepeat()).All(g => g.Select(c => c.Repeat).Distinct().Count() == g.Count() &&
                 g.Select(c => (c.Layout, c.PrecomputedWriteBuffer)).Distinct().Count() == 1), $"{suite} medians combine only repeats");
         }
+        // Every suite with measured cases stores them in its manifest before it starts.
+        var stored = 0;
+        foreach (var suite in VerificationPlan.Suites)
+        {
+            var planned = VerificationPlan.Performance(new("Q:", suite, BudgetMiB: 2048, Repeats: 1, DiskSpd: Environment.ProcessPath));
+            if (planned.Count == 0) continue;
+            var read = System.Text.Json.JsonSerializer.Deserialize<PerformanceCase[]>(System.Text.Json.JsonSerializer.Serialize(planned, RunStorage.Json))!;
+            check(read.SequenceEqual(planned), $"{suite} cases can be stored in the manifest");
+            stored++;
+        }
+        check(stored > 5, "suites with measured cases were checked");
         var options = new VerificationOptions("Q:", "cache-read-misses", BudgetMiB: 2048, Repeats: 3, DiskSpd: Environment.ProcessPath);
         VerificationPlan.Validate(options);
         var cases = VerificationPlan.Performance(options);

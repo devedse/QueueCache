@@ -892,7 +892,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                 var sorted = values.Order().ToArray();
                 return (sorted[(sorted.Length - 1) / 2] + sorted[sorted.Length / 2]) / 2;
             }
-            storage.Write("aggregates.json", performance.GroupBy(c => c.Configuration)
+            storage.Write("aggregates.json", performance.GroupBy(c => c.WithoutRepeat())
                 .Select(g => new
                 {
                     Configuration = g.Key,
