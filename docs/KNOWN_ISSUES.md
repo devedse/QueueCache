@@ -853,7 +853,7 @@ still require diagnostics. Closing the app leaves caches and disks running.
 
 ### Found by review, not fixed
 
-The review of 23 December 2026 found these by reading the code. None was seen in use.
+The review of 23 December 2026 found these, all but one by reading the code. None was seen in normal use.
 
 | Situation | What can happen |
 |---|---|
@@ -863,6 +863,7 @@ The review of 23 December 2026 found these by reading the code. None was seen in
 | Power is lost within seconds after changing a virtual disk while C: uses a Fast cache without write ordering | The change itself can be lost, like any new file. The previous record is used. |
 | A program without administrator rights creates QueueCache's lock name first | QueueCache's settings wait until that program ends. It gains nothing. |
 | A program without administrator rights sends an unknown command to a RAM disk | Direct access of that disk turns off until its next start. The data stays right and Standard access continues. |
+| `qcache disk stop --discard` or `disk format` in the same moment as Windows writes to that disk | The command is refused and changes nothing. Running it again works. Seen once in a test. |
 | A Stable install on a PC without internet access | Setup stops, because Windows cannot ask Microsoft whether the driver certificate is still valid. |
 
 ## Not yet proven
@@ -2236,6 +2237,38 @@ generation, still enabled. `quick` on the ordinary Q: volume then completed 1/1 
 restoration.
 
 ### Correctness qualification
+
+**VM, 0.4.994.1 and 0.4.995.1 Lab (2026-12-23).** Second full review. The driver source is
+the same in both builds. With Driver Verifier `0x209bb` on both drivers and matching loaded
+hashes, plan 242:
+
+- On 0.4.994.1 `ram-disk`, `image-in-ram`, `vhdx-backed`, `ram-read-async-lifecycle`,
+  `flush-order`, `trim-cache`, `volumes` (6/6), `partial-read-accounting`,
+  `paging-coherence`, `policies`, `pressure` and `ordering-faults` passed. This includes the
+  new checks for page-ins after a failed drain and for the first flush after enabling.
+- `managed-cli` failed on 0.4.994.1: Windows wrote to the RAM disk between the command's look
+  at the disk and its request, so `disk stop --discard` was refused, as intended, for another
+  reason than the test expected. The test now repeats exactly that refusal, and passed on
+  0.4.995.1.
+- `stress-races` could not run on 0.4.994.1, because the VM had too little free RAM. It passed
+  on 0.4.995.1.
+- With the RAM disk adapter disabled in Windows, setup of 0.4.994.1 still refused the update
+  (exit 7): the service depends on the driver, so it was loaded although the device was
+  disabled. Setup of 0.4.995.1 replaced the adapter, which was healthy after the restart.
+- `chkdsk /r` on a RAM disk completed without bad sectors. There is no control run on an older
+  build. Windows refuses a full format of a RAM disk.
+- A saved cache came back on W: after Windows had given that volume the letter G:.
+
+On 0.4.995.1, without Driver Verifier:
+
+- An unforced restart while a SYSTEM task kept a file open without sharing on an image-in-RAM
+  disk saved the image in 5 s. The file that had been only in RAM was intact.
+- Answering No to the uninstaller left the service, both drivers' registration, the running
+  cache and the saved settings as they were.
+
+Not tested with a power cut on Windows: the first flush after enabling. Not exercised on
+Windows: setup's folder protection in a real installation outside Program Files (a Windows
+test in CI covers the folder rules), and a Stable installation without internet access.
 
 **VM, 0.4.986.1 and 0.4.988.1 Lab (2026-12-22).** The driver source is the same in both
 builds. On 0.4.986.1, with Driver Verifier `0x209bb` on both drivers and matching loaded
