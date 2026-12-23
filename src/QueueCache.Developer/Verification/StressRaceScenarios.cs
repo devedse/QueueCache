@@ -39,14 +39,11 @@ internal static class StressRaceScenarios
         var otherInitial = otherDevice.GetWriteCacheState();
         if (otherInitial.BudgetBytes != 0 || SavedConfigurations.IsSaved(other.VolumeId))
             throw new IOException($"{other.Device} already has a cache task or saved profile; stress-races does not change it.");
-        var initial = device.GetWriteCacheState();
-        var baselineReserved = initial.GlobalReservedBytes;
-        if (initial.GlobalLimitBytes == 0)
+        if (device.GetWriteCacheState().GlobalLimitBytes == 0)
             throw new NotSupportedException("The loaded driver does not report the shared memory limit stress-races needs.");
         if (File.Exists(ownership)) throw new IOException("stress-races ownership journal already exists.");
         var service = new ManagedDiskBrokerClient();
-        RunStorage.AtomicJson(ownership, new RamReadReferenceOwnership(baselineReserved,
-            (await service.ListAsync()).Select(r => r.ResourceId).ToArray(), []));
+        ulong baselineReserved = 0;
         var volumes = new[] { new StressVolume(target, device, workDirectory, 0x51A7_0001), new StressVolume(other, otherDevice,
             Path.Combine(other.Root, Path.GetFileName(workDirectory) + "-stress"), 0x51A7_0002) };
         var checks = new List<CheckResult>();
@@ -54,6 +51,10 @@ internal static class StressRaceScenarios
         try
         {
             foreach (var volume in volumes) volume.Prepare();
+            // Without either volume's cache, also the target's own (the runner restores that one afterwards).
+            baselineReserved = device.GetWriteCacheState().GlobalReservedBytes;
+            RunStorage.AtomicJson(ownership, new RamReadReferenceOwnership(baselineReserved,
+                (await service.ListAsync()).Select(r => r.ResourceId).ToArray(), []) { CacheVolumes = [target.Device, other.Device] });
             checks.Add(await BusyDay(volumes, seconds, ownership, evidence));
             checks.AddRange(FaultRetry(volumes[0], evidence));
             foreach (var volume in volumes) volume.ReleaseAndVerify("final");
@@ -76,7 +77,11 @@ internal static class StressRaceScenarios
             foreach (var volume in volumes)
                 try { volume.Device.Control(WriteCacheAction.Disable); volume.Device.Control(WriteCacheAction.Release); FlushVolume(volume.Target); }
                 catch (Win32Exception) { }
-            try { await RamReadReferenceScenarios.CleanupAsync(device, ownership, evidence + ".ram-cleanup.json", finalizeTrace: false); }
+            try
+            {
+                if (File.Exists(ownership))
+                    await RamReadReferenceScenarios.CleanupAsync(device, ownership, evidence + ".ram-cleanup.json", finalizeTrace: false);
+            }
             catch (Exception cleanup) when (failure is not null)
             {
                 // Keep the original failure; the runner's restoration repeats the guarded cleanup.
@@ -435,6 +440,8 @@ internal static class StressRaceScenarios
             using var gate = ConfigurationGate.Enter(Target.Instance);
             var state = Device.GetWriteCacheState();
             var requested = (int)Math.Min(MemoryBudget.MaximumMiB, (state.GlobalLimitBytes >> 20) + 64);
+            if (requested <= (int)(state.GlobalLimitBytes >> 20))
+                return; // A PC with this much RAM can hold the largest cache there is: nothing to refuse.
             try
             {
                 ConfigurationManager.ApplySteps(new CacheDeviceControl(Device), state, CacheConfiguration.FromState(state) with { BudgetMiB = requested });

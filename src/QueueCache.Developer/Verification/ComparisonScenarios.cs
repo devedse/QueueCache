@@ -334,6 +334,7 @@ internal static class ComparisonScenarios
         var started = DateTimeOffset.UtcNow;
         var series = perSecond ? new List<long>() : null;
         var timer = Stopwatch.StartNew();
+        long finished = 0; // When the last thread ended; the per-second loop below notices up to a second later.
         var threads = Enumerable.Range(0, create ? 1 : queue).Select(index => new Thread(() =>
         {
             var buffer = (byte*)NativeMemory.AlignedAlloc(Block, 4096);
@@ -350,7 +351,7 @@ internal static class ComparisonScenarios
                 }
             }
             catch (Exception ex) { lock (errors) errors.Add(ex); Interlocked.Exchange(ref next, bytes); }
-            finally { NativeMemory.AlignedFree(buffer); }
+            finally { NativeMemory.AlignedFree(buffer); lock (errors) finished = Math.Max(finished, timer.ElapsedTicks); }
         }) { IsBackground = true }).ToArray();
         foreach (var thread in threads) thread.Start();
         long last = 0;
@@ -362,7 +363,8 @@ internal static class ComparisonScenarios
                 Thread.Sleep(1000);
                 var now = Interlocked.Read(ref done); series.Add(now - last); last = now;
             }
-        var seconds = timer.Elapsed.TotalSeconds;
+        foreach (var thread in threads) thread.Join();
+        var seconds = finished / (double)Stopwatch.Frequency;
         var ended = DateTimeOffset.UtcNow;
         if (errors.Count > 0) throw new AggregateException("Sequential pass failed.", errors);
         if (done != bytes) throw new IOException("The pass did not cover the whole range.");

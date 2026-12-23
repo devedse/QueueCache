@@ -46,7 +46,16 @@ internal static class VerificationRunnerTests
             Check(sameDisk.Wait(TimeSpan.FromSeconds(2)), "same-disk mutation resumes after eject transaction releases ownership");
         });
         var options = new VerificationOptions("Q:", "performance");
-        Check(VerificationPlan.Version == 241, "plan 241 checks that a disk image start without enough RAM is undone");
+        Check(VerificationPlan.Version == 242, "plan 242 rewrites disk images with new bytes in every sector and corrects two published rates");
+        {
+            // A cleanup that fails must not keep the original settings from being restored, and is still reported.
+            var steps = new List<string>();
+            Func<Task> Step(string name, bool fails = false) => () => { steps.Add(name); return fails ? Task.FromException(new IOException(name)) : Task.CompletedTask; };
+            VerificationRunner.CleanThenRestoreAsync([Step("a", true), Step("b")], Step("restore"), _ => { }).ContinueWith(task =>
+                Check(task.IsFaulted && task.Exception!.Flatten().InnerExceptions.Single().Message == "a", "a failed cleanup is reported after the restore")).GetAwaiter().GetResult();
+            Check(steps.SequenceEqual(["a", "b", "restore"]), "every cleanup and then the restore runs although one cleanup failed");
+            VerificationRunner.CleanThenRestoreAsync([Step("c")], Step("restore"), _ => { }).GetAwaiter().GetResult();
+        }
         var coordinationPlan = RamReadReferencePlan.CoordinationCases(1);
         Check(coordinationPlan.Count == 9 && coordinationPlan.Select(c => c.Id).Distinct().Count() == 9 &&
             coordinationPlan.Count(c => c.CoordinationEnabled) == 3 &&

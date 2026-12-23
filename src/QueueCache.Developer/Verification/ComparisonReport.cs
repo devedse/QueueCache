@@ -113,7 +113,7 @@ public static class ComparisonReport
             var writers = group.Where(s => s.Writer is not null).Select(s => s.Writer!.MBPerSecond).ToArray();
             return new ReadRow(provider, group.Key, group.Count(), iops.Median, iops.Min, iops.Max,
                 Median(group.Select(s => s.Reader.ReadP50Ms)), Median(group.Select(s => s.Reader.ReadP99Ms)), Median(group.Select(s => s.Reader.ReadP999Ms)),
-                ComparisonPlan.Spread(group.Select(s => s.ReaderWindowDiskBytesWritten / 1_000_000.0 / s.Reader.Seconds).ToArray()).Median,
+                ComparisonPlan.Spread(group.Select(ComparisonDrainRead.WindowMBPerSecond).ToArray()).Median,
                 writers.Length == 0 ? null : ComparisonPlan.Spread(writers).Median);
         }).ToArray();
     }

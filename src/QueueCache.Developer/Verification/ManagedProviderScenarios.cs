@@ -64,7 +64,7 @@ internal static class ManagedProviderScenarios
             var sector = new byte[sectorBytes];
             await storage.ReadAsync(0, sector, default);
             if (sector.Any(b => b != 0)) throw new IOException("New RAM sectors are not zero.");
-            var pattern = Enumerable.Range(0, 1 << 20).Select(n => (byte)(n * 31 + 7)).ToArray();
+            var pattern = ConcurrentCacheOracle.Pattern(3307, 0, 1 << 20); // No two sectors are equal.
             await storage.WriteAsync(ram.CapacityBytes - (ulong)pattern.Length, pattern, default);
             var read = new byte[pattern.Length]; await storage.ReadAsync(ram.CapacityBytes - (ulong)pattern.Length, read, default);
             if (!read.SequenceEqual(pattern)) throw new IOException("Private RAM tail-sector transfer differs.");

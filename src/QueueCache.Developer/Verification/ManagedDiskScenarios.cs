@@ -48,7 +48,10 @@ internal static class ManagedDiskScenarios
                 if (ready.Runtime?.State != ManagedDiskState.Ready || ready.PhysicalDiskNumber is null || ready.VolumePath is null)
                     throw new IOException("Product creation returned without a ready owned disk/volume.");
                 var file = definition.PreferredLetter + @":\managed-sentinel.bin";
-                var bytes = Enumerable.Range(0, 4 << 20).Select(n => (byte)(n * 17 + 11)).ToArray();
+                // Every rewrite has new bytes in every sector, so a lost, old or misplaced sector always shows.
+                var epoch = 0;
+                byte[] NewContents() => ConcurrentCacheOracle.Pattern(3301 + (int)mode, epoch++, 4 << 20);
+                var bytes = NewContents();
                 Write(file, bytes);
                 if (direct)
                 {
@@ -123,7 +126,7 @@ internal static class ManagedDiskScenarios
                         throw new IOException("Save did not verify the full image and retain the preceding checkpoint.");
                     var runtimeStart = await RecordAsync();
                     movedSource = definition.ImagePath + ".runtime-unavailable"; File.Move(definition.ImagePath!, movedSource);
-                    bytes[0] ^= 0xFF; Write(file, bytes); await ActAsync(ManagedDiskAction.Flush);
+                    var committed = bytes; bytes = NewContents(); Write(file, bytes); await ActAsync(ManagedDiskAction.Flush);
                     if (!File.ReadAllBytes(file).SequenceEqual(bytes)) throw new IOException("Whole-image RAM runtime depends on the unavailable source file.");
                     var runtimeEnd = await RecordAsync();
                     if (runtimeStart.ImageIo is null || runtimeEnd.ImageIo is null || runtimeStart.ImageIo.ObservationEpoch != runtimeEnd.ImageIo.ObservationEpoch ||
@@ -136,7 +139,7 @@ internal static class ManagedDiskScenarios
                     File.Move(movedSource, definition.ImagePath!); movedSource = null;
                     await ActAsync(ManagedDiskAction.Stop, discard: true);
                     await ActAsync(ManagedDiskAction.Start);
-                    bytes[0] ^= 0xFF;
+                    bytes = committed;
                     if (!File.ReadAllBytes(file).SequenceEqual(bytes)) throw new IOException("Restarted image did not load the committed checkpoint, excluding discarded RAM changes.");
                     if (direct) RamDirectChecks.RequireActive(await RecordAsync()); // Re-enabled after save, stop and reload.
                     Pass("whole-image-save-export-runtime" + tag, "Full verified save, unchanged-source export, RAM-only runtime with unavailable source and unchanged image-I/O attempts, dirty generation and committed reload match bytes.");
@@ -148,7 +151,7 @@ internal static class ManagedDiskScenarios
                     var current = await RecordAsync();
                     await service.ExecuteAsync(new(id, ManagedDiskAction.ChangeCache, ManagedDiskExpected.From(current.Runtime!),
                         Cache: new(64, CachePreset.Fast), AcceptVolatileWrites: true));
-                    bytes[0] ^= 0xFF; Write(file, bytes); await ActAsync(ManagedDiskAction.Flush);
+                    bytes = NewContents(); Write(file, bytes); await ActAsync(ManagedDiskAction.Flush);
                     await ActAsync(ManagedDiskAction.Stop); await ActAsync(ManagedDiskAction.Start);
                     if (!File.ReadAllBytes(file).SequenceEqual(bytes)) throw new IOException("Fast backed VHDX explicit flush/detach/reopen differs.");
                     Pass("backed-vhdx-persistence-" + allocation + tag, "Independent shared cache, Strict and explicit Fast flush/detach/reopen preserve the owned byte oracle.");

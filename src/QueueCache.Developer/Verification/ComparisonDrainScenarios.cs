@@ -264,7 +264,7 @@ internal static class ComparisonDrainScenarios
                 }
                 finally { stop.Cancel(); await observer; }
                 checks.Add(new(test.Id, "PASS", $"reader {score.Reader.Iops:F0} IOPS, p99 {score.Reader.ReadP99Ms:F3} ms; " +
-                    $"backing disk wrote {score.ReaderWindowDiskBytesWritten / 1_000_000.0 / score.Reader.Seconds:F1} MB/s during the reader window" +
+                    $"backing disk wrote {ComparisonDrainRead.WindowMBPerSecond(score):F1} MB/s during the reader window" +
                     (score.Writer is { } w ? $"; writer {w.MBPerSecond:F1} MB/s over its run." : ".")));
                 RunStorage.AtomicJson(Path.Combine(directory, "compare-drain-checks.json"), checks);
                 Progress(test.Id + ": PASS.");

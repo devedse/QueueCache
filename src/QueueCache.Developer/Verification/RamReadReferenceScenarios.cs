@@ -8,7 +8,12 @@ using QueueCache.Operations.ManagedDisks;
 namespace QueueCache.Developer.Verification;
 
 public sealed record RamReadReferenceOwnership(ulong OriginalReservedBytes, Guid[] OriginalResources,
-    ManagedDiskDefinition[] Definitions);
+    ManagedDiskDefinition[] Definitions)
+{
+    /// <summary>Volumes that had no cache when the suite recorded the reservation and that it caches itself: released
+    /// again by the cleanup, whichever process runs it.</summary>
+    public string[] CacheVolumes { get; init; } = [];
+}
 
 /// <summary>Owns disposable broker fixtures. Every intended definition is journaled before Create;
 /// the coordinator repeats guarded cleanup under its independent restoration deadline.</summary>
@@ -324,6 +329,12 @@ internal static class RamReadReferenceScenarios
             await service.ExecuteAsync(new(record.ResourceId, ManagedDiskAction.RemoveDefinition,
                 record.Runtime is null ? null : ManagedDiskExpected.From(record.Runtime)), new ProgressLog());
             removed.Add(record.ResourceId);
+        }
+        foreach (var volume in journal.CacheVolumes)
+        {
+            using var device = new CacheDevice(volume, writable: true);
+            device.Control(WriteCacheAction.LabFault); device.Control(WriteCacheAction.LabDelay);
+            device.Control(WriteCacheAction.Disable); device.Control(WriteCacheAction.Release);
         }
         var resources = (await service.ListAsync()).Select(r => r.ResourceId).Order().ToArray();
         var reserved = host.GetWriteCacheState().GlobalReservedBytes;

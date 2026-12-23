@@ -760,17 +760,18 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                 try
                 {
                     OwnedProcess.EnsureStopped(storage.DirectoryPath);
+                    var cleanups = new List<Func<Task>>();
                     if (VerificationPlan.IsRamReadSuite(options.Suite) && File.Exists(storage.PathFor("ram-read-reference-owned.json")))
-                        await Worker(Job("ram-read-cleanup") with { OraclePath = storage.PathFor("ram-read-reference-owned.json") }, CancellationToken.None, 300);
+                        cleanups.Add(() => Worker(Job("ram-read-cleanup") with { OraclePath = storage.PathFor("ram-read-reference-owned.json") }, CancellationToken.None, 300));
                     if (options.Suite == "stress-races" && File.Exists(storage.PathFor(StressOwnership)))
-                        await Worker(Job("ram-read-cleanup") with { OraclePath = storage.PathFor(StressOwnership) }, CancellationToken.None, 300);
-                    await Worker(Job("restore") with
+                        cleanups.Add(() => Worker(Job("ram-read-cleanup") with { OraclePath = storage.PathFor(StressOwnership) }, CancellationToken.None, 300));
+                    await CleanThenRestoreAsync(cleanups, () => Worker(Job("restore") with
                     {
                         Recovery = storage.PathFor("recovery.json"),
                         Reply = storage.PathFor("restored.json"),
                         AcceptsLabErrors = VerificationPlan.InjectsLabFaults(options.Suite),
                         RequireCopyFlagsRestore = copyFlagsMutationStarted
-                    }, CancellationToken.None, 300);
+                    }, CancellationToken.None, 300), Log);
                 }
                 catch (Exception ex) { restorationFailure = ex.ToString(); Log("RESTORATION ERROR: " + restorationFailure); }
             }
@@ -1228,6 +1229,18 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
     }
 
     private const string StressOwnership = "stress-races-owned.json";
+    /// <summary>Removes what a suite created, then restores the volume's original settings whether or not that worked:
+    /// a cleanup that fails must not leave the user's cache changed as well. Its error is still reported.</summary>
+    public static async Task CleanThenRestoreAsync(IEnumerable<Func<Task>> cleanups, Func<Task> restore, Action<string> log)
+    {
+        var failures = new List<Exception>();
+        foreach (var cleanup in cleanups)
+            try { await cleanup(); }
+            catch (Exception ex) { failures.Add(ex); log("CLEANUP ERROR (the original settings are still restored next): " + ex.Message); }
+        await restore();
+        if (failures.Count != 0)
+            throw new AggregateException("The original settings are restored, but removing what the run created failed.", failures);
+    }
     private ulong? layoutGeneration, layoutMeasurements;
     private async Task<CacheLayoutSnapshot> LayoutSnapshot(string name, CancellationToken token)
     {
@@ -1797,9 +1810,8 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
         Log("Recovery run directory: " + storage.DirectoryPath);
         try
         {
-            foreach (var ownership in new[] { "ram-read-reference-owned.json", StressOwnership }.Select(name => Path.Combine(path, name)))
-                if (File.Exists(ownership))
-                    await Worker(Job("ram-read-cleanup") with { OraclePath = ownership }, token, 300);
+            var cleanups = new[] { "ram-read-reference-owned.json", StressOwnership }.Select(name => Path.Combine(path, name)).Where(File.Exists)
+                .Select(ownership => (Func<Task>)(() => Worker(Job("ram-read-cleanup") with { OraclePath = ownership }, token, 300))).ToArray();
             var mutatesCopyFlags = suite is "cache-read-misses" or "cache-read-bookkeeping" or "tree-decision" or "read-tail-decision";
             ulong? recoveryCopyFlags = null;
             if (mutatesCopyFlags && original.CopyFlags is null && suite == "cache-read-misses")
@@ -1848,7 +1860,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
             var priorResults = File.Exists(resultsPath)
                 ? JsonSerializer.Deserialize<CaseResult[]>(await File.ReadAllTextAsync(resultsPath, token)) ?? []
                 : [];
-            await Worker(Job(operation) with
+            await CleanThenRestoreAsync(cleanups, () => Worker(Job(operation) with
             {
                 Recovery = snapshotPath,
                 SystemInstance = systemRecovery ? original.Target.Instance : null,
@@ -1860,7 +1872,7 @@ public sealed partial class VerificationRunner(string executable, IReadOnlyList<
                 RecoveryCopyFlags = recoveryCopyFlags,
                 RequireCopyFlagsRestore = mutatesCopyFlags,
                 ImageOraclePaths = systemRecovery ? PassedSystemImageOracles(path, priorResults) : null
-            }, token, 300);
+            }, token, 300), Log);
             storage.Write("recovery-result.json", new
             {
                 Status = "RESTORED",

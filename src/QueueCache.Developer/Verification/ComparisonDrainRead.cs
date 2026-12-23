@@ -49,10 +49,25 @@ public static class ComparisonDrainRead
     /// <summary>Disk bytes written between the last sample at or before start and the first at or after end.</summary>
     public static long WindowBytes(IReadOnlyList<ComparisonDiskCounters> samples, DateTimeOffset start, DateTimeOffset end)
     {
+        var (before, after) = Window(samples, start, end);
+        return after.BytesWritten - before.BytesWritten;
+    }
+
+    /// <summary>The disk's write rate over the time those bytes really cover: DiskSpd's warm-up, start and exit as well as
+    /// the scored seconds. Until plan 242 they were divided by the scored 10 s alone, which gave about 20% too much.</summary>
+    public static double WindowMBPerSecond(ComparisonReadScore score)
+    {
+        var (before, after) = Window(score.DiskSamples, score.ReaderStartedUtc, score.ReaderEndedUtc);
+        return (after.BytesWritten - before.BytesWritten) / 1_000_000.0 / (after.Utc - before.Utc).TotalSeconds;
+    }
+
+    private static (ComparisonDiskCounters Before, ComparisonDiskCounters After) Window(IReadOnlyList<ComparisonDiskCounters> samples,
+        DateTimeOffset start, DateTimeOffset end)
+    {
         var before = samples.LastOrDefault(s => s.Utc <= start) ?? throw new InvalidDataException("No disk sample before the reader window.");
         var after = samples.FirstOrDefault(s => s.Utc >= end) ?? throw new InvalidDataException("No disk sample after the reader window.");
         ComparisonDrain.ValidateDiskDelta(before, after, allowIdle: true);
-        return after.BytesWritten - before.BytesWritten;
+        return (before, after);
     }
 
     private static bool HasPending(ComparisonPending pending) =>

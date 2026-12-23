@@ -60,6 +60,11 @@ internal static class CompareDrainReadContracts
         ComparisonDrainRead.ValidateScore(loadedCase, loaded, ComparisonProvider.QueueCache);
         check(loaded.ReaderWindowDiskBytesWritten > ComparisonDrainRead.LoadedMinDiskBytes,
             "a loaded window proves the backing disk drained throughout the reader window");
+        // The bytes cover the whole DiskSpd run (12 s here), not only its 10 scored seconds.
+        var steady = loaded with { DiskSamples = Enumerable.Range(0, 600).Select(i =>
+            new ComparisonDiskCounters(loaded.ReadyUtc.AddMilliseconds(100 * i), 20_000_000L * i, (uint)i, 1)).ToArray() };
+        check(Math.Abs(ComparisonDrainRead.WindowMBPerSecond(steady) - 200) < 0.001 && loaded.Reader.Seconds == 10 &&
+            (loaded.ReaderEndedUtc - loaded.ReaderStartedUtc).TotalSeconds > 11, "a disk that writes 200 MB/s is reported as 200 MB/s");
         reject(() => ComparisonDrainRead.ValidateScore(loadedCase, Loaded(lead: 5), ComparisonProvider.QueueCache));
         reject(() => ComparisonDrainRead.ValidateScore(loadedCase, Loaded(dirtyAtStart: 0), ComparisonProvider.QueueCache));
         reject(() => ComparisonDrainRead.ValidateScore(loadedCase, Loaded(writeRate: 1000), ComparisonProvider.QueueCache));

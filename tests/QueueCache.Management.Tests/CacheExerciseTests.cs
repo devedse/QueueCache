@@ -225,6 +225,11 @@ internal static class CacheExerciseTests
         Check(!CacheLayoutEvidence.IsQuiet(before, before with { State = state with { Generation = 4 } }), "Quiet waits reject allocation changes.");
         Check(ConcurrentCacheOracle.Pattern(1, 2, 4096).SequenceEqual(ConcurrentCacheOracle.Pattern(1, 2, 4096)) &&
               !ConcurrentCacheOracle.Pattern(1, 2, 4096).SequenceEqual(ConcurrentCacheOracle.Pattern(1, 3, 4096)), "Oracle epochs have deterministic distinct bytes.");
+        // The managed-disk checks rewrite 4 MiB files with it: two versions must differ in every sector, and no two sectors
+        // of one version may be equal, or a lost, old or swapped sector would compare equal.
+        var first = ConcurrentCacheOracle.Pattern(3301, 0, 4 << 20); var second = ConcurrentCacheOracle.Pattern(3301, 1, 4 << 20);
+        Check(first.Chunk(512).Concat(second.Chunk(512)).Select(Convert.ToHexString).Distinct().Count() == 2 * (4 << 20) / 512,
+            "every sector of every version of the managed-disk test file is unique.");
         Console.WriteLine("Cache exercise contracts passed (no driver access).");
     }
 }

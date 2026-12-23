@@ -38,7 +38,7 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
-        Check(VerificationPlan.Version == 241, "plan 241 checks that a disk image start without enough RAM is undone");
+        Check(VerificationPlan.Version == 242, "plan 242 rewrites disk images with new bytes in every sector and corrects two published rates");
         RunDisableRetryContracts(Check, Reject);
         var managedOwner = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
         Check(SystemPreflightGuard.ManagedOwnerRefusal('Q', null) is null &&
@@ -756,6 +756,10 @@ internal static class DiagnosticContracts
             flushOrderMode: 0).Count == 0, "ordering restoration accepts an observed zero mode");
         Check(VerificationWorker.RestorationMismatches(orderRecovery, orderRecovery.State, orderRecovery.State, "[]", 0,
             flushOrderMode: 1).Any(m => m.StartsWith("FlushOrderMode:")), "ordering restoration rejects a changed runtime mode");
+        var trimRecovery = orderRecovery with { FlushOrderMode = null, TrimMode = 3 };
+        Check(VerificationWorker.RestorationMismatches(trimRecovery, orderRecovery.State, orderRecovery.State, "[]", 0, trimMode: 3).Count == 0 &&
+            VerificationWorker.RestorationMismatches(trimRecovery, orderRecovery.State, orderRecovery.State, "[]", 0, trimMode: 7)
+                .Single().StartsWith("TrimMode:", StringComparison.Ordinal), "restoration rejects a TRIM mode that a killed worker left behind");
         var orderBefore = new CacheDiagnostics(0, 0, 0, 0, 0, 0, 0, 0, 0)
         {
             FlushOrder = new(1, 1, 1, 0, 0, 0, 0, 0, 0),

@@ -28,7 +28,7 @@ public sealed record WorkerJob(string Operation, string Volume, string Reply, Di
 /// <summary>ReadRecall: QcLabReadRecall mode at capture (null: the driver has none), restored afterwards.</summary>
 public sealed record RecoverySnapshot(int SchemaVersion, DiskTarget Target, WriteCacheState State,
     bool Timing, string Profiles, DateTimeOffset Captured, string Machine, ulong? ReadRecall = null,
-    ulong? CallerBackoff = null, ulong? CopyFlags = null, ulong? FlushOrderMode = null);
+    ulong? CallerBackoff = null, ulong? CopyFlags = null, ulong? FlushOrderMode = null, ulong? TrimMode = null);
 public sealed record ReadPassResult(long Bytes, long Requests, double Seconds);
 /// <summary>Actual observer stages; these diagnose gaps without filling or accepting missing samples.</summary>
 public sealed record TelemetryStageTiming(double StopFileMilliseconds, double StateMilliseconds,
@@ -236,7 +236,7 @@ public static class VerificationWorker
     /// from Windows, so pending bytes are required to be zero afterwards only when it stays disabled.</param>
     public static IReadOnlyList<string> RestorationMismatches(RecoverySnapshot original,
         WriteCacheState drained, WriteCacheState restored, string profiles, ulong timing, ulong? callerBackoff = null,
-        ulong? copyFlags = null, bool copyFlagsRestoreRequired = false, ulong? flushOrderMode = null)
+        ulong? copyFlags = null, bool copyFlagsRestoreRequired = false, ulong? flushOrderMode = null, ulong? trimMode = null)
     {
         var mismatches = new List<string>();
         void Compare<T>(string name, T expected, T actual)
@@ -266,6 +266,7 @@ public static class VerificationWorker
         else if (copyFlagsRestoreRequired)
             mismatches.Add($"CopyFlags: original value unavailable for this legacy run; actual {FormatCopyFlags(copyFlags)}");
         if (original.FlushOrderMode is not null) Compare(nameof(original.FlushOrderMode), original.FlushOrderMode, flushOrderMode);
+        if (original.TrimMode is not null) Compare(nameof(original.TrimMode), original.TrimMode, trimMode);
         return mismatches;
     }
     public static IReadOnlyList<string> CopyFlagsMismatches(ulong expected, ulong? actual) =>
@@ -410,7 +411,8 @@ public static class VerificationWorker
                         throw new IOException("Remove the saved C: profile before active system verification.");
                     RunStorage.AtomicJson(job.Reply, new RecoverySnapshot(1, target, before,
                         systemDevice.GetPerformance().TimingEnabled != 0, Profiles(), DateTimeOffset.UtcNow, Environment.MachineName,
-                        diagnosticsBefore.ReadRecall?.Mode, diagnosticsBefore.CallerRouting?.Backoff, diagnosticsBefore.CopyFlags));
+                        diagnosticsBefore.ReadRecall?.Mode, diagnosticsBefore.CallerRouting?.Backoff, diagnosticsBefore.CopyFlags,
+                        TrimMode: diagnosticsBefore.DrainPriority?.TrimMode));
                     return 0;
                 }
                 if (job.Operation == "system-restore")
@@ -811,7 +813,8 @@ public static class VerificationWorker
                 var capturedDiagnostics = device.GetDiagnostics();
                 var capturedSnapshot = new RecoverySnapshot(1, target, state, device.GetPerformance().TimingEnabled != 0,
                     Profiles(), DateTimeOffset.UtcNow, Environment.MachineName, capturedDiagnostics.ReadRecall?.Mode,
-                    capturedDiagnostics.CallerRouting?.Backoff, capturedDiagnostics.CopyFlags, capturedDiagnostics.FlushOrder?.Mode);
+                    capturedDiagnostics.CallerRouting?.Backoff, capturedDiagnostics.CopyFlags, capturedDiagnostics.FlushOrder?.Mode,
+                    capturedDiagnostics.DrainPriority?.TrimMode);
                 if (job.Operation == "campaign-prepare")
                 {
                     var expectedPreparation = JsonSerializer.Deserialize<RecoverySnapshot>(await File.ReadAllTextAsync(job.Recovery!))
@@ -821,7 +824,8 @@ public static class VerificationWorker
                         var diagnostics = device.GetDiagnostics();
                         return new RecoverySnapshot(1, target, device.GetWriteCacheState(), device.GetPerformance().TimingEnabled != 0,
                             Profiles(), DateTimeOffset.UtcNow, Environment.MachineName, diagnostics.ReadRecall?.Mode,
-                            diagnostics.CallerRouting?.Backoff, diagnostics.CopyFlags, diagnostics.FlushOrder?.Mode);
+                            diagnostics.CallerRouting?.Backoff, diagnostics.CopyFlags, diagnostics.FlushOrder?.Mode,
+                            diagnostics.DrainPriority?.TrimMode);
                     },
                         () => { Stage("explicit phase preparation: flushing filesystem volume"); using var volume = new FileTests.CheckedVolume(target.Letter, target.Number, target.DiskBytes, writable: true); volume.Flush(); },
                         () => { Stage("explicit phase preparation: draining cache"); device.Control(WriteCacheAction.Flush); },
@@ -853,9 +857,13 @@ public static class VerificationWorker
                 var expectedCopyFlags = original.CopyFlags ?? job.RecoveryCopyFlags;
                 if (expectedCopyFlags is > 15)
                     throw new InvalidDataException("Recovery copy flags are outside the supported 0..15 range.");
-                // This suite never sets fault injection. Clear only its delay and range-gate hooks;
-                // do not hide device faults. Older drivers without V9 have no gate to disarm.
+                // A killed worker cannot disarm what it set: a lab fault still waiting to happen, a delay, held TRIMs or
+                // a range gate. A fault that already happened is kept and fails the drain below. Older drivers without
+                // V9 have no gate to disarm.
+                device.Control(WriteCacheAction.LabFault, value: 0);
                 device.Control(WriteCacheAction.LabDelay, value: 0);
+                if (original.TrimMode is { } trimMode)
+                    device.Control(WriteCacheAction.LabTrimMode, value: trimMode);
                 if (original.ReadRecall is { } recallMode)
                     device.Control(WriteCacheAction.LabReadRecall, value: recallMode);
                 if (original.CallerBackoff is { } originalBackoff)
@@ -950,7 +958,8 @@ public static class VerificationWorker
                 });
                 var restorationBaseline = original with { CopyFlags = expectedCopyFlags };
                 var mismatches = RestorationMismatches(restorationBaseline, drainedState, restored, restoredProfiles,
-                    restoredTiming, restoredBackoff, restoredCopyFlags, job.RequireCopyFlagsRestore, restoredDiagnostics.FlushOrder?.Mode);
+                    restoredTiming, restoredBackoff, restoredCopyFlags, job.RequireCopyFlagsRestore, restoredDiagnostics.FlushOrder?.Mode,
+                    restoredDiagnostics.DrainPriority?.TrimMode);
                 if (mismatches.Count != 0)
                 {
                     RunStorage.AtomicJson(job.Reply + ".mismatch.json", new

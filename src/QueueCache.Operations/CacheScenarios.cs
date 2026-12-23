@@ -226,7 +226,8 @@ public static class CacheScenarios
                             files[writer].Read((long)block * ParallelBlockBytes, actual);
                             var last = Volatile.Read(ref passes[writer, block]);
                             var whole = false;
-                            for (var candidate = Math.Max(0, first - 1); candidate <= last + 1 && !whole; candidate++)
+                            // The writer counts a version only after its write returned, so an older one is stale.
+                            for (var candidate = first; candidate <= last + 1 && !whole; candidate++)
                                 whole = actual.AsSpan().SequenceEqual(ParallelPattern(writer, candidate, block));
                             if (!whole)
                             {
