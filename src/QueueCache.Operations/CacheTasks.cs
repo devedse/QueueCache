@@ -15,6 +15,12 @@ public static class CacheTasks
             throw new IOException("The selected disk or volume changed; refresh before changing its cache.");
     }
 
+    /// <summary>A virtual disk's own cache takes its settings only from that disk. Flush and Retry write out what it
+    /// holds, and timing and the caller path only change how requests are measured or served: those stay allowed.</summary>
+    internal static bool ChangesSettings(WriteCacheAction action, bool enableAfter) => enableAfter || action is not
+        (WriteCacheAction.Flush or WriteCacheAction.Retry or WriteCacheAction.PerformanceTiming or WriteCacheAction.CallerPath or
+         WriteCacheAction.LabCopyFlags or WriteCacheAction.LabReadRecall or WriteCacheAction.LabRamReadQueue or WriteCacheAction.LabCallerBackoff);
+
     public static async Task<WriteCacheState> ControlAsync(string volume, WriteCacheAction action,
         ulong budgetBytes = 0, ulong value = 0, bool enableAfter = false, CancellationToken token = default,
         string? expectedVolumeId = null, VolumeDescription? expected = null)
@@ -27,9 +33,7 @@ public static class CacheTasks
         {
             using var gate = ConfigurationGate.Enter(target.Instance);
             target.ValidateCurrent(token, requireFileSystem: false);
-            // Timing and the caller path only change how requests are measured or served, so they
-            // also apply to the cache a managed disk owns.
-            if ((action != WriteCacheAction.Flush || enableAfter) && action is not (WriteCacheAction.PerformanceTiming or WriteCacheAction.CallerPath or WriteCacheAction.LabCopyFlags or WriteCacheAction.LabReadRecall or WriteCacheAction.LabRamReadQueue or WriteCacheAction.LabCallerBackoff))
+            if (ChangesSettings(action, enableAfter))
                 ManagedDisks.ManagedDiskConfiguration.RequireCacheOwner(ManagedDisks.ManagedDiskHostProtection.OwnerOfVolume(target.VolumeId), null);
             using var device = new CacheDevice(target.Device, writable: true);
             using var hostProtectionGate = ManagedDisks.ManagedDiskHostProtection.EnterPolicyGate();

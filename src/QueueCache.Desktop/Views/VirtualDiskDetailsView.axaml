@@ -121,6 +121,9 @@
           <Button Content="Retry" Command="{Binding Cache.RetryCommand, FallbackValue={x:Null}}" IsEnabled="{Binding Cache.CanRetry, FallbackValue=False}" />
         </ui:FAInfoBar.ActionButton>
       </ui:FAInfoBar>
+      <ui:FAInfoBar Name="CacheNoticeBar" Message="{Binding Cache.NoticeText, FallbackValue={x:Null}}" IsClosable="True"
+                    IsOpen="{Binding Cache.HasNotice, Mode=TwoWay, FallbackValue=False}" IsVisible="{Binding Cache.HasNotice, FallbackValue=False}"
+                    Severity="{Binding Cache.NoticeSeverity, Converter={x:Static fmt:Converters.Severity}, FallbackValue=Informational}" />
       <views:CacheContentsView Name="CacheContents" DataContext="{Binding Cache}" IsVisible="{Binding HasCache, FallbackValue=False}" />
 
       <!-- A running RAM disk or image in RAM: space, totals, activity. -->

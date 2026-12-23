@@ -282,11 +282,13 @@ public sealed partial class VirtualDiskViewModel : ObservableObject
                 $"{(record.SavedAt is { } saved ? Formatting.Format.When(saved, now) : "its imported image")}. Changes after that are gone. {shutdown.Detail}", NoticeSeverity.Warning);
     }
 
-    /// <summary>A running disk image's overview line is its cache's state.</summary>
+    /// <summary>A running disk image is as healthy as its cache, and its overview line is its cache's state.</summary>
     internal void CacheSampled()
     {
-        if (IsCachedImage && Record.Runtime?.State == ManagedDiskState.Ready && Cache is { HasCache: true, Headline: { Length: > 0 } cacheHeadline })
-            Headline = cacheHeadline;
+        if (StateUnavailable || !IsCachedImage || Record.Runtime?.State != ManagedDiskState.Ready || Cache is not { HasCache: true, Headline: { Length: > 0 } cacheHeadline } cache)
+            return;
+        Headline = cacheHeadline;
+        (Health, StatusText) = cache.Health is Health.Error or Health.Attention ? (cache.Health, cache.StatusText) : (Health.Ok, "Running");
     }
 
     private static bool Busy(RateSample sample) => sample.Read >= 0.05 || sample.Incoming >= 0.05;

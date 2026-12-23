@@ -109,11 +109,11 @@ public sealed partial class ShellViewModel : ObservableObject
         Page = AppPage.VirtualDisks;
     }
 
-    /// <summary>Writes every cache's pending data to disk now.</summary>
+    /// <summary>Writes every cache's pending data to disk now, including the caches of disk images.</summary>
     [RelayCommand]
     private async Task FlushAll()
     {
-        foreach (var volume in Monitor.Volumes.Where(v => v.CanFlush && v.PendingBytes > 0).ToArray())
+        foreach (var volume in Monitor.Volumes.Concat(Monitor.VirtualDisks.Select(d => d.Cache).OfType<VolumeViewModel>()).Where(v => v.CanFlush && v.PendingBytes > 0).ToArray())
             await volume.FlushCommand.ExecuteAsync(null);
     }
 

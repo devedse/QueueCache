@@ -97,7 +97,7 @@ public sealed partial class DiskActionViewModel : ObservableObject
             SaveDuringShutdown: ShowImageStartup ? SaveDuringShutdown : null,
             Label: ShowStoppedSettings ? Label : null,
             PreferredLetter: ShowStoppedSettings ? char.ToUpperInvariant((Letter ?? "").SingleOrDefault()) : null,
-            CapacityBytes: ShowCapacity ? checked((ulong)Math.Round(CapacityGiB * 1024) * ManagedDiskDefinition.MiB) : null,
+            CapacityBytes: !ShowCapacity ? null : CreateDiskViewModel.ToCapacityBytes(CapacityGiB) is var bytes and not 0 ? bytes : throw new ArgumentException("Enter a size."),
             Access: ShowAccess ? (RamAccess)Access : null);
         if (Action == ManagedDiskAction.ConfigureStopped)
             _ = ManagedDiskConfiguration.EditStopped(record, request);

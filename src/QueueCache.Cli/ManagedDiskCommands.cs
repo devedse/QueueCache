@@ -250,7 +250,7 @@ internal static class ManagedDiskCommands
         public readonly Option<int> Low = new("--low-percent") { DefaultValueFactory = _ => 40 }, High = new("--high-percent") { DefaultValueFactory = _ => 80 },
             Age = new("--max-dirty-age-ms") { DefaultValueFactory = _ => 5000 }, Idle = new("--idle-ms") { DefaultValueFactory = _ => 250 },
             Batch = new("--batch-kib") { DefaultValueFactory = _ => 2048 }, Parallel = new("--drain-parallelism") { DefaultValueFactory = _ => 8 };
-        public readonly Option<bool> Ordering = new("--write-ordering") { Description = "Fast only: keep later writes in RAM until everything before an application flush is on the disk, so NTFS stays undamaged after a crash. Not given: a new disk starts with it off, 'disk cache' keeps the disk's current choice. Turn it off with --write-ordering false." };
+        public readonly Option<bool> Ordering = new("--write-ordering") { Description = "Fast only: keep later writes in RAM until everything before an application flush is on the disk, so NTFS stays undamaged after a crash. Not given: a new disk starts with it off, 'disk cache' keeps the disk's current choice (choosing Strict on a stopped disk forgets it). Turn it off with --write-ordering false." };
         private readonly Option[] options;
         public CacheBinding(Command command)
         {

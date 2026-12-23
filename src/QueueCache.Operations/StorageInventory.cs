@@ -221,6 +221,10 @@ public sealed record StorageInventory(IReadOnlyList<StorageDisk> Disks, IReadOnl
         return paths;
     }
 
+    /// <summary>The letter (<c>X:</c>) of the volume with this GUID now, or null.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static string? LetterOf(string volumeId) => MountLetter($@"\\?\Volume{volumeId}\");
+
     [SupportedOSPlatform("windows")]
     private static string? MountLetter(string path)
     {

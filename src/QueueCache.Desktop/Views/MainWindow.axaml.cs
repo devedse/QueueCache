@@ -97,11 +97,13 @@ public sealed partial class MainWindow : Window
             Hide();
             return;
         }
-        if (shell.HasRunningOperation)
+        // Never refuse a Windows shutdown or sign-out: the driver and the service finish or undo the operation themselves.
+        if (shell.HasRunningOperation && e.CloseReason is not (WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown))
         {
             e.Cancel = true;
             exiting = false;
-            shell.Monitor.Notify("QueueCache closes when the current operation finishes.", NoticeSeverity.Informational);
+            shell.Page = AppPage.Caches; // The only page that shows this message.
+            shell.Monitor.Notify("QueueCache is still busy. Exit again when the current operation has finished.", NoticeSeverity.Informational);
             return;
         }
         shell.Stop();

@@ -132,9 +132,7 @@ public sealed partial class UpdatesViewModel : ObservableObject
         operation = source;
         background = automaticCheck;
         Busy = true;
-        candidate = null;
-        Available = false;
-        Status = "Checking GitHub for updates…";
+        Status = "Checking GitHub for updates…"; // An update found earlier stays available if this check fails.
         try
         {
             if (!Stable)

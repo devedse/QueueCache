@@ -11,7 +11,7 @@ internal static class Commands
 {
     public static RootCommand Create(Func<string[], Task<int>> compatibility)
     {
-        var root = new RootCommand("QueueCache disk cache. Fast mode is volatile; this build uses a test-signed driver.");
+        var root = new RootCommand("QueueCache disk cache. Fast mode is volatile: a crash or power loss loses writes that are not on the disk yet.");
         var policy = new Command("policy", "Cache configuration, state and persistence.");
         root.Subcommands.Add(policy);
         var volumes = new Command("volume", "Volumes QueueCache can cache (one cache per volume), and the filter registration.");

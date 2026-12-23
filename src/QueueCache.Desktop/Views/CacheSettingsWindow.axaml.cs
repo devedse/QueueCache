@@ -15,6 +15,8 @@ public sealed partial class CacheSettingsWindow : Window
 
     private void OnApply(object? sender, RoutedEventArgs e)
     {
+        // Enter presses this button on key down, before a number box takes over what was typed: that needs the focus to move.
+        ApplyButton.Focus();
         if (DataContext is CacheSettingsViewModel editor && editor.Result() is { } result)
             Close(result);
     }

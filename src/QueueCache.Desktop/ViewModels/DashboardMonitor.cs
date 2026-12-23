@@ -155,19 +155,22 @@ public sealed partial class DashboardMonitor : ObservableObject
             Disconnected.Clear();
             foreach (var profile in saved.Where(p => !present.Contains(p.VolumeId)))
                 Disconnected.Add(new(profile.Volume, profile.VolumeId));
-            await SampleAsync();
             VolumesStatus = volumes.Length == 0 ? "No volumes found." : null;
         }
         catch (Exception ex)
         {
             if (!closed)
                 VolumesStatus = "Volume discovery failed: " + ex.Message;
+            return;
         }
         finally
         {
             discovering = false;
         }
+        // Discovery is complete: a volume that never answers must not stop the next one, or this command.
+        await Task.WhenAny(SampleAsync(), Task.Delay(SampleWait));
     }
+    private static readonly TimeSpan SampleWait = TimeSpan.FromSeconds(3);
 
     /// <summary>Reads every volume's cache state at once; each volume at most once at a time.</summary>
     public Task SampleAsync() => Task.WhenAll(Volumes.Concat(diskVolumes).ToArray().Select(SampleVolumeAsync));
@@ -180,8 +183,7 @@ public sealed partial class DashboardMonitor : ObservableObject
     private bool Starting => Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
     internal SavedConfiguration? SavedProfile(VolumeDescription volume) =>
         profiles.TryGetValue(volume.VolumeId, out var saved) && saved.Bytes == volume.Bytes &&
-        string.Equals(saved.Instance, volume.Instance, StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(saved.Volume, volume.Volume, StringComparison.OrdinalIgnoreCase) ? saved : null;
+        string.Equals(saved.Instance, volume.Instance, StringComparison.OrdinalIgnoreCase) ? saved : null; // Not the letter: it can change.
 
     // The broker starts listening only after it has restored the saved profiles.
     // Poll just the service during that gap, never the whole volume inventory.
@@ -431,7 +433,7 @@ public sealed partial class DashboardMonitor : ObservableObject
             .Concat(VirtualDisks.Where(d => d.Health == Health.Error).Select(d => d.Title)).ToArray();
         var unknown = Volumes.Count(v => v.Health == Health.Unknown) + VirtualDisks.Count(d => d.Health == Health.Unknown);
         var unsaved = VirtualDisks.Count(d => d.HasUnsavedChanges);
-        var inRamOnly = Volumes.Count(v => v.IsVolatile && v.PendingBytes > 0);
+        var inRamOnly = Volumes.Concat(diskVolumes).Count(v => v.IsVolatile && v.PendingBytes > 0);
         var details = new List<string>();
         if (unsaved > 0)
             details.Add($"{unsaved} {(unsaved == 1 ? "disk has" : "disks have")} unsaved changes");
@@ -439,6 +441,8 @@ public sealed partial class DashboardMonitor : ObservableObject
             details.Add($"{inRamOnly} {(inRamOnly == 1 ? "volume holds" : "volumes hold")} writes only in RAM");
         var pending = Volumes.Count(v => v.StartupPending);
         var inactive = Volumes.Count(v => !v.HasCache && v.Health == Health.Attention && profiles.ContainsKey(v.Volume.VolumeId));
+        // Enabled, but not caching: neither working, nor paused, nor writing out for a change.
+        var mismatched = Volumes.Concat(diskVolumes).Where(v => v.HasCache && !v.IsStale && v.State is { Enabled: true, Operational: false, Faulted: false, LastError: 0, Removed: false, Draining: false }).ToArray();
         if (pending > 0)
             details.Add($"QueueCache will apply {pending} saved cache {(pending == 1 ? "profile" : "profiles")} automatically");
         if (errors.Length > 0)
@@ -455,6 +459,11 @@ public sealed partial class DashboardMonitor : ObservableObject
         {
             OverallHealth = Health.Attention;
             HealthTitle = inactive == 1 ? "A saved cache is inactive" : $"{inactive} saved caches are inactive";
+        }
+        else if (mismatched.Length > 0)
+        {
+            OverallHealth = Health.Attention;
+            HealthTitle = mismatched.Length == 1 ? $"The cache of {mismatched[0].Volume.Volume} is not active" : $"{mismatched.Length} caches are not active";
         }
         else if (pending > 0)
         {

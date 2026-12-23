@@ -19,5 +19,6 @@ StatisticsTests.Run();
 EditorTests.Run();
 WindowsStatusTests.Run();
 UpdateTests.Run();
+ReviewTests.Run();
 ViewTests.Run(output);
 Console.WriteLine("Desktop checks passed; no real volume or disk operations performed.");

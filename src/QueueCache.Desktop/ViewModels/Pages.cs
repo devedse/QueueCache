@@ -175,7 +175,7 @@ public sealed partial class DiagnosticsViewModel : ObservableObject
 
     [ObservableProperty, NotifyCanExecuteChangedFor(nameof(RunFileTestsCommand), nameof(RunBenchmarkCommand))] private VolumeViewModel? target;
     [ObservableProperty, NotifyCanExecuteChangedFor(nameof(RunFileTestsCommand), nameof(RunBenchmarkCommand), nameof(CancelCommand))] private bool isRunning;
-    [ObservableProperty] private string output = "Choose a volume, then run the file tests or the benchmark. Both write a few test files to that volume and remove them afterwards.";
+    [ObservableProperty] private string output = "Choose a volume, then run the file tests or the benchmark. Both write a few test files to that volume and keep them; the result names their folder.";
 
     private bool CanRun => Target is not null && !IsRunning;
 

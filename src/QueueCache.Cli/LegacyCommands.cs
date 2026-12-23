@@ -166,7 +166,12 @@ internal static class LegacyCommands
             Console.Error.WriteLine("Invalid arguments. Run qcache --help.");
             return 2;
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            if (args is ["watch", ..]) return 0; // Ctrl+C is how watching ends.
+            Console.Error.WriteLine("Cancelled.");
+            return 1;
+        }
         // Stabilization R12: a Distribution build of the driver refused a lab hook. Before the generic handlers: this is
         // not an absent filter, which ERROR_NOT_SUPPORTED otherwise means here.
         catch (LabControlsUnavailableException ex)

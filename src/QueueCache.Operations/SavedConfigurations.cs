@@ -158,7 +158,8 @@ public static class SavedConfigurations
             {
                 if (ManagedDisks.ManagedDiskHostProtection.OwnerOfVolume(profile.VolumeId) is not null)
                     throw new IOException("Startup ownership belongs to the managed-disk broker; generic restore will not apply a duplicate profile.");
-                var target = await DiskTarget.InspectAsync(profile.Volume, token);
+                // The profile follows its volume: Windows may have given it another letter since.
+                var target = await DiskTarget.InspectAsync(StorageInventory.LetterOf(profile.VolumeId) ?? profile.Volume, token);
                 profile.CheckIdentity(target.Instance, target.VolumeId, target.Bytes);
                 var applied = await Task.Run(() => TryRestore(target.Instance,
                     () => MayApply(onlyIfNoCache, keepExisting, () => HasCache(target), () => List().Contains(profile)),
@@ -170,7 +171,7 @@ public static class SavedConfigurations
                 }
                 if (!applied)
                 {
-                    results.Add(new(profile.Volume, false, "Its cache or saved settings changed while waiting for RAM. The retry was skipped.", profile.VolumeId));
+                    results.Add(new(profile.Volume, false, "Its cache or saved settings changed meanwhile, so nothing was applied.", profile.VolumeId));
                     continue;
                 }
                 results.Add(new(profile.Volume, true, "Applied matching saved configuration.", profile.VolumeId));
@@ -181,10 +182,10 @@ public static class SavedConfigurations
         }
         return results;
     }
-    /// <summary>Whether a restore may set this volume's cache: at a new startup always, in a retry only while it has
-    /// none and its profile is still saved, and after a damaged startup record only while it has none.</summary>
+    /// <summary>Whether a restore may set this volume's cache: only while its profile is still saved, and in a retry or
+    /// after a damaged startup record only while it has no cache.</summary>
     internal static bool MayApply(bool onlyIfNoCache, bool keepExisting, Func<bool> hasCache, Func<bool> stillSaved) =>
-        onlyIfNoCache ? !hasCache() && stillSaved() : !keepExisting || !hasCache();
+        stillSaved() && !((onlyIfNoCache || keepExisting) && hasCache());
     // Keep the retry decision and Apply on the same thread under the editor's
     // configuration mutex. Apply takes the same mutex recursively.
     internal static bool TryRestore(string instance, Func<bool> stillCurrent, Action apply)

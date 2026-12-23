@@ -96,7 +96,10 @@ public sealed partial class CreateDiskViewModel : ObservableObject
 
     private bool Existing => Mode != ManagedDiskMode.EphemeralRam && UseExisting;
     private ImageInspection? CurrentInspection => inspected is not null && string.Equals(inspected.Path, ImagePath, StringComparison.OrdinalIgnoreCase) ? inspected : null;
-    private ulong CapacityBytes => checked((ulong)Math.Round(Math.Max(0, CapacityGiB) * 1024) * ManagedDiskDefinition.MiB);
+    private ulong CapacityBytes => ToCapacityBytes(CapacityGiB);
+    /// <summary>0 for no usable size: an emptied number box gives NaN, which no cast may see.</summary>
+    internal static ulong ToCapacityBytes(double gib) =>
+        gib is > 0 and <= 1048576 ? (ulong)Math.Round(gib * 1024) * ManagedDiskDefinition.MiB : 0;
 
     public async Task LoadAsync()
     {
@@ -175,13 +178,15 @@ public sealed partial class CreateDiskViewModel : ObservableObject
                 (InitializeBlank ? "Before formatting, every logical sector is checked to be blank; an image with data or damage is refused."
                     : "The existing layout and data are kept; no automatic formatting.");
         var capability = capabilities.SingleOrDefault(c => c.Mode == Mode);
-        CanCreate = capability?.CanStart == true && (!Existing || current is not null);
+        CanCreate = capability?.CanStart == true && (Existing ? current is not null : CapacityBytes != 0);
         if (capability is null)
             SetStatus("Checking which disk types are available…");
         else if (!capability.CanStart)
             SetStatus(capability.UnavailableReason ?? "This disk type is not available.", error: true);
         else if (Existing && current is null)
             SetStatus("Inspect the image first.");
+        else if (!Existing && CapacityBytes == 0)
+            SetStatus("Enter a size.", error: true);
         else
             SetStatus("");
     }
