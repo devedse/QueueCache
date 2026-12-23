@@ -165,14 +165,27 @@ internal static class ManagedCliScenarios
 
         async Task<string> CommandAsync(IReadOnlyList<string> args, int expectedExit = 0)
         {
+            // Windows may write to the new volume between the moment the command reads the disk's generation and its request.
+            // The disk is then left as it was and the command may be repeated. A generation the caller chose stays a refusal.
+            for (var attempt = 1; ; attempt++)
+            {
+                var (result, prefix) = await RunCommandAsync(args, expectedExit);
+                if (attempt < 5 && ManagedCliEvidence.MayRepeat(args, result.ExitCode, result.Error))
+                    continue;
+                if (result.ExitCode != expectedExit) throw new IOException($"Product CLI disk {args[0]} returned {result.ExitCode}, expected {expectedExit}; inspect {prefix}.stderr.txt.");
+                return result.Output;
+            }
+        }
+
+        async Task<(ProcessResult Result, string Prefix)> RunCommandAsync(IReadOnlyList<string> args, int expectedExit)
+        {
             var prefix = job.Reply + $".cli-{++sequence:D4}";
             var command = job.ProductPrefix.Concat(["disk"]).Concat(args).ToArray();
             Console.WriteLine($"Product CLI {sequence}: disk {args[0]} (raw evidence: {prefix})");
             var result = await OwnedProcess.RunAsync(job.ProductExecutable, command, prefix, TimeSpan.FromSeconds(180), CancellationToken.None);
             trace.Add(new { Stage = "Command", Prefix = prefix, ExpectedExit = expectedExit, result.ExitCode });
             RunStorage.AtomicJson(job.Reply + ".cli.json", trace);
-            if (result.ExitCode != expectedExit) throw new IOException($"Product CLI disk {args[0]} returned {result.ExitCode}, expected {expectedExit}; inspect {prefix}.stderr.txt.");
-            return result.Output;
+            return (result, prefix);
         }
     }
     private static T Read<T>(string output) => JsonSerializer.Deserialize<T>(output, ManagedDiskBrokerProtocol.Json) ?? throw new InvalidDataException("Missing product CLI JSON.");

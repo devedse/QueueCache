@@ -3,13 +3,14 @@ namespace QueueCache.Operations.ManagedDisks;
 public enum ManagedDiskAction { Start, Stop, Flush, Save, Export, Format, ChangeCache, SetStartup, RemoveDefinition, DeleteImage, Recover, ConfigureStopped, SetTiming }
 public sealed record ManagedDiskExpected(Guid ResourceId, Guid BootEpoch, ulong CreationGeneration, ulong WriteGeneration)
 {
+    public const string ContentsChanged = "RAM contents changed after the erase/discard preview. Refresh and acknowledge the current generation.";
     public static ManagedDiskExpected From(ManagedDiskRuntime runtime) => new(runtime.ResourceId, runtime.BootEpoch, runtime.CreationGeneration, runtime.WriteGeneration);
     public void Validate(ManagedDiskRecord record, bool acknowledgeGeneration = false)
     {
         if (ResourceId != record.ResourceId || record.Runtime is null) throw new IOException("Refresh the managed disk identity before changing it.");
         record.Runtime.CheckExpected(BootEpoch, CreationGeneration);
         if (acknowledgeGeneration && record.Runtime.WriteGeneration != WriteGeneration)
-            throw new IOException("RAM contents changed after the erase/discard preview. Refresh and acknowledge the current generation.");
+            throw new IOException(ContentsChanged);
     }
 }
 public sealed record ManagedDiskRequest(Guid ResourceId, ManagedDiskAction Action, ManagedDiskExpected? Expected = null,

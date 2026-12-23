@@ -301,6 +301,12 @@ internal static class ManagedDiskTests
         var fixture = new QueueCache.Developer.Verification.ManagedCliFixture(definition.Mode, definition.Label,
             definition.PreferredLetter, definition.CapacityBytes, definition.SectorBytes, definition.ImagePath, new HashSet<Guid>());
         QueueCache.Developer.Verification.ManagedCliEvidence.RequireOwned(record, fixture);
+        Check(QueueCache.Developer.Verification.ManagedCliEvidence.MayRepeat(["stop", "--discard"], 1, ManagedDiskExpected.ContentsChanged + "\r\n"),
+            "a stop that met a Windows write is repeated");
+        Check(!QueueCache.Developer.Verification.ManagedCliEvidence.MayRepeat(["format", "--expected-write", "4"], 1, ManagedDiskExpected.ContentsChanged) &&
+            !QueueCache.Developer.Verification.ManagedCliEvidence.MayRepeat(["stop"], 1, "Windows vetoed the volume lock.") &&
+            !QueueCache.Developer.Verification.ManagedCliEvidence.MayRepeat(["stop"], 0, ManagedDiskExpected.ContentsChanged),
+            "no other refusal is repeated");
         foreach (var foreign in new[] { definition with { Label = "Other" }, definition with { PreferredLetter = 'S' },
             definition with { CapacityBytes = 128UL << 20 }, definition with { SectorBytes = 4096 },
             definition with { ImagePath = @"T:\Other\source.vhdx" } })
