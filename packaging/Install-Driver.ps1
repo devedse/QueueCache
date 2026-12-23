@@ -273,9 +273,12 @@ function Get-SignatureFacts([string]$Controller, [string]$Path, [string]$Catalog
     $arguments = @('--verify-driver-signature', $Path)
     if ($Catalog) { $arguments += $Catalog }
     $reply = & $Controller @arguments
-    if ($LASTEXITCODE -ne 0 -or $reply -isnot [string])
+    $code = $LASTEXITCODE
+    if ($code -ne 0 -or $reply -isnot [string])
     {
-        throw "Windows driver verification failed for $Path (catalog '$Catalog', exit $LASTEXITCODE)."
+        $reason = ''
+        if ($reply -is [string]) { try { $reason = " $(($reply | ConvertFrom-Json).Error)" } catch { } }
+        throw "Windows driver verification failed for $Path (catalog '$Catalog', exit $code).$reason"
     }
     $facts = $reply | ConvertFrom-Json
     if ($facts -isnot [pscustomobject] -or $facts.Path -cne $Path -or [string]$facts.Catalog -cne $Catalog -or

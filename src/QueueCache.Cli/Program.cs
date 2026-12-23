@@ -6,8 +6,12 @@ try
 {
     if (args.Length is 2 or 3 && args[0] == "--verify-driver-signature")
     {
-        var facts = DriverSignature.Verify(args[1], args.Length == 3 ? args[2] : null);
-        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(facts));
+        try { Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(DriverSignature.Verify(args[1], args.Length == 3 ? args[2] : null))); }
+        catch (Exception ex) // Also on standard output: Windows PowerShell cannot capture an error text without failing on it.
+        {
+            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { Error = ex.Message }));
+            throw;
+        }
         return 0;
     }
     if (args.Length == 1 && args[0] == "--managed-service-host")
@@ -28,7 +32,9 @@ try
     if (args.Length == 2 && args[0] == "--setup-folders")
     {
         QueueCache.Operations.ManagedDisks.ManagedDiskHostProtection.ValidateCatalogDirectory();
-        QueueCache.Operations.ApplicationFolder.Prepare(args[1]); return 0;
+        if (QueueCache.Operations.ApplicationFolder.Prepare(args[1]) is { } notice)
+            Console.WriteLine(notice); // Setup shows it and continues.
+        return 0;
     }
     if (args.Length == 1 && args[0] == "--managed-update-preflight")
     {

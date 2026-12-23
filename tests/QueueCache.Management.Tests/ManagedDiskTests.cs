@@ -138,14 +138,37 @@ internal static class ManagedDiskTests
             OpenToEveryone(folderInfo);
             Check(ManagedDiskHostProtection.OthersCanReplace(folderInfo), "the test folder really is open to others");
             Refuses(Path.Combine(open, "QueueCache"), "Other accounts can rename");
-            ApplicationFolder.Prepare(open); // Empty: protected in place.
-            Check(!ManagedDiskHostProtection.OthersCanReplace(folderInfo, orWrite: true), "an empty open folder is protected");
+            var createdBefore = folderInfo.CreationTimeUtc = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            ApplicationFolder.Prepare(open); // Empty: replaced, so that a handle its creator still holds is worth nothing.
+            folderInfo.Refresh();
+            Check(folderInfo.CreationTimeUtc != createdBefore && !ManagedDiskHostProtection.OthersCanReplace(folderInfo, orWrite: true), "an empty open folder is replaced by a protected one");
+            Check(!Directory.EnumerateDirectories(root, "open-*").Any(), "no temporary folder stays");
             OpenToEveryone(folderInfo);
             File.WriteAllText(Path.Combine(open, "other.txt"), "x");
             Refuses(open, "already holds other files");
             Check(ManagedDiskHostProtection.OthersCanReplace(folderInfo), "a refused folder keeps its permissions");
+
+            // An existing installation is protected in place, never refused, and closed folders with images stay closed.
+            var installed = Path.Combine(root, "installed");
+            Directory.CreateDirectory(Path.Combine(installed, "controller"));
+            File.WriteAllText(Path.Combine(installed, "controller", "qcache.exe"), "x");
+            OpenToEveryone(new(installed)); OpenToEveryone(new(Path.Combine(installed, "controller")));
+            ManagedDiskHostProtection.CreateProtectedDirectory(Path.Combine(root, "images"));
+            Directory.Move(Path.Combine(root, "images"), Path.Combine(installed, "Images"));
+            Check(ApplicationFolder.ProtectInstalled(new(installed)) is null, "an installation in a protected folder needs no notice");
+            foreach (var folder in new[] { installed, Path.Combine(installed, "controller"), Path.Combine(installed, "Images") })
+                Check(!ManagedDiskHostProtection.OthersCanReplace(new(folder), orWrite: true), "an installation is protected in place: " + folder);
+            Check(!UsersMayRead(Path.Combine(installed, "Images")) && UsersMayRead(Path.Combine(installed, "controller")),
+                "users may run the programs, but images they could not read stay closed");
+            OpenToEveryone(new(root));
+            Check(ApplicationFolder.ProtectInstalled(new(installed)) is { } notice && notice.Contains(root, StringComparison.Ordinal) && notice.Contains("The update continues", StringComparison.Ordinal),
+                "an installation below an open folder is updated, with a notice that names the folder");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        static bool UsersMayRead(string folder) => new DirectoryInfo(folder).GetAccessControl().GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+            .Cast<System.Security.AccessControl.FileSystemAccessRule>().Any(rule => ((System.Security.Principal.SecurityIdentifier)rule.IdentityReference)
+                .IsWellKnown(System.Security.Principal.WellKnownSidType.BuiltinUsersSid));
         // A new object each time: .NET writes only what changed since it last wrote one.
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
         static void OpenToEveryone(DirectoryInfo folder)

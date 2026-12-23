@@ -154,31 +154,33 @@ public static class SavedConfigurations
         foreach (var profile in List(unreadable).Where(p => include?.Invoke(p) ?? true))
         {
             token.ThrowIfCancellationRequested();
+            var volume = profile.Volume;
             try
             {
                 if (ManagedDisks.ManagedDiskHostProtection.OwnerOfVolume(profile.VolumeId) is not null)
                     throw new IOException("Startup ownership belongs to the managed-disk broker; generic restore will not apply a duplicate profile.");
                 // The profile follows its volume: Windows may have given it another letter since.
-                var target = await DiskTarget.InspectAsync(StorageInventory.LetterOf(profile.VolumeId) ?? profile.Volume, token);
+                volume = StorageInventory.LetterOf(profile.VolumeId) ?? profile.Volume;
+                var target = await DiskTarget.InspectAsync(volume, token);
                 profile.CheckIdentity(target.Instance, target.VolumeId, target.Bytes);
                 var applied = await Task.Run(() => TryRestore(target.Instance,
                     () => MayApply(onlyIfNoCache, keepExisting, () => HasCache(target), () => List().Contains(profile)),
                     () => ConfigurationManager.Apply(target, profile.Configuration, profile.VolatileFlushAccepted, progress)), token);
                 if (!applied && keepExisting)
                 {
-                    results.Add(new(profile.Volume, true, "Kept the cache this volume already has.", profile.VolumeId));
+                    results.Add(new(volume, true, "Kept the cache this volume already has.", profile.VolumeId));
                     continue;
                 }
                 if (!applied)
                 {
-                    results.Add(new(profile.Volume, false, "Its cache or saved settings changed meanwhile, so nothing was applied.", profile.VolumeId));
+                    results.Add(new(volume, false, "Its cache or saved settings changed meanwhile, so nothing was applied.", profile.VolumeId));
                     continue;
                 }
-                results.Add(new(profile.Volume, true, "Applied matching saved configuration.", profile.VolumeId));
+                results.Add(new(volume, true, "Applied matching saved configuration.", profile.VolumeId));
             }
             catch (OperationCanceledException) { throw; }
-            catch (InsufficientMemoryForCacheException ex) { results.Add(new(profile.Volume, false, ex.Message, profile.VolumeId, MemoryShort: true)); }
-            catch (Exception ex) { results.Add(new(profile.Volume, false, ex.Message, profile.VolumeId)); }
+            catch (InsufficientMemoryForCacheException ex) { results.Add(new(volume, false, ex.Message, profile.VolumeId, MemoryShort: true)); }
+            catch (Exception ex) { results.Add(new(volume, false, ex.Message, profile.VolumeId)); }
         }
         return results;
     }

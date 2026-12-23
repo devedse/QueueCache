@@ -61,10 +61,11 @@ if ($prepare -notmatch '--managed-update-preflight' -or
 }
 # Setup itself starts it again when it ends before Install-Driver.ps1 took over. The installation folder is
 # protected before the service stops and before any file is copied.
-$folders = $prepare.IndexOf("CheckRefusal('--setup-folders ""' + ExpandConstant('{app}') + '""')")
-$preflight = $prepare.IndexOf("ServiceStopped := True;`n    Result := CheckRefusal('--managed-update-preflight');")
+$folders = $prepare.IndexOf("CheckRefusal('--setup-folders ""' + ExpandConstant('{app}') + '""', FolderNotice)")
+$preflight = $prepare.IndexOf("ServiceStopped := True;`n    Result := CheckRefusal('--managed-update-preflight', Ignored);")
 $ended = Get-Routine 'procedure DeinitializeSetup();'
-if ($folders -lt 0 -or $preflight -lt $folders -or -not $driverSetup.Contains("begin`n  DriverSetupStarted := True;`n") -or
+if ($folders -lt 0 -or $preflight -lt $folders -or -not $driverSetup.Contains("DriverSetupStarted := (Code = 0) or (Code = 3010) or (Code = 41) or (Code = 5);`n") -or
+    -not $prepare.Contains("if not WizardSilent then SuppressibleMsgBox(FolderNotice, mbInformation, MB_OK, IDOK);") -or
     -not $ended.Contains("if ServiceStopped and not DriverSetupStarted and not RegKeyExists(HKLM, 'SOFTWARE\QueueCacheDriverRestartPending') then") -or
     -not $ended.Contains("'start QueueCache.ManagedDisks'") -or
     -not $installer.Contains("`n`$restartKey = 'SOFTWARE\QueueCacheDriverRestartPending'`n"))

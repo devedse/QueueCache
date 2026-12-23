@@ -57,6 +57,8 @@ Filename: "{app}\desktop\QueueCache.Desktop.exe"; Description: "Open QueueCache"
 [UninstallDelete]
 Type: files; Name: "{app}\desktop\QueueCache-update.exe"
 Type: files; Name: "{commondesktop}\QueueCache.lnk"
+; qcache --setup-folders creates a folder outside Program Files, so Setup does not know it as its own.
+Type: dirifempty; Name: "{app}"
 
 [InstallDelete]
 ; Check against the previous setup folder before [Files] replaces it. Preserve edited copies.
@@ -105,7 +107,7 @@ var
   // Why driver setup failed, for its message box and the last wizard page.
   DriverSetupFailure: String;
   // Whether the update preflight ran, which stops the virtual-disk service, and whether driver setup
-  // took over from there. See DeinitializeSetup.
+  // ran and took over from there. See DeinitializeSetup.
   ServiceStopped, DriverSetupStarted: Boolean;
 
 // /TRUSTTESTCERTIFICATE: an unattended install cannot answer Windows' question about the RAM
@@ -163,18 +165,25 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM QueueCache.Desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
-// Runs one check of the bundled qcache.exe. Returns '' when it passed, otherwise what it reported.
-function CheckRefusal(Parameters: String): String;
+// Runs one check of the bundled qcache.exe. Returns '' when it passed, with what it still has to say in
+// Notice; otherwise why it refused.
+function CheckRefusal(Parameters: String; var Notice: String): String;
 var Code, I: Integer; Output: TExecOutput; Started: Boolean;
 begin
   Result := '';
+  Notice := '';
   try
     Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\QueueCachePreflight\qcache.exe'), Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code, Output);
   except
     Started := False;
     Log(GetExceptionMessage);
   end;
-  if Started and (Code = 0) then Exit;
+  if Started and (Code = 0) then
+  begin
+    for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+      Notice := Trim(Notice + ' ' + Trim(Output.StdOut[I]));
+    Exit;
+  end;
   if Started then
     for I := 0 to GetArrayLength(Output.StdErr) - 1 do
       Result := Trim(Result + ' ' + Trim(Output.StdErr[I]));
@@ -184,20 +193,28 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var FolderNotice, Ignored: String;
 begin
   Result := '';
   // Use the bundled guard before replacing any installed recovery tools. An
   // older CLI may be unable to distinguish an unbound interrupted installation.
   ExtractTemporaryFiles('{tmp}\QueueCachePreflight\*');
   // Windows runs the service from this folder as SYSTEM, so a folder outside Program Files is protected first.
-  Result := CheckRefusal('--setup-folders "' + ExpandConstant('{app}') + '"');
+  Result := CheckRefusal('--setup-folders "' + ExpandConstant('{app}') + '"', FolderNotice);
   if Result = '' then
   begin
     ServiceStopped := True;
-    Result := CheckRefusal('--managed-update-preflight');
+    Result := CheckRefusal('--managed-update-preflight', Ignored);
   end;
   if Result = '' then
-    CloseDesktopApp()
+  begin
+    if FolderNotice <> '' then
+    begin
+      Log(FolderNotice);
+      if not WizardSilent then SuppressibleMsgBox(FolderNotice, mbInformation, MB_OK, IDOK);
+    end;
+    CloseDesktopApp();
+  end
   else
     Result := 'QueueCache was not changed. ' + Result;
 end;
@@ -246,7 +263,6 @@ end;
 procedure SetUpDriver();
 var Code: Integer; Logs, Recovery: String; Critical: Boolean;
 begin
-  DriverSetupStarted := True;
   // From here a cancel would roll back files that the new registration and its recovery rely on.
   WizardForm.CancelButton.Enabled := False;
   WizardForm.StatusLabel.Caption := 'Setting up the QueueCache driver...';
@@ -263,6 +279,8 @@ begin
   else
   begin
     Log('Install-Driver.ps1 exited with code ' + IntToStr(Code) + '.');
+    // It starts the service itself. With any other code Windows may not have run it at all.
+    DriverSetupStarted := (Code = 0) or (Code = 3010) or (Code = 41) or (Code = 5);
     if (Code = 0) or (Code = 3010) then
     begin
       DriverRestartRequired := Code = 3010;

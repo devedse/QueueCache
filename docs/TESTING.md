@@ -438,11 +438,12 @@ Plan 242 changes what several checks can see, and adds two:
   Before, the content repeated every 256 bytes and a rewrite changed one byte, so a lost or
   misplaced sector could compare equal.
 - `parallel-copies` no longer accepts a read that is one version old.
-- `pressure` fails if a cache with 0% writes flushes the disk for its writes.
+- `pressure` fails if a cache with 0% writes flushes the disk for its writes, or keeps a program's
+  flush from the disk.
 - `compare-drain-read` divides the disk's bytes by the time they cover, and the sustained 8 GiB
   rate ends with the last write. [Published rates were corrected](PERFORMANCE.md#read-window-rate-correction).
-- `ordering-faults` gains `page-in-after-failed-drain`: with the cache faulted, file data that it does
-  not hold must still load from the disk.
+- `ordering-faults` gains `page-in-after-failed-drain`: with the cache faulted, file data must still
+  load from the disk, whether the cache holds a clean copy or nothing of it.
 - `flush-order` gains `first-flush-covers-earlier-writes`: the first file-system flush after enabling
   must end a group, although the cache accepted nothing.
 - After a suite was stopped, the original settings are restored even if removing the suite's own

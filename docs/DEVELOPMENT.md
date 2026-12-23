@@ -361,8 +361,11 @@ covers both changes. `-WhatIf` skips even mounting the hive. Recovery never rebo
 may change it. Program Files guarantees that. Setup gives any other folder the same protection
 before it copies a file (`qcache --setup-folders`): administrators and SYSTEM own it, users may
 only read and run. It refuses a folder with other programs' files, a link, and a folder whose
-parent other accounts can rename, and names the way out. An existing installation is protected
-in place at its next update.
+parent other accounts can rename, and names the way out. An empty folder that others can change
+is replaced, not adopted, because its creator may still hold it open. An existing installation is
+never refused, so that it keeps getting updates: setup protects it in place, leaves folders alone
+that are already closed (disk images) and shows what it could not protect. Files that another
+account had put there earlier stay.
 
 **Uninstall.** Nothing is removed before the user confirms: `Install-Driver.ps1 -Uninstall` runs
 in `CurUninstallStepChanged(usUninstall)`. When it fails, Setup keeps every file.

@@ -83,6 +83,14 @@ public static class ManagedDiskHostProtection
         }
         catch { foreach (var h in handles) h.Dispose(); throw; }
     }
+    /// <summary>Until disposed, nobody can rename, delete or exchange this directory. A link itself is opened, not its target.</summary>
+    internal static SafeFileHandle Hold(string directory)
+    {
+        var handle = CreateFileW(directory, 0x80, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (!handle.IsInvalid) return handle;
+        var error = Marshal.GetLastWin32Error(); handle.Dispose();
+        throw new IOException($"{directory} is in use: {new Win32Exception(error).Message}");
+    }
     public static void ValidateWritableDirectory(string path) { using var pins = Pin(path, true); }
     private static void ValidatePermissions(DirectoryInfo directory, bool writes)
     {

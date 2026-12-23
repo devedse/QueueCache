@@ -301,16 +301,25 @@ public static class WindowsManagedBrokerService
     }
     public static async Task RequireUpdateReadyAsync(CancellationToken token = default)
     {
-        var running = IsRunning();
-        RequireStoppedDisks(running, record => $"The virtual disk \"{record.Definition.Label}\" is not stopped ({record.Runtime!.State}). " +
+        // Windows starts the service about two minutes after it started itself. Until then the disks that start with it
+        // are not there yet, but would appear while setup replaces files.
+        var waiting = IsWaitingForWindows();
+        var running = waiting || IsRunning();
+        if (waiting)
+            RequireStoppedDisks(running, record => $"Windows has not started QueueCache's service since the last restart, and the virtual disk \"{record.Definition.Label}\" " +
+                "may start with it. Wait two minutes, stop every virtual disk in QueueCache, then retry. Images and RAM are kept.");
+        RequireStoppedDisks(running, record => !running ? $"The image of the virtual disk \"{record.Definition.Label}\" is still attached." + WithoutService : $"The virtual disk \"{record.Definition.Label}\" is not stopped ({record.Runtime!.State}). " +
             "Stop every virtual disk in QueueCache, then retry. If one cannot be stopped, restart Windows and retry. Images and RAM are kept.");
         await StopAsync(token);
         RequireStoppedDisks(running, record => $"The virtual disk \"{record.Definition.Label}\" changed while QueueCache's service stopped " +
             $"({record.Runtime!.State}). Restart Windows, stop the disk in QueueCache and retry. Images and RAM are kept.");
     }
+    private const string WithoutService = " QueueCache's service does not run, so it cannot stop the disk. Open Services, set \"QueueCache managed disks\" to Disabled, " +
+        "restart Windows and retry. Setup turns the service on again.";
     private static void RequireStoppedDisks(bool serviceRunning, Func<ManagedDiskRecord, string> refusal)
     {
-        WindowsProviderInstallation.RequireNoLiveDisks();
+        try { WindowsProviderInstallation.RequireNoLiveDisks(); }
+        catch (IOException ex) when (!serviceRunning) { throw new IOException(ex.Message + WithoutService, ex); }
         if (!Directory.Exists(ManagedDiskHostProtection.CatalogDirectory)) return;
         // A damaged record cannot start its disk, and RequireNoLiveDisks asks the provider itself. Its files stay.
         foreach (var record in new ManagedDiskStore(ManagedDiskHostProtection.CatalogDirectory).List((file, ex) =>
@@ -326,6 +335,11 @@ public static class WindowsManagedBrokerService
         record.Runtime is { State: not ManagedDiskState.Stopped } &&
         (serviceRunning || record.Definition.Mode == ManagedDiskMode.CachedVhdx &&
             (record.OriginalSource?.Path ?? record.Definition.ImagePath) is { } path && isAttached(path));
+    private static bool IsWaitingForWindows()
+    {
+        try { return ReadStartup() == BrokerStartup.WaitingForWindows; }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1060) { return false; } // Not installed yet.
+    }
     private static bool IsRunning()
     {
         using var manager = Manager(1); using var service = OpenServiceW(manager, ServiceName, 0x4);

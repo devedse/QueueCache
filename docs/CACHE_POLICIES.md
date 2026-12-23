@@ -189,7 +189,7 @@ requests (`CallerPath`), declined attempts, and offloaded copies
 | Setting | Behaviour |
 |---|---|
 | Automatic (default) | Read and write data share the payload pool. Writes evict retained clean writes first, protecting currently resident read data up to half the payload capacity. Unused read allowance is borrowable. An individual write larger than the remaining allowance reduces protection enough to admit that whole request. Dirty data is never evicted. This is demand-driven protection, not workload prediction. |
-| Fixed | `--write-percent` reserves that proportion of payload for dirty and retained-write data; the remainder holds clean reads. 0 is read-only, 100 write-only. With 0, writes go straight to the disk, without flushing it, one at a time. |
+| Fixed | `--write-percent` reserves that proportion of payload for dirty and retained-write data; the remainder holds clean reads. 0 is read-only, 100 write-only. With 0, writes and flushes go straight to the disk, also in Fast mode, as they would without a cache, one at a time. Write ordering then only costs speed: it flushes the disk around every write. |
 | Retain writes (default) | Successful background writes become clean cached blocks instead of immediately being discarded. |
 | Promote on read (default) | Reading a retained clean write moves it into the read quota without copying its payload. Dirty writes remain in the write quota until drained. |
 | Discard drained | Release successful writes immediately. Read misses can still populate the read quota. |
