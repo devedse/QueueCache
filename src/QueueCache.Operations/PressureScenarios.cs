@@ -235,6 +235,10 @@ public static class PressureScenarios
         if (!cached && (after.ThrottleWaits != before.ThrottleWaits ||
             diagnosticsAfter.Attribution!.QuotaWriteBarriers <= diagnosticsBefore.Attribution!.QuotaWriteBarriers))
             throw new IOException(label + ": Fixed 0% did not use its explicit quota fallback");
+        // With nothing waiting to be written, a write that only goes to the disk must not flush the disk as well.
+        if (!cached && diagnosticsAfter.Attribution!.LowerFlushAttempts - diagnosticsBefore.Attribution!.LowerFlushAttempts >= (ulong)(length / TransferBytes) / 2)
+            throw new IOException(label + ": Fixed 0% flushed the disk for its writes: " +
+                $"{diagnosticsAfter.Attribution!.LowerFlushAttempts - diagnosticsBefore.Attribution!.LowerFlushAttempts} flushes for {length / TransferBytes} writes");
         var writeLimit = options.Allocation == CacheAllocation.Automatic ? before.PayloadCapacity :
             before.PayloadCapacity * (ulong)options.WritePercent / 100;
         ValidateCapacityBounds(cached, before.PayloadCapacity, writeLimit, peakDirty, peakInFlight,

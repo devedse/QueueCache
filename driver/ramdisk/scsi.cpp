@@ -89,6 +89,18 @@ static Outcome Transfer(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, P
     return Outcome::Completed;
 }
 
+// VERIFY(10/16) without a data comparison: RAM needs no reading back, only the range counts. Windows sends it for a
+// full format and for chkdsk /r, which record sectors that cannot be verified as bad.
+static void Verify(DISK* disk, PSCSI_REQUEST_BLOCK srb, bool large)
+{
+    const auto& store = disk->Store; const auto cdb = srb->Cdb;
+    const auto lba = Big(cdb + 2, large ? 8 : 4), blocks = Big(cdb + (large ? 10 : 7), large ? 4 : 2);
+    const auto sectors = store.Capacity / store.SectorBytes;
+    if (cdb[1] & 6) Sense(srb, 5, 0x24); // BYTCHK: compare with data the caller sends.
+    else if (lba > sectors || blocks > sectors - lba) Sense(srb, 5, 0x21);
+    else srb->DataTransferLength = 0;
+}
+
 // The advertised maximum is one UNMAP descriptor. Use the same values for
 // validation and zeroing, and fence each chunk just like a WRITE.
 static void Unmap(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PUCHAR data, LONG64 epoch)
@@ -170,6 +182,7 @@ static Outcome Execute(ADAPTER* adapter, DISK* disk, PSCSI_REQUEST_BLOCK srb, PU
         const auto returned = min(length, min(available, static_cast<ULONG>(ten ? Big(cdb + 7, 2) : cdb[4])));
         if (returned) RtlCopyMemory(data, response, returned); srb->DataTransferLength = returned;
     }
+    else if (opcode == 0x2F || opcode == 0x8F) Verify(disk, srb, opcode == 0x8F);
     else if (opcode == 0x42) Unmap(adapter, disk, srb, data, epoch);
     else if (opcode == 0xA0) // REPORT LUNS; only explicitly published devices.
     {

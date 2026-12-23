@@ -10,7 +10,7 @@ public enum RamDirectAccess : uint { None = 0, Reads = 1, Writes = 2 }
 public enum RamDirectReason : uint
 {
     None = 0, NotRamDisk = 1, NotOffered = 2, CacheActive = 3, Layout = 4, UnknownDriver = 5, BitLocker = 6,
-    Snapshot = 7, WriteProtected = 8, Control = 9, Removed = 10, QueryFailed = 11, InUse = 12
+    Snapshot = 7, WriteProtected = 8, Control = 9, Removed = 10, QueryFailed = 11, InUse = 12, Reformatted = 13
 }
 
 /// <summary>The volume filter's Direct access state for one volume (native QC_RAM_DIRECT_STATE).</summary>
@@ -66,6 +66,7 @@ public sealed record RamDirectState(RamDirectAccess Access, RamDirectReason Reas
             RamDirectReason.Removed => "the RAM disk or volume was removed",
             RamDirectReason.QueryFailed => $"an identity query failed (0x{Detail:X8})",
             RamDirectReason.InUse => "another volume already uses this RAM disk directly",
+            RamDirectReason.Reformatted => "the volume was formatted by another program; Direct access returns when the disk is started again",
             _ => Reason.ToString()
         };
         return Access switch

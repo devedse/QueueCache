@@ -1238,6 +1238,19 @@ static __declspec(noinline) NTSTATUS DeviceDataReply(QC_EXTENSION* ext, PIRP irp
     return Complete(irp, STATUS_SUCCESS, sizeof(stats));
 }
 
+// PASSIVE_LEVEL, for QueueCache's own controls only.
+static bool FromAdministrator(PIRP irp)
+{
+    if (irp->RequestorMode == KernelMode)
+        return true;
+    const auto process = IoGetRequestorProcess(irp);
+    if (!process)
+        return false;
+    const auto token = PsReferencePrimaryToken(process);
+    const bool administrator = SeTokenIsAdmin(token) != FALSE;
+    PsDereferencePrimaryToken(token);
+    return administrator;
+}
 NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
 {
     if (QcBudgetOwnsDevice(device)) return QcBudgetDispatch(device, irp);
@@ -1417,6 +1430,14 @@ NTSTATUS QcDispatch(PDEVICE_OBJECT device, PIRP irp)
     if (stack->MajorFunction == IRP_MJ_DEVICE_CONTROL)
     {
         auto code = stack->Parameters.DeviceIoControl.IoControlCode;
+        // Changing a cache takes an administrator, also on a volume that Windows lets every signed-in user write to
+        // (a USB disk): one cache may hold most of the PC's memory. Queries stay open to all.
+        if (DEVICE_TYPE_FROM_CTL_CODE(code) == DEVICE_TYPE_FROM_CTL_CODE(IOCTL_QCACHE_GET_DEVICE_DATA) &&
+            ((code >> 14) & 3) != FILE_ANY_ACCESS && !FromAdministrator(irp))
+        {
+            IoReleaseRemoveLock(&ext->RemoveLock, irp);
+            return Complete(irp, STATUS_ACCESS_DENIED);
+        }
 #if QCACHE_SERIALIZED_IO
         // QueueCache management requests report and validate the device length.
         if (DEVICE_TYPE_FROM_CTL_CODE(code) == DEVICE_TYPE_FROM_CTL_CODE(IOCTL_QCACHE_GET_DEVICE_DATA))

@@ -110,7 +110,7 @@ static void Copy(QC_RAM_BINDING* binding, QC_RAM_STORE* store, ULONGLONG at, PUC
     else
         QcRamStoreCopy(store, at, buffer, length, write);
 }
-// BitLocker replaces the volume's boot sector name on disk (below fvevol) when it starts.
+// BitLocker replaces the volume's boot sector name on disk (below fvevol) when it starts. So can a format.
 static bool SignatureIntact(const QC_RAM_BINDING* binding, const QC_RAM_STORE* store)
 {
     UCHAR now[8];
@@ -172,8 +172,10 @@ QcRamDirectResult QcRamDirectTransfer(QC_RAM_BINDING* binding, PIRP irp)
     bool served = false;
     if (!SignatureIntact(binding, store))
     {
-        InterlockedExchange(&binding->Access, 0); // Ended for good; the next bind or removal finishes it.
-        Note(binding, QcRamDirectBitLocker);
+        InterlockedExchange(&binding->Access, 0); // Ended; the next bind starts anew, removal finishes it.
+        UCHAR name[8];
+        QcRamStoreCopy(store, binding->Offset + 3, name, sizeof(name), false);
+        Note(binding, RtlEqualMemory(name, BitLockerSignature, sizeof(name)) ? QcRamDirectBitLocker : QcRamDirectReformatted);
     }
     else if (QcRamStoreBounds(store, at, length))
     {
@@ -193,8 +195,15 @@ QcRamDirectResult QcRamDirectTransfer(QC_RAM_BINDING* binding, PIRP irp)
                     irp->Tail.Overlay.DriverContext[0] = binding;
                     irp->Tail.Overlay.DriverContext[1] = reinterpret_cast<PVOID>(started);
                     IoMarkIrpPending(irp); // Before any helper can complete it.
-                    if (binding->LargeReadAsync(binding->LargeCopyContext, store, at, buffer, length, CompleteAsyncRead, irp))
-                        return QcRamDirectResult::Pending; // The read now owns the rundown and remove lock.
+                    // The read owns the first rundown reference and may finish while LargeReadAsync still posts help.
+                    // A second one keeps the provider's adapter until that call has returned.
+                    if (ExAcquireRundownProtection(&binding->Rundown))
+                    {
+                        const bool posted = binding->LargeReadAsync(binding->LargeCopyContext, store, at, buffer, length, CompleteAsyncRead, irp) != FALSE;
+                        ExReleaseRundownProtection(&binding->Rundown);
+                        if (posted)
+                            return QcRamDirectResult::Pending; // The read owns the rest, and the remove lock.
+                    }
                     QcRamAsyncDeclined(&async);
                     Copy(binding, store, at, buffer, length, false);
                     FinishPendingRead(irp);
@@ -359,6 +368,9 @@ void QcRamDirectBind(QC_RAM_BINDING* binding, PDEVICE_OBJECT lower, const GUID& 
 {
     ExAcquireFastMutex(&ViewLock);
     QC_RAM_VIEW* view = nullptr;
+    // Direct access that ended on a request path (a replaced boot sector, a control at raised IRQL) still holds its view.
+    if (binding->View && !ReadNoFence(&binding->Access))
+        EndLocked(binding, QcRamDirectNoReason);
     const bool bound = binding->View != nullptr;
     if (!bound)
     {

@@ -15,6 +15,8 @@ static constexpr ULONG NoSlot = MAXULONG;
 static constexpr ULONG MaxBatchBytes = 2 * 1024 * 1024; // Ceiling and default since plan 164.
 static QC_MEMORY_BUDGET SharedMemoryBudget{};
 static volatile LONG64 NextInstance;
+// One cache or RAM disk holds at most 128 GiB. The shared limit leaves room for the bookkeeping of one that large.
+static constexpr ULONGLONG MaxCacheBytes = 128ULL << 30, MaxSharedBytes = MaxCacheBytes + (1ULL << 30);
 static ULONGLONG MemoryLimit()
 {
     auto ranges = MmGetPhysicalMemoryRangesEx2(nullptr, 0);
@@ -24,7 +26,7 @@ static ULONGLONG MemoryLimit()
     for (auto r = ranges; r->NumberOfBytes.QuadPart; ++r)
         total += r->NumberOfBytes.QuadPart;
     ExFreePool(ranges);
-    return min(128ULL << 30, total / 4 * 3);
+    return min(MaxSharedBytes, total / 4 * 3);
 }
 QC_MEMORY_BUDGET* QcSharedMemoryBudget() { return &SharedMemoryBudget; }
 void QcInitializeMemoryBudget()
@@ -734,10 +736,16 @@ static NTSTATUS LowerIo(QC_CACHE* c, ULONG major, QC_SLOT* slot = nullptr)
 #endif
     QcCacheRecordLowerAttempt(c, major);
     auto status = IoCallDriver(c->Lower, irp);
+    // A disk without a flush handler refuses at once. Like Windows' file systems: it has no cache of its own to write out.
+    if (major == IRP_MJ_FLUSH_BUFFERS && status == STATUS_INVALID_DEVICE_REQUEST)
+        return STATUS_SUCCESS;
     if (status == STATUS_PENDING)
         KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, nullptr);
-    if (!NT_SUCCESS(iosb.Status))
-        return iosb.Status;
+    // A request that fails without ever being pending leaves iosb unset: only the returned status tells.
+    if (NT_SUCCESS(status))
+        status = iosb.Status;
+    if (!NT_SUCCESS(status))
+        return status;
     if (slot && iosb.Information != slot->Length)
         return STATUS_DEVICE_DATA_ERROR;
     return STATUS_SUCCESS;
@@ -851,10 +859,14 @@ static bool IgnoresPagingLearners(PIRP irp, PIO_STACK_LOCATION stack)
 // non-destructive data-set actions keep the drain: an offload read reaching here (an enabled cache refuses it,
 // plan 221) takes a token of the data on the disk now, and an allocation query reports the disk's current
 // state, so both must follow every earlier write.
-static bool MediaChangingControl(PIRP irp, PIO_STACK_LOCATION stack)
+// IOCTL_STORAGE_LOAD_MEDIA2 is the one listed code that any local user may send, without access to the volume. A
+// fixed disk cannot load another medium, so there it is a query: a program could otherwise empty a cache at will.
+static bool MediaChangingControl(QC_CACHE* c, PIRP irp, PIO_STACK_LOCATION stack)
 {
-    return DataSetAction(irp, stack) != DeviceDsmAction_Notification &&
-           QcMayChangeMedia(stack->Parameters.DeviceIoControl.IoControlCode);
+    const auto code = stack->Parameters.DeviceIoControl.IoControlCode;
+    if (code == IOCTL_STORAGE_LOAD_MEDIA2 && !(c->Lower->Characteristics & FILE_REMOVABLE_MEDIA))
+        return false;
+    return DataSetAction(irp, stack) != DeviceDsmAction_Notification && QcMayChangeMedia(code);
 }
 // A file system letting go of the volume: NTFS allows media removal when it dismounts. Detaching a
 // virtual disk dismounts and then removes the volume without a query-remove (traced on the VM, #21:
@@ -940,6 +952,10 @@ static void CallLowerAndWait(QC_CACHE* c, PIRP irp, UCHAR major, KEVENT* complet
                 KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, nullptr);
         }
     }
+    // KeReadStateEvent can see the event set while KeSetEvent still uses it. This wait returns at once, but only
+    // after KeSetEvent has let go of the event, which lives on the caller's stack.
+    if (status == STATUS_PENDING)
+        KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, nullptr);
     // The work item (and the stack context it uses) must be idle before reuse.
     if (offWorker)
         KeWaitForSingleObject(&call.Returned, Executive, KernelMode, FALSE, nullptr);
@@ -1228,6 +1244,19 @@ static bool SealEpoch(QC_CACHE* c)
     if (QcSealWakes(c->DrainEpoch, c->WriteEpoch, c->State.InFlightBytes))
         WakeDrainers(c);
     return true;
+}
+// Mutex held. Turns caching on or back on. Writes made while it was off went straight to the disk and may still be in
+// the disk's own volatile cache. A file-system flush promises that they are stored before anything written after it, so
+// under write ordering the first flush has to end a group (and flush the disk) even when nothing was cached yet.
+static void EnableCache(QC_CACHE* c)
+{
+    c->Enabled = TRUE;
+    if (!FlushOrdering(c))
+        return;
+    c->EpochHasWrites = TRUE;
+#if QCACHE_LAB_CONTROLS
+    c->EpochNeedsFlush = TRUE; // Those writes were not forced to stable media.
+#endif
 }
 #if QCACHE_LAB_CONTROLS
 // Mutex held. Remaining bytes of the frontier group, counted up to just past limit. Its
@@ -2101,6 +2130,7 @@ static NTSTATUS ChangeWorkers(QC_CACHE* c, bool start)
         else
             KeWaitForSingleObject(&change.Returned, Executive, KernelMode, FALSE, nullptr);
     }
+    KeWaitForSingleObject(&change.Returned, Executive, KernelMode, FALSE, nullptr); // As at the end of CallLowerAndWait.
     return change.Status;
 }
 // Request worker, Mutex not held: before a change that makes the cache need its optional threads.
@@ -2373,7 +2403,7 @@ static NTSTATUS Configure(QC_CACHE* c, ULONGLONG budget)
                    "QueueCache: no cache on this volume: its shutdown notification was not registered at attach\n");
         return QcCachingUnavailable;
     }
-    if (budget < (1ULL << 20) || budget > (128ULL << 30))
+    if (budget < (1ULL << 20) || budget > MaxCacheBytes)
         return STATUS_INVALID_PARAMETER;
     // R5: the drainers and offloaded-request threads exist before the cache has memory; if this fails, nothing
     // changed. Control stops them again when the configuration fails (SettleWorkers).
@@ -2806,7 +2836,7 @@ static NTSTATUS Control(QC_CACHE* c, PIRP irp, LONGLONG size)
             else
             {
                 ClearSafePaging(c, QcSafeEnable);
-                c->Enabled = TRUE;
+                EnableCache(c);
                 ++c->Generation;
             }
             KeReleaseSpinLock(c->RoutingLock, irql);
@@ -3382,6 +3412,14 @@ static NTSTATUS Write(QC_CACHE* c, PIRP irp, bool callerPath = false)
     // writes out everything before it. NTFS writes its log record before the metadata it covers.
     if (c->Enabled && writeThrough && !c->UnsafeDefer && needed <= WriteLimit(c))
         return DirectWrite(c, irp, offset.QuadPart, length);
+    // Nothing waits to be written and no order is kept, so a write over the write share (every one, with 0% writes)
+    // needs neither a drain nor a flush of the disk. It goes to the disk as it would without a cache.
+    if (c->Enabled && needed > WriteLimit(c) && !FlushOrdering(c) && !c->State.DirtyBytes && !c->State.InFlightBytes &&
+        !c->QueuedTrims)
+    {
+        ++c->Diagnostics.BarrierReasons[QcQuotaWriteBarrier - 1]; // Counted as the same fallback.
+        return DirectWrite(c, irp, offset.QuadPart, length);
+    }
     // Sector-valid partial writes use the same RAM admission path as full blocks.
     // Only explicit durability/disabled/over-budget fallbacks remain here.
     if (!c->Enabled || (writeThrough && !c->UnsafeDefer) || needed > WriteLimit(c))
@@ -3836,8 +3874,10 @@ static NTSTATUS Read(QC_CACHE* c, PIRP irp, bool hitOnly = false, bool allowRead
     // a clustered page-in's own buffer can repeat the memory manager's shared dummy page
     // (DistinctPages), so it is never the source. Paging-file reads, forced-direct ranges
     // and requests of unknown origin are not kept (ApplicationPaging).
+    // Nor is anything after a failed disk write: the page-in then goes to the disk below, instead of
+    // failing with the old write error. On C: Windows must still load programs, Retry's included.
     const bool keepPaging = pagingIo && !hitOnly && length <= QcStagedReadMaxBytes && c->Enabled &&
-        ApplicationPaging(c, irp, start, end);
+        NT_SUCCESS(c->State.LastError) && ApplicationPaging(c, irp, start, end);
     if (pagingIo && !resident && !keepPaging)
     {
         // No cached version exists to overlay, and this page-in is not kept. The request
@@ -4565,11 +4605,15 @@ bool QcCacheLabPageFileWrite(QC_CACHE* c, PIRP irp)
 // or copies still using a block. Neither needs another page-out, and nothing unrelated is waited for.
 // False: ordering was switched on meanwhile, so the request takes the ordered path.
 // Nothing dirty or in flight: forward without Mutex, which Configure holds while it allocates (it runs only then).
+// With clusters smaller than a block the page file can share a block with another file, whose later partial write would
+// complete a stale clean copy and write it back over the page. So a write that ends inside a block also drops clean ones.
 bool QcCachePreparePageFileWrite(QC_CACHE* c, LONGLONG first, ULONG length)
 {
-    if (!length || first < 0 || first > MAXLONGLONG - length ||
-        (!ReadNoFence64(reinterpret_cast<volatile LONG64*>(&c->State.DirtyBytes)) &&
-         !ReadNoFence64(reinterpret_cast<volatile LONG64*>(&c->State.InFlightBytes))))
+    if (!length || first < 0 || first > MAXLONGLONG - length)
+        return true;
+    if (!ReadNoFence64(reinterpret_cast<volatile LONG64*>(&c->State.DirtyBytes)) &&
+        !ReadNoFence64(reinterpret_cast<volatile LONG64*>(&c->State.InFlightBytes)) &&
+        (!ReadNoFence(reinterpret_cast<volatile LONG*>(&c->Count)) || (first % Chunk == 0 && length % Chunk == 0)))
         return true;
     const auto end = first + length;
     bool overlapped = false, waited = false, forward = true;
@@ -5164,7 +5208,7 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
             c->Suspended = FALSE;
             if (QcResumeAfterPower(c->ResumeEnabled != FALSE, c->Capacity != 0,
                                    NT_SUCCESS(c->State.LastError), c->Gone != FALSE))
-                c->Enabled = TRUE;
+                EnableCache(c);
             c->ResumeEnabled = FALSE;
             ++c->Generation;
         }
@@ -5214,8 +5258,8 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
             c->QueryRemovePending = TRUE;
             c->QueryRemoveWasEnabled = wasEnabled;
         }
-        else if (!c->Gone && NT_SUCCESS(c->State.LastError))
-            c->Enabled = wasEnabled;
+        else if (!c->Gone && NT_SUCCESS(c->State.LastError) && wasEnabled)
+            EnableCache(c);
         Publish(c);
         ReleaseCache(c);
         return status;
@@ -5226,8 +5270,8 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
         AcquireCache(c);
         if (NT_SUCCESS(status) && c->QueryRemovePending)
         {
-            if (!c->Gone && NT_SUCCESS(c->State.LastError))
-                c->Enabled = c->QueryRemoveWasEnabled;
+            if (!c->Gone && NT_SUCCESS(c->State.LastError) && c->QueryRemoveWasEnabled)
+                EnableCache(c);
             c->QueryRemovePending = FALSE;
             Publish(c);
         }
@@ -5321,7 +5365,7 @@ static NTSTATUS Process(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes)
         // vendor inventory query into a clean-cache wipe as a side effect here.
         if (QcObservationRequest(stack))
             return OriginalIo(c, irp);
-        if (!MediaChangingControl(irp, stack))
+        if (!MediaChangingControl(c, irp, stack))
         {
             // Plan 219: evidence that page-file preparation and data-set notifications were not drained.
             const auto code = stack->Parameters.DeviceIoControl.IoControlCode;
@@ -5462,7 +5506,7 @@ NTSTATUS QcCacheProcess(QC_CACHE* c, PIRP irp, LONGLONG deviceBytes, bool* trans
         *transferred = status == QcControlForwarded;
         return status;
     }
-    if (major == IRP_MJ_FLUSH_BUFFERS || (control && (QcObservationRequest(stack) || !MediaChangingControl(irp, stack))))
+    if (major == IRP_MJ_FLUSH_BUFFERS || (control && (QcObservationRequest(stack) || !MediaChangingControl(c, irp, stack))))
         return Process(c, irp, deviceBytes);
     AcquireCache(c);
     c->OffloadBlocked = TRUE;

@@ -33,8 +33,12 @@ static NTSTATUS SyncCall(DISK* disk, ULONG code, PVOID buffer, ULONG size)
     auto irp = IoBuildDeviceIoControlRequest(code, disk->BudgetDevice, buffer, size, buffer, size, TRUE, &done, &result);
     if (!irp) return STATUS_INSUFFICIENT_RESOURCES;
     auto status = IoCallDriver(disk->BudgetDevice, irp);
-    if (status == STATUS_PENDING) KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
-    return result.Status;
+    if (status == STATUS_PENDING)
+    {
+        KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, nullptr);
+        status = result.Status;
+    }
+    return status; // A request that fails without ever being pending leaves result unset.
 }
 static NTSTATUS CallCompleted(PDEVICE_OBJECT, PIRP irp, PVOID context)
 {

@@ -31,6 +31,7 @@ enum QC_RAM_DIRECT_REASON : ULONG
     QcRamDirectRemoved = 10,        // The RAM disk or the volume went away.
     QcRamDirectQueryFailed = 11,    // A required identity query failed (Detail is the NTSTATUS).
     QcRamDirectInUse = 12,          // Another volume already uses this RAM disk directly.
+    QcRamDirectReformatted = 13,    // The boot sector was replaced since the bind; the next bind starts anew.
 };
 constexpr ULONG QcRamDirectBindReadsOnly = 1; // The caller found an existing shadow copy.
 struct QC_RAM_DIRECT_BIND { ULONG Size, Version, Flags, Reserved; };

@@ -202,6 +202,8 @@ static void WorkerMain(PVOID context)
     for (;;)
     {
         WORK* work = nullptr;
+        // Read before the queue: everything was posted before Closing was set, so a queue found empty stays empty.
+        const bool closing = adapter->Closing != FALSE;
         // Stay at DISPATCH_LEVEL from taking a help request until its chunks are copied:
         // the submitter spins for this worker, so it must not be preempted in between.
         KIRQL irql; KeRaiseIrql(DISPATCH_LEVEL, &irql);
@@ -247,7 +249,7 @@ static void WorkerMain(PVOID context)
             if (work) Finish(adapter, CONTAINING_RECORD(work, REQUEST, Work));
             spin = true; continue;
         }
-        if (adapter->Closing) break;
+        if (closing) break;
         if (spin)
         {
             // Just finished a request: poll briefly before paying for a sleep and wake-up.
