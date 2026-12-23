@@ -2266,8 +2266,9 @@ On 0.4.995.1, without Driver Verifier:
 - Answering No to the uninstaller left the service, both drivers' registration, the running
   cache and the saved settings as they were.
 
-`release-performance` did not complete on this build, because the host took the VM's memory.
-What was measured is in [performance](PERFORMANCE.md#second-review-speed).
+On Beta 0.4.997.1, which has the same driver source, `release-performance` completed and restored
+11/11 phases and 106/106 cases with Verifier off, without new errors in the Windows log or crash
+dumps. [Measurements](PERFORMANCE.md#second-review-speed).
 
 Not tested with a power cut on Windows: the first flush after enabling. Not exercised on
 Windows: setup's folder protection in a real installation outside Program Files (a Windows

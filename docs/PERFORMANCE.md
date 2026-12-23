@@ -124,35 +124,39 @@ effect are unknown; the warnings cleared after restoration. Controls and exact r
 ## Results, newest first
 
 <a id="second-review-speed"></a>
-### Speed check after the second review (December 23)
+### Release regression after the second review (December 23)
 
-Build 0.4.995.1 Lab, Driver Verifier off, Q: with a 2 GiB cache, next to the
-`release-performance` run of 0.4.923.1 on November 1. **No complete campaign:** other work on
-the host took the VM's memory. `release-performance` stopped in phase 5 of 11 with "Not
-enough currently available RAM"; its four correctness phases passed. The suites below ran one
-by one, so they are separate runs, and all but the first have one repetition. The host's load
-was logged every minute.
+`release-performance` on Beta 0.4.997.1 Lab (plan 242, Driver Verifier off, Q: with a 2 GiB
+cache, 15 minutes after a restart) **completed and restored 11/11 phases and 106/106 cases**.
+It is shown next to the same campaign on 0.4.923.1 of November 1 (plan 225): same VM, DiskSpd
+binary, budget, case IDs and repetitions. The host's CPU was at 12-15% on average.
 
-| Suite | Host CPU | Result | Against November (median) |
-|---|---:|---|---|
-| `cache-recall`, 12/12 | 80% | Every hot case 100% from RAM, no disk read | 9,583-19,064 MiB/s, about half |
-| `write-performance`, 24/24 | 47% | Completed | Cached 44-87%, without a cache 31-104% |
-| `cache-recall`, 4/4, repeated | 25% | Every hot case 100% from RAM, no disk read | Re-read with recall 20,408 against 20,395 MiB/s; scan 25,546 against 24,515 without recall and 18,964 against 25,418 with it |
-| `write-performance`, the 4 cases with Idle drain and timing off, repeated | 25% | Completed | 81-95% (first run 44-80%) |
-| `ram-read-reference`, 12 cases | 26% | Completed | Direct access 100-122%; standard access 61-115% |
-| `cache-sustained`, 6/6, 120 s instead of 1,800 s | 26% | Completed | Not comparable: other length |
+| Measured (median) | 0.4.997.1 | 0.4.923.1 | Ratio |
+|---|---:|---:|---:|
+| RAM disk, direct access, 6 cases | 21,176 MiB/s (1 MiB Q1), 384,928 IOPS (4 KiB Q1) | 19,706, 370,623 | 104-126% |
+| RAM disk, standard access, 6 cases | 20,434 MiB/s (1 MiB Q1), 209,429 IOPS (4 KiB Q1) | 19,078, 203,716 | 101-121% |
+| Cached re-read with recall: 100% hits, no disk read | 28,808 MiB/s | 20,395 MiB/s | 141% |
+| Cached scan, recall off / on: 100% hits | 31,589 / 29,902 MiB/s | 24,515 / 25,418 MiB/s | 129% / 118% |
+| Random reads with the cache map off / 2,000 ms / 250 ms | 302,980 / 315,771 / 294,968 IOPS | 275,525 / 284,853 / 277,635 | 106-111% |
+| Cached writes, 16 cases | 7,898 MiB/s (1 MiB Q1), 225,569 IOPS (4 KiB Q1), Idle | 7,421, 219,539 | 93-109% |
+| Sustained mixed use, 6 runs (range) | 14,991 IOPS (12,284-15,762) | 10,394 IOPS (10,227-10,438) | 144% |
+| Writes without a cache, 8 cases | Random 4 KiB Q1: 394-1,334 IOPS | 1,080-1,217 IOPS | 46-121% |
 
-The cache decides the same as in November: the hit rates match and hot data causes no disk
-reads. Most of the lower speed came from the busy host, because it returned when the host was
-quiet. The remaining differences are single samples on another day and give no verdict, in
-either direction.
+No sign of a regression. The runs are seven weeks apart, so the higher rates are no evidence
+of a faster build either. Three things were not better:
 
-**Open:** two RAM disk cases with *standard* access were clearly below the November range:
-1 MiB sequential Q8 (11,026 against 17,732-18,267 IOPS) and 4 KiB random Q8 with 4 threads
-(434,092 against 615,326-636,748). They were measured once; the repeat was refused for lack
-of RAM. Direct access, the default, was not slower. `cache-map-cost` was not measured. Run
-`release-performance` once on the merged build while the host is quiet, and look at these two
-cases first.
+- Three of the four cached random 4 KiB Q32 cases with an Eager drain or with timing were
+  4-7% lower; the ordinary one (Idle, no timing) was 4% higher.
+- Sustained use wrote with a higher p99: 5.6-10.0 ms against 4.9-5.2 ms, at a higher rate.
+  Its read p99 fell from 6.7-6.9 to 3.3-4.7 ms. The VM's memory grew during this phase.
+- Random Q1 writes without a cache varied threefold between repetitions. They go straight to
+  the storage backend, which had a server down.
+
+**Speeds from a busy host are not usable.** The night before, a video render kept the host at
+47-80% CPU. On 0.4.995.1, with the same driver source, cached reads then ran at about half of
+November's rate and cached writes at 44-87%. Two RAM disk cases with standard access were at 61% and 69% even at 26%
+host CPU (one repetition). All of this was gone in the complete run. Two campaigns before it
+stopped because the host took the VM's memory; see the checklist in [testing](TESTING.md).
 
 <a id="write-eviction"></a>
 ### Large writes into a full cache (December 22)
