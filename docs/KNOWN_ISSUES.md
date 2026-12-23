@@ -2272,8 +2272,7 @@ dumps. [Measurements](PERFORMANCE.md#second-review-speed).
 
 Not tested with a power cut on Windows: the first flush after enabling. Not exercised on
 Windows: setup's folder protection in a real installation outside Program Files (a Windows
-test in CI covers the folder rules), and a complete Stable installation without internet
-access.
+test in CI covers the folder rules).
 
 **Setup's driver check without internet (2026-12-23).** On the VM with the drivers Microsoft
 signed for 0.4.968.1, with name resolution cut off and Windows' revocation list aged or removed:
@@ -2288,6 +2287,18 @@ signed for 0.4.968.1, with name resolution cut off and Windows' revocation list 
 
 Online, revocation was checked for all 8. Not tested: a certificate that Microsoft really
 withdrew; host tests cover that decision.
+
+**Stable package with the signed 0.4.998.1 drivers (2026-12-23).** Assembled by hand on the VM
+from the applications of 0.4.1000.1 (`280a729`) with `Build-SignedRelease.ps1`; not published.
+
+- Without internet and without Windows' revocation list, setup updated 0.4.997.1 Lab with exit
+  0 in 27 s. Its log says that revocation could not be checked.
+- After a restart with test signing off, still offline, Windows had loaded both signed files
+  (matching SHA-256), the RAM disk adapter was healthy and the 4 GiB Fast cache on C: was
+  active again. No related errors or Code Integrity events were logged.
+- On a RAM disk and on Q: with a Fast cache, 8 files of 12 MiB each read back identical.
+
+The driver code is identical to 0.4.997.1, on which the suites and `release-performance` ran.
 
 **VM, 0.4.986.1 and 0.4.988.1 Lab (2026-12-22).** The driver source is the same in both
 builds. On 0.4.986.1, with Driver Verifier `0x209bb` on both drivers and matching loaded
