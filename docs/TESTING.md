@@ -431,6 +431,20 @@ Unsent drops and successful sends leave the last failure intact. The record
 is null before any failure and on older drivers, where a new failure reports
 status unavailable. All 28 ordering checks remain mandatory.
 
+Plan 242 changes what several checks can see, not what they run:
+
+- The disk-image and RAM disk checks (`vhdx-backed`, `image-in-ram`, `ram-disk`, `managed-provider`)
+  write a file in which no two 512-byte sectors are equal, and every rewrite changes every sector.
+  Before, the content repeated every 256 bytes and a rewrite changed one byte, so a lost or
+  misplaced sector could compare equal.
+- `parallel-copies` no longer accepts a read that is one version old.
+- `pressure` fails if a cache with 0% writes flushes the disk for its writes.
+- `compare-drain-read` divides the disk's bytes by the time they cover, and the sustained 8 GiB
+  rate ends with the last write. [Published rates were corrected](PERFORMANCE.md#read-window-rate-correction).
+- After a suite was stopped, the original settings are restored even if removing the suite's own
+  RAM disks failed, and restoration also disarms a waiting lab fault, resets the TRIM mode and
+  releases the second volume of `stress-races`. That suite may now start on a cached volume.
+
 Plan 241 adds `backed-vhdx-failed-start-undone` to `vhdx-backed`, once per sector size. A
 start whose cache does not fit in RAM must leave the image detached, the disk stopped and
 no RAM reserved, and the next start must have every byte.

@@ -357,6 +357,16 @@ driver nor CLI. Use `-BackupFile <path> -ConfirmRestore` with the driver stopped
 or add `-OfflineSystemHive <path>` for an offline SYSTEM hive. One confirmation
 covers both changes. `-WhatIf` skips even mounting the hive. Recovery never reboots.
 
+**The installation folder.** Windows runs the service from it as SYSTEM, so only administrators
+may change it. Program Files guarantees that. Setup gives any other folder the same protection
+before it copies a file (`qcache --setup-folders`): administrators and SYSTEM own it, users may
+only read and run. It refuses a folder with other programs' files, a link, and a folder whose
+parent other accounts can rename, and names the way out. An existing installation is protected
+in place at its next update.
+
+**Uninstall.** Nothing is removed before the user confirms: `Install-Driver.ps1 -Uninstall` runs
+in `CurUninstallStepChanged(usUninstall)`. When it fails, Setup keeps every file.
+
 **Application-only upgrades.** After the usual managed disk preflight, checksums and signing
 checks, setup can keep the running drivers. It requires the expected boot service and class
 registration, a responding system volume filter, one healthy RAM adapter, both registered
@@ -394,7 +404,7 @@ page, neither offers nor performs a restart (also under `/VERYSILENT` without
 | Code | Meaning |
 |---|---|
 | 0 | Installed. Restart if requested to load the drivers. `/NORESTART` suppresses a requested restart |
-| 1–8 | Inno Setup's own codes: Setup stopped (1: also an [unsupported platform](#supported-platforms), refused before anything is copied; 2 and 5: cancelled; 7: the update preflight refused) |
+| 1–8 | Inno Setup's own codes: Setup stopped (1: also an [unsupported platform](#supported-platforms), refused before anything is copied; 2 and 5: cancelled; 7: the folder check or the update preflight refused, and Setup shows why; the virtual-disk service is started again) |
 | 101 | Driver setup stopped before boot filter activation or verified rollback (script exit 41) |
 | 105 | Rollback could not be verified (script exit 5). Do not restart. Inspect the log and matching backup before recovery |
 | 109 | Driver setup could not start or ended unexpectedly, including generic PowerShell exit 1. Do not restart until registration is checked |

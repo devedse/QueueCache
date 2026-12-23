@@ -35,7 +35,8 @@ Ceph-backed storage. Physical PC results are identified separately. See also
 | [ReFS: fewer requests take the fast caller-thread path](#refs-fewer-requests-take-the-fast-caller-thread-path-performance) | Not planned (measured trade-off) |
 | [A re-read file briefly takes space from a random workload](#a-re-read-file-briefly-takes-space-from-a-random-workload-performance) | By design (most recent read wins) |
 | [A request only partly in RAM is read entirely from disk](#a-request-only-partly-in-ram-is-read-entirely-from-disk-performance) | Not planned (under 1% of disk traffic) |
-| [An older build cannot be installed over a newer one](#an-older-build-cannot-be-installed-over-a-newer-one) | By design (no migration) |
+| [An older build may not install over a newer one](#an-older-build-may-not-install-over-a-newer-one) | By design (no migration) |
+| [Found by review, not fixed](#found-by-review-not-fixed) | Unlikely, or no safe small fix known |
 
 ### Verification gaps
 
@@ -57,6 +58,20 @@ the record even when a later run passed.
 
 | Issue | Fixed | Change and evidence |
 |---|:-:|---|
+| Windows or programs on a cached C: could crash after a disk error: page-ins of file data were refused while the failed write waited for Retry | ✅ | After 0.4.990.1, not yet in a Stable release. A regression of [#19](https://github.com/devedse/QueueCache/issues/19) (0.4.810.1). After a failed write such page-ins now go to the disk again, except for the data that only RAM still has. Found by reading the code. |
+| With write ordering on, a power cut shortly after a cache was started or resumed could still damage NTFS | ✅ | After 0.4.990.1, not yet in a Stable release. Data written while the cache was off could still be in the disk's own memory, and the first flush after that did not store it. It does now. Reproduced and fixed with the driver code on a simulated disk; not tested with a power cut on Windows. |
+| A flush that the disk refused at once was reported as done | ✅ | After 0.4.990.1, not yet in a Stable release. Affected Strict, an explicit flush, turning a cache off and write ordering. No writes were lost by it: failed writes were always noticed. |
+| A cache with 0% writes (read-only) flushed the disk for every write | ✅ | After 0.4.990.1, not yet in a Stable release. On a simulated disk 200 writes made 200 flushes, now none. `pressure` checks it. |
+| With clusters smaller than 4 KiB, old data could still reach the page file | ✅ | After 0.4.990.1, not yet in a Stable release. The page-file fix below skipped clean cached copies. Reproduced on a simulated disk. NTFS uses 4 KiB clusters by default, where this cannot happen. |
+| Other driver corrections | ✅ | After 0.4.990.1, not yet in a Stable release. `format /P` and `chkdsk /r` no longer fail or report bad sectors on a RAM disk because it did not answer the verify command. A RAM disk that is removed waits for its last queued requests. Loading a disk that is not removable no longer turns its cache off. Only administrators can send QueueCache's changing commands to a volume. A formatted RAM disk gets Direct access back at its next start, and the app says why it is off. |
+| Uninstall removed the driver and caches before asking for confirmation | ✅ | After 0.4.990.1. Choosing No now changes nothing. |
+| Setup could neither update, repair nor remove QueueCache when the RAM disk adapter was disabled, or when its service could not start and a virtual disk started with Windows | ✅ | After 0.4.990.1. Setup replaces an adapter that is proven to hold no RAM, and ignores what a disk was in an earlier Windows session. It also says which disk to stop. |
+| QueueCache installed outside Program Files let every user replace a program that Windows runs as SYSTEM | ✅ | After 0.4.990.1. Setup protects such a folder before it copies files, also when it updates, and refuses one it cannot protect. An installation in Program Files was never affected. |
+| Other setup corrections | ✅ | After 0.4.990.1. PATH entries of other programs keep their variables. A compressed system drive no longer stops driver setup halfway. Cancelling setup starts the virtual-disk service again. A Stable install without internet access says what is missing. |
+| A virtual disk with a failed start or a missing image file could not be started, forgotten or updated | ✅ | After 0.4.990.1. It is now Stopped and says why. A damaged operation record of one disk is written again instead of blocking that disk. |
+| A program with an open file on an image-in-RAM disk could prevent its save at shutdown | ✅ | After 0.4.990.1. At shutdown, after 5 seconds of asking, the service dismounts the volume, as Windows does moments later. |
+| A saved cache did not come back when Windows gave its volume another letter | ✅ | After 0.4.990.1. Saved settings follow the volume. |
+| Problems with the cache of a disk image were not shown in the app | ✅ | After 0.4.990.1. Its page shows them with Retry, and **Flush all** includes these caches. The app no longer stops updating when one volume does not answer. |
 | [Page-file data could be overwritten by a deleted file's old writes](#a-page-file-write-drops-older-cached-writes-of-its-clusters) | ✅ | After 0.4.980.1, not yet in a Stable release. Only with write ordering off, and mainly without TRIM. The same test crashed Windows on the Stable driver and passed on 0.4.982.1. |
 | Rare hangs around TRIM and memory changes with write ordering | ✅ | After 0.4.980.1, not yet in a Stable release. TRIM and Release waited without a timeout on an event that other threads also clear. Configure could restart the save-point numbers while a flush for them was still running. Both were found by reading the code. Neither race has been forced in a test. |
 | The app answered a Windows shutdown or sign-out like a click on the close button: it cancelled it and hid its window | ✅ | After 0.4.984.1. Only the user closing the window hides it now. No user impact was seen: with the window open, 0.4.984.1 did not delay an unforced restart on the VM (4 s until Windows was down). |
@@ -819,9 +834,10 @@ and the cached blocks are copied over it. In measured churn this re-read less th
 1% of the disk traffic, so reading only the missing parts is not worth its
 complexity yet.
 
-### An older build cannot be installed over a newer one
+### An older build may not install over a newer one
 
-Once the RAM-disk protocol changed (0.4.441.1), an older installer's update check
+Setup does not refuse an older version by itself, and settings are not converted back. When
+the RAM-disk protocol differs (as before 0.4.441.1), an older installer's update check
 cannot read the newer driver's state and refuses. That matches the no-migration
 policy; old/new comparisons use a runtime switch in the current build instead of
 downgrading. The `qcachelab` service name and `labWriteCache` package key are kept
@@ -834,6 +850,20 @@ time window. A volume without a fresh answer for three update intervals (at leas
 three seconds) shows **State unavailable** and hides its memory map. The chart
 now accepts the pointer between gridlines. Detailed drain triggers and wait reasons
 still require diagnostics. Closing the app leaves caches and disks running.
+
+### Found by review, not fixed
+
+The review of 23 December 2026 found these by reading the code. None was seen in use.
+
+| Situation | What can happen |
+|---|---|
+| A worker waits for the disk while Windows needs a page of a file on the same volume to finish that very wait | Windows could hang. Needs C: cached, little RAM and exact timing. The known waits serve page-ins; a few short ones do not. |
+| A shadow copy grows into space of a file deleted while its writes were still in RAM, without TRIM | The restore point or backup could contain old data. Live files are not affected. Unproven: how Windows writes this area. |
+| The disk refuses TRIM for part of a file that stays (not a deletion) | That part can show older contents. Programs that use this do not rely on what remains there. |
+| Power is lost within seconds after changing a virtual disk while C: uses a Fast cache without write ordering | The change itself can be lost, like any new file. The previous record is used. |
+| A program without administrator rights creates QueueCache's lock name first | QueueCache's settings wait until that program ends. It gains nothing. |
+| A program without administrator rights sends an unknown command to a RAM disk | Direct access of that disk turns off until its next start. The data stays right and Standard access continues. |
+| A Stable install on a PC without internet access | Setup stops, because Windows cannot ask Microsoft whether the driver certificate is still valid. |
 
 ## Not yet proven
 

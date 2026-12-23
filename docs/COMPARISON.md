@@ -97,7 +97,9 @@ files (1.2 GiB): create, copy with four threads, read back and check, delete.
 The first table retains October 12–14 results with the October 16 plan-148 drain
 columns. The second keeps the October 15/16 generic refresh and adds the latest
 October 16/17 decision screen and October 17 gather experiment in its drain
-columns. N/A means not measured for that build/session. [Methods, backing-write sizes and limits](COMPARISON.md#drain-decision-screen-2026-10-1617).
+columns. N/A means not measured for that build/session. The sustained average was timed
+until up to one second after the last write (fixed in plan 242), so it is up to 6% too low
+at 486 MB/s and up to 3% at 260 MB/s; the slowest second is exact. [Methods, backing-write sizes and limits](COMPARISON.md#drain-decision-screen-2026-10-1617).
 [Other column definitions](COMPARISON.md#cache-column-definitions).
 
 <a id="short-write-plus-drain-comparison-2026-10-16"></a>
@@ -327,9 +329,12 @@ divides by that block's paused-disk run.
 
 | Read during drain, block | Reader alone, IOPS | Reader while draining, IOPS (range) | p99 ms | Disk writes in the window, MB/s |
 |---|---:|---:|---:|---:|
-| QueueCache default, A | 1,524 | 757 (732–800) | 11.8 | 234 |
-| PrimoCache 4.4.1, B | 1,944 | 170 (131–243) | 50.7 | 421 |
-| QueueCache default, C | 456 | 398 (274–401) | 14.7 | 210 |
+| QueueCache default, A | 1,524 | 757 (732–800) | 11.8 | 192 |
+| PrimoCache 4.4.1, B | 1,944 | 170 (131–243) | 50.7 | 347 |
+| QueueCache default, C | 456 | 398 (274–401) | 14.7 | 171 |
+
+Disk writes in this table and in the plan-161 table below were corrected on 2026-12-23 from
+the saved samples: see [the correction](PERFORMANCE.md#read-window-rate-correction).
 
 With matched anchors and drain latency (A against B), the default is 12% faster than
 PrimoCache for the 1 GiB file and 73% faster for small files. It leaves a concurrent
@@ -354,10 +359,10 @@ reader ranges are across the three loaded windows of each run.
 
 | Product and setting | Reader alone, IOPS | Reader while draining, IOPS (range) | p99 ms | Disk writes in the window, MB/s | Writer, MB/s |
 |---|---:|---:|---:|---:|---:|
-| PrimoCache, shared 2 GiB L1, Native defer 10 s (2 runs) | 2,598 | 163 (107–366) | 64.0 | 356 | 294 |
-| QueueCache Eager 2048 KiB × 8, A / C | 1,936 / 1,852 | 331 / 277 (250–377) | 29.4 / 30.0 | 363 / 420 | 296 / 320 |
-| QueueCache Eager 2048 KiB × 4, A / C | 2,012 / 1,673 | 497 / 414 (400–769) | 23.3 / 21.1 | 244 / 282 | 213 / 246 |
-| QueueCache 1024 KiB × 4 Idle (default), A / C | 2,107 / 1,747 | 1,153 / 959 (948–1,216) | 10.7 / 11.6 | 251 / 248 | 203 / 201 |
+| PrimoCache, shared 2 GiB L1, Native defer 10 s (2 runs) | 2,598 | 163 (107–366) | 64.0 | 292 | 294 |
+| QueueCache Eager 2048 KiB × 8, A / C | 1,936 / 1,852 | 331 / 277 (250–377) | 29.4 / 30.0 | 298 / 344 | 296 / 320 |
+| QueueCache Eager 2048 KiB × 4, A / C | 2,012 / 1,673 | 497 / 414 (400–769) | 23.3 / 21.1 | 202 / 232 | 213 / 246 |
+| QueueCache 1024 KiB × 4 Idle (default), A / C | 2,107 / 1,747 | 1,153 / 959 (948–1,216) | 10.7 / 11.6 | 207 / 203 | 203 / 201 |
 
 PrimoCache does not throttle its drain for waiting reads. At the same drain and
 writer rate, QueueCache Eager 2 MiB × 8 left a concurrent reader about twice

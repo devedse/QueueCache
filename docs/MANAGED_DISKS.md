@@ -264,7 +264,10 @@ qcache executable, delayed automatic start and dependencies on the two native
 drivers. It replaces duplicate scheduled startup ownership with the service
 coordinator. Update/uninstall preflight refuses live/unresolved resources before
 replacing files. Explicitly stop/reconcile resources and retry; the installer
-does not discard RAM or delete image data. Native provider/budget ABI mismatches
+does not discard RAM or delete image data. If the service cannot run, a record of the last
+Windows session does not count: only a RAM disk the driver still lists or an image Windows
+still has attached does. A disabled or failed RAM adapter whose driver is not loaded holds no
+RAM either, and setup replaces it. Native provider/budget ABI mismatches
 or a stopped/missing broker make activation unavailable with an error.
 
 Use the maintained opt-in verification suites ([testing](TESTING.md)):

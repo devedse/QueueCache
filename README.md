@@ -120,7 +120,7 @@ signing on (`bcdedit /set testsigning on` from an administrator terminal, then r
 On these builds, Windows may ask you to confirm installation of the RAM disk driver.
 
 1. Download the installer from the [latest Stable release](https://github.com/devedse/QueueCache/releases/latest)
-   and run it.
+   and run it while the PC is online: Windows checks that the driver certificates are still valid.
 2. Restart Windows when prompted. If no restart is needed, leave **Open QueueCache** checked to open the app when you finish.
 3. Open QueueCache from the notification area if needed, then:
    - **Caches** → choose a drive → **Add cache**, or

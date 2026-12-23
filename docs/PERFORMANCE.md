@@ -1810,14 +1810,22 @@ completed, with 110,619 bypassed file hashes.
 
 | Read during drain (4 KiB Q1) | Reader alone, IOPS | Reader while draining, IOPS (range) | p99 ms | Disk writes in the window, MB/s |
 |---|---:|---:|---:|---:|
-| A: QueueCache default | 1,524 | 757 (732–800) | 11.8 | 234 |
-| B: PrimoCache 4.4.1 | 1,944 | 170 (131–243) | 50.7 | 421 |
-| C: QueueCache default | 456 | 398 (274–401) | 14.7 | 210 |
+| A: QueueCache default | 1,524 | 757 (732–800) | 11.8 | 192 |
+| B: PrimoCache 4.4.1 | 1,944 | 170 (131–243) | 50.7 | 347 |
+| C: QueueCache default | 456 | 398 (274–401) | 14.7 | 171 |
+
+<a id="read-window-rate-correction"></a>
+**Correction (2026-12-23).** "Disk writes in the window" was too high by about 22% in every
+read-during-drain table until plan 242. The bytes cover DiskSpd's whole run, about 12.2 s with
+its warm-up, start and exit, but were divided by the scored 10 s. The tables here and in
+[the comparison](COMPARISON.md) now hold rates recalculated from the saved disk samples. All
+products and settings shared the factor, so no ranking or decision changes. The corrected rates
+also agree with the writers' own rates, for example 205 against 202 MB/s for 1024 KiB × 4.
 
 **A against B, at matched anchors and drain latency: the default beats PrimoCache
 on both #15 workloads.** It is 12% faster for the 1 GiB file and 73% faster for small
 files. A concurrent disk reader got 4.5 times Primo's IOPS at a quarter of its p99,
-while Primo drained faster during the reads (421 against 234 MB/s). Block C ran on a
+while Primo drained faster during the reads (347 against 192 MB/s). Block C ran on a
 degraded backend. The reader alone fell to 456 IOPS and the small-file anchor to
 4.9 MB/s, and the default's small-file application phase doubled to 5.3 s. Raw, its
 small-file median (49.6) is below block B's Primo (52.5); per anchor it stays ahead
@@ -1944,10 +1952,10 @@ windows):
 
 | Setting | Reader alone, IOPS | Reader while draining, IOPS (range) | p99 ms | Disk writes in the window, MB/s | Writer, MB/s | Gate waits |
 |---|---:|---:|---:|---:|---:|---:|
-| Eager 2 MiB × 8 | 1,839 | 340 (336–355) | 29.4 | 413 (351–431) | 325 | 0 |
-| Eager 2 MiB × 8, read-aware 2, runs 11 / 18 | 2,170 / 2,263 | 1,141 (1,034–1,191) / 1,031 (992–1,127) | 10.2 / 11.3 | 247 / 245 | 285 / 269 | 13,813 / 13,748 |
-| Eager 2 MiB × 8, read-aware 1 | 2,067 | 1,232 (1,075–1,560) | 7.8 | 170 (163–175) | 251 | 16,091 |
-| 1024 KiB × 4 Idle (default) | 2,190 | 1,152 (1,110–1,162) | 10.4 | 249 (248–251) | 202 | 0 |
+| Eager 2 MiB × 8 | 1,839 | 340 (336–355) | 29.4 | 338 (290–354) | 325 | 0 |
+| Eager 2 MiB × 8, read-aware 2, runs 11 / 18 | 2,170 / 2,263 | 1,141 (1,034–1,191) / 1,031 (992–1,127) | 10.2 / 11.3 | 203 / 201 | 285 / 269 | 13,813 / 13,748 |
+| Eager 2 MiB × 8, read-aware 1 | 2,067 | 1,232 (1,075–1,560) | 7.8 | 139 (134–143) | 251 | 16,091 |
+| 1024 KiB × 4 Idle (default) | 2,190 | 1,152 (1,110–1,162) | 10.4 | 205 (205–207) | 202 | 0 |
 
 The #15 workloads (`compare-drain`) ran four times, alternating control and candidate,
 with 12,291 hashes each:
@@ -2013,10 +2021,10 @@ across the three loaded windows.
 
 | Product and setting | Reader alone, IOPS | Reader while draining, IOPS (range) | p99 ms | Disk writes in the window, MB/s | Writer, MB/s |
 |---|---:|---:|---:|---:|---:|
-| PrimoCache, 2 runs | 2,598 | 163 (107–366) | 64.0 | 356 | 294 |
-| QueueCache Eager 2 MiB × 8, A / C | 1,936 / 1,852 | 331 / 277 (250–377) | 29.4 / 30.0 | 363 / 420 | 296 / 320 |
-| QueueCache Eager 2 MiB × 4, A / C | 2,012 / 1,673 | 497 / 414 (400–769) | 23.3 / 21.1 | 244 / 282 | 213 / 246 |
-| QueueCache 1024 KiB × 4 Idle (default), A / C | 2,107 / 1,747 | 1,153 / 959 (948–1,216) | 10.7 / 11.6 | 251 / 248 | 203 / 201 |
+| PrimoCache, 2 runs | 2,598 | 163 (107–366) | 64.0 | 292 | 294 |
+| QueueCache Eager 2 MiB × 8, A / C | 1,936 / 1,852 | 331 / 277 (250–377) | 29.4 / 30.0 | 298 / 344 | 296 / 320 |
+| QueueCache Eager 2 MiB × 4, A / C | 2,012 / 1,673 | 497 / 414 (400–769) | 23.3 / 21.1 | 202 / 232 | 213 / 246 |
+| QueueCache 1024 KiB × 4 Idle (default), A / C | 2,107 / 1,747 | 1,153 / 959 (948–1,216) | 10.7 / 11.6 | 207 / 203 | 203 / 201 |
 
 **PrimoCache does not protect reads while it drains.** At the same drain and
 writer rate, Eager 2 MiB × 8 left the reader about twice Primo's IOPS and half
