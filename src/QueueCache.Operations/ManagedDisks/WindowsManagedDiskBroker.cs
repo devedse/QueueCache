@@ -19,6 +19,7 @@ public sealed class WindowsManagedDiskBroker(IManagedDiskService service)
     private int sequence;
     public async Task RunAsync(CancellationToken token)
     {
+        string? problem = null;
         try
         {
             while (!token.IsCancellationRequested)
@@ -33,10 +34,24 @@ public sealed class WindowsManagedDiskBroker(IManagedDiskService service)
                     PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance, AccessControlType.Allow));
                 security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
                     PipeAccessRights.ReadWrite, AccessControlType.Allow));
-                var pipe = NamedPipeServerStreamAcl.Create(ManagedDiskBrokerProtocol.PipeName, PipeDirection.InOut, 16,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 65536, security);
-                try { await pipe.WaitForConnectionAsync(token); }
-                catch { pipe.Dispose(); capacity.Release(); throw; }
+                NamedPipeServerStream? pipe = null;
+                try
+                {
+                    pipe = NamedPipeServerStreamAcl.Create(ManagedDiskBrokerProtocol.PipeName, PipeDirection.InOut, 16,
+                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 65536, security);
+                    await pipe.WaitForConnectionAsync(token);
+                    problem = null;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Another program holds the name, or a client left while connecting. The service must stay: it still
+                    // saves images at shutdown.
+                    pipe?.Dispose(); capacity.Release();
+                    if (problem != ex.Message) WindowsManagedBrokerService.Log("The management connection is unavailable; trying again: " + (problem = ex.Message));
+                    await Task.Delay(TimeSpan.FromSeconds(1), token);
+                    continue;
+                }
+                catch { pipe?.Dispose(); capacity.Release(); throw; }
                 var id = Interlocked.Increment(ref sequence);
                 clients[id] = ServeOwnedAsync(pipe, token);
             }

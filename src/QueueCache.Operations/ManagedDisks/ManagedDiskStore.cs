@@ -167,6 +167,13 @@ public sealed class ManagedDiskStore : IManagedDiskRecordStore
         if (journal.ResourceId != id) throw new InvalidDataException("Journal resource identity mismatch.");
         return recovered ? journal with { Failure = "Operation journal recovered from its previous record; explicit reconciliation is required." } : journal;
     }
+    /// <summary>The journal, or null with <paramref name="damaged"/> when neither of its copies can be read.</summary>
+    public ManagedDiskJournal? ReadJournal(Guid id, out Exception? damaged)
+    {
+        damaged = null;
+        try { return ReadJournal(id); }
+        catch (Exception ex) when (IsUnreadable(ex)) { damaged = ex; return null; }
+    }
     public void SaveJournal(ManagedDiskJournal journal)
     {
         journal.Validate(); Write(PathFor(journal.ResourceId, "journal"), journal);

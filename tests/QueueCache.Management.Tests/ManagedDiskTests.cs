@@ -11,6 +11,7 @@ internal static class ManagedDiskTests
     {
         DefinitionsAndStartup();
         ProviderRepair();
+        InstallationFolder();
         ReservationHeadroom();
         ProviderTrimEvidence();
         ProviderAllocationEvidence();
@@ -78,11 +79,83 @@ internal static class ManagedDiskTests
     private static void ProviderRepair()
     {
         var unbound = new RamProviderRegistration(null, 0, false, true, false);
-        Check(unbound.CanRepairUnbound, "proven unbound inactive provider can be repaired");
-        Check((unbound with { DevNodeStatus = null, Disconnected = true }).CanRepairUnbound, "disconnected unbound node can be repaired with module-absence proof");
-        foreach (var blocked in new[] { unbound with { Service = "qcramdisk" }, unbound with { DevNodeStatus = 8 },
-            unbound with { ProviderModuleLoaded = true }, unbound with { ModulesObserved = false }, unbound with { DevNodeStatus = null } })
-            Check(!blocked.CanRepairUnbound, "bound, started, loaded or unobserved provider cannot bypass live-RAM preflight");
+        Check(unbound.CanReplace, "proven unbound inactive provider can be repaired");
+        Check((unbound with { DevNodeStatus = null, Disconnected = true }).CanReplace, "disconnected unbound node can be repaired with module-absence proof");
+        Check((unbound with { Service = "qcramdisk" }).CanReplace, "a disabled or failed adapter whose driver is not loaded can be repaired");
+        foreach (var service in new[] { null, "qcramdisk" })
+        {
+            var node = unbound with { Service = service };
+            foreach (var blocked in new[] { node with { DevNodeStatus = 8 }, node with { ProviderModuleLoaded = true },
+                node with { ModulesObserved = false }, node with { DevNodeStatus = null } })
+                Check(!blocked.CanReplace, "started, loaded or unobserved provider cannot bypass live-RAM preflight");
+        }
+        UpdateRefusal();
+    }
+
+    /// <summary>A service that cannot start must not leave its last session's records blocking the repair.</summary>
+    private static void UpdateRefusal()
+    {
+        static ManagedDiskRecord Disk(ManagedDiskMode mode, ManagedDiskState state)
+        {
+            var definition = ManagedDiskDefinition.New(mode) with { CapacityBytes = 64 * MiB,
+                ImagePath = mode == ManagedDiskMode.EphemeralRam ? null : @"T:\Owned\update.vhdx" };
+            return new(definition, new(definition.ResourceId, Guid.NewGuid(), 1, mode, state, 0, null));
+        }
+        foreach (var mode in Enum.GetValues<ManagedDiskMode>())
+        {
+            var ready = Disk(mode, ManagedDiskState.Ready);
+            Check(WindowsManagedBrokerService.RefusesUpdate(ready, true, _ => false), "a running service's disk has to be stopped before an update");
+            Check(!WindowsManagedBrokerService.RefusesUpdate(ready, false, _ => false), "a record of an earlier Windows session does not refuse an update");
+            Check(WindowsManagedBrokerService.RefusesUpdate(ready, false, _ => true) == (mode == ManagedDiskMode.CachedVhdx),
+                "an image that is still attached refuses an update, a RAM disk's image does not");
+            Check(!WindowsManagedBrokerService.RefusesUpdate(Disk(mode, ManagedDiskState.Stopped), true, _ => throw new InvalidOperationException()),
+                "a stopped disk never refuses an update");
+        }
+    }
+
+    /// <summary>Folders outside Program Files get Program Files' protection. Needs Windows and an administrator, as in CI.</summary>
+    private static void InstallationFolder()
+    {
+        Check(ApplicationFolder.IsBelow(@"C:\Program Files\QueueCache", @"C:\Program Files") &&
+            ApplicationFolder.IsBelow(@"c:\program files\QueueCache", @"C:\Program Files\") &&
+            !ApplicationFolder.IsBelow(@"C:\Program Files", @"C:\Program Files") &&
+            !ApplicationFolder.IsBelow(@"C:\Program Files Extra\QueueCache", @"C:\Program Files") &&
+            !ApplicationFolder.IsBelow(@"D:\QueueCache", ""), "only a folder inside Program Files counts as protected by Windows");
+        if (!OperatingSystem.IsWindows() || !Environment.IsPrivilegedProcess)
+        {
+            Console.WriteLine("SKIP installation folder protection: needs Windows and an administrator.");
+            return;
+        }
+        var root = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "qcache-folder-" + Guid.NewGuid().ToString("N"));
+        var open = Path.Combine(root, "open");
+        try
+        {
+            ApplicationFolder.Prepare(Path.Combine(root, "sub", "QueueCache"));
+            foreach (var folder in new[] { root, Path.Combine(root, "sub"), Path.Combine(root, "sub", "QueueCache") })
+                Check(!ManagedDiskHostProtection.OthersCanReplace(new(folder), orWrite: true), "a new folder and its new parents can only be changed by administrators");
+            ApplicationFolder.Prepare(Path.Combine(root, "sub", "QueueCache")); // Again, as every update does.
+            var everyone = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null);
+            var rules = new System.Security.AccessControl.DirectorySecurity();
+            rules.AddAccessRule(new(everyone, System.Security.AccessControl.FileSystemRights.Modify, System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            var folderInfo = Directory.CreateDirectory(open);
+            folderInfo.SetAccessControl(rules);
+            Check(ManagedDiskHostProtection.OthersCanReplace(folderInfo), "the test folder really is open to others");
+            Refuses(Path.Combine(open, "QueueCache"), "Other accounts can rename");
+            ApplicationFolder.Prepare(open); // Empty: protected in place.
+            Check(!ManagedDiskHostProtection.OthersCanReplace(folderInfo, orWrite: true), "an empty open folder is protected");
+            folderInfo.SetAccessControl(rules);
+            File.WriteAllText(Path.Combine(open, "other.txt"), "x");
+            Refuses(open, "already holds other files");
+            Check(ManagedDiskHostProtection.OthersCanReplace(folderInfo), "a refused folder keeps its permissions");
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+        static void Refuses(string path, string reason)
+        {
+            try { ApplicationFolder.Prepare(path); }
+            catch (IOException ex) when (ex.Message.Contains(reason, StringComparison.Ordinal)) { return; }
+            throw new InvalidOperationException($"{path} was not refused: {reason}");
+        }
     }
 
     private static void AttachedStartupOwnership()
@@ -276,7 +349,8 @@ internal static class ManagedDiskTests
         Check(store.ReadStartupSession(out var both) is null && both, "with both startup records damaged the restore is unknown, not an error");
         store.SaveStartupSession(current);
         Check(store.ReadStartupSession(out var repaired) == current && !repaired, "the next completed restore repairs the startup record");
-        Check(SavedConfigurationsMayApply(false, false, true), "a new startup applies the saved cache");
+        Check(SavedConfigurationsMayApply(false, false, true) && !SavedConfigurationsMayApply(false, false, false, saved: false),
+            "a new startup applies the saved cache, unless it was removed meanwhile");
         Check(!SavedConfigurationsMayApply(false, true, true) && SavedConfigurationsMayApply(false, true, false), "after a damaged startup record only volumes without a cache are restored");
         Check(!SavedConfigurationsMayApply(true, false, true) && SavedConfigurationsMayApply(true, false, false) && !SavedConfigurationsMayApply(true, false, false, saved: false),
             "a memory retry still needs an uncached volume and its unchanged profile");
@@ -309,6 +383,20 @@ internal static class ManagedDiskTests
             damaged.Contains(Path.GetFileName(PathOf(2))), "a damaged record is reported and the other disks stay available");
         Throws<IOException>(() => store.ListAll());
         Check(File.Exists(PathOf(2)) && File.Exists(PathOf(2) + ".previous"), "damaged records are kept as they are");
+        // Neither copy of an operation journal readable: recovery goes on without it instead of refusing the disk for good.
+        var journal = new ManagedDiskJournal(Guid.NewGuid(), ids[0], ManagedDiskJournalStage.Ready, Guid.NewGuid(), 1);
+        store.SaveJournal(journal);
+        Check(store.ReadJournal(ids[0], out var damage) == journal && damage is null, "a readable journal is returned");
+        var journalPath = Path.Combine(root, ids[0].ToString("N") + ".journal.json");
+        File.WriteAllText(journalPath, ""); File.WriteAllText(journalPath + ".previous", "");
+        Check(store.ReadJournal(ids[0], out damage) is null && damage is not null, "a damaged journal is reported, not thrown");
+        Throws<AggregateException>(() => store.ReadJournal(ids[0]));
+        store.SaveJournal(journal);
+        Check(store.ReadJournal(ids[0], out damage) == journal && damage is null, "a fresh journal replaces a damaged one");
+        var image = Path.Combine(root, "image.vhdx");
+        Check(ManagedDiskPaths.IsMissing(image) && ManagedDiskPaths.IsMissing(Path.Combine(root, "no-folder", "image.vhdx")), "a missing image or folder is recognized");
+        File.WriteAllText(image, "");
+        Check(!ManagedDiskPaths.IsMissing(image), "an existing image is not missing");
     }
 
     private static ManagedDiskDefinition Definition(ManagedDiskMode mode) => ManagedDiskDefinition.New(mode) with

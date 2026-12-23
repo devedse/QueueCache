@@ -55,7 +55,15 @@ public sealed partial class WindowsManagedDiskEngine
                     var changed = record.Definition with { Cache = settings, AcceptVolatileWrites = request.AcceptVolatileWrites };
                     changed.Validate();
                     if (record.Runtime!.State != ManagedDiskState.Stopped)
-                    { ValidateLive(entry); await CacheTasks.SaveAsync(changed.PreferredLetter + ":", settings, false, request.AcceptVolatileWrites, token: token, managedOwner: record.ResourceId); }
+                    {
+                        ValidateLive(entry); await CacheTasks.SaveAsync(changed.PreferredLetter + ":", settings, false, request.AcceptVolatileWrites, token: token, managedOwner: record.ResourceId);
+                        if (settings is { Preset: CachePreset.Fast, WriteOrdering: null })
+                        {
+                            // Neither named nor stored (Strict stores none): the driver kept its choice, so the next start must too.
+                            using var cache = CacheDevice.OpenVolumeName(record.VolumePath!, false);
+                            changed = changed with { Cache = settings with { WriteOrdering = cache.GetDiagnostics().FlushOrder is { } order ? order.Mode != 0 : null } };
+                        }
+                    }
                     Update(entry, entry.Record with { Definition = changed }); message = "Backing-volume cache settings applied and remembered."; break;
                 case ManagedDiskAction.SetStartup:
                     var startup = record.Definition with { StartAtBoot = request.StartAtBoot ?? record.Definition.StartAtBoot,

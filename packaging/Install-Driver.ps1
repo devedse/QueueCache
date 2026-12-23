@@ -418,12 +418,25 @@ function Register-SignInTask
 function UpdatePath([bool]$Remove)
 {
     $entry = Join-Path $package 'controller'
-    $parts = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ine $entry.TrimEnd('\') })
-    if (-not $Remove)
+    # .NET's Get/SetEnvironmentVariable would store every %VARIABLE% of other programs expanded. Keep their
+    # entries and the value's type as they are. Setup tells running programs about the change (ChangesEnvironment).
+    $key = Open-RegistrationKey 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment' $true
+    try
     {
-        $parts += $entry
+        $present = $key.GetValueNames() -contains 'Path'
+        $kind = if ($present) { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $path = if ($present) { $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } else { '' }
+        if ($path -isnot [string]) { throw 'The system PATH could not be read; it was not changed.' }
+        $parts = @($path -split ';')
+        $others = @($parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ine $entry.TrimEnd('\') })
+        if ($Remove -or $others.Count -eq $parts.Count)
+        {
+            if (-not $Remove) { $others = @($others | Where-Object { $_ }) + $entry }
+            $updated = $others -join ';'
+            if ($updated -cne $path) { $key.SetValue('Path', $updated, $kind) }
+        }
     }
-    [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'Machine')
+    finally { $key.Dispose() }
 }
 . "$PSScriptRoot/Registration.ps1"
 $controlSet = 'SYSTEM\CurrentControlSet'

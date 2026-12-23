@@ -33,7 +33,7 @@ public sealed partial class WindowsManagedDiskEngine
     {
         token.ThrowIfCancellationRequested(); var entry = entries[record.ResourceId]; ValidateLive(entry);
         var restoreLetter = WindowsDiskStorage.HasLetter(record.VolumePath!, record.Definition.PreferredLetter);
-        var volumeLock = WindowsDiskStorage.LockVolume(record.VolumePath!, entry.Disk!.Number, dismount: true);
+        var volumeLock = WindowsDiskStorage.LockVolume(record.VolumePath!, entry.Disk!.Number, dismount: true, force: shuttingDown);
         try
         {
             var native = entry.Provider!.Freeze(entry.Record.Native!, operation);

@@ -25,6 +25,11 @@ try
         await QueueCache.Operations.ManagedDisks.WindowsManagedBrokerService.RequireUpdateReadyAsync();
         QueueCache.Operations.ManagedDisks.WindowsManagedBrokerService.Remove(); return 0;
     }
+    if (args.Length == 2 && args[0] == "--setup-folders")
+    {
+        QueueCache.Operations.ManagedDisks.ManagedDiskHostProtection.ValidateCatalogDirectory();
+        QueueCache.Operations.ApplicationFolder.Prepare(args[1]); return 0;
+    }
     if (args.Length == 1 && args[0] == "--managed-update-preflight")
     {
         await QueueCache.Operations.ManagedDisks.WindowsManagedBrokerService.RequireUpdateReadyAsync(); return 0;

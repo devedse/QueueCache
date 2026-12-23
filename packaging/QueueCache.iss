@@ -104,6 +104,9 @@ var
   DriverRestartRequired: Boolean;
   // Why driver setup failed, for its message box and the last wizard page.
   DriverSetupFailure: String;
+  // Whether the update preflight ran, which stops the virtual-disk service, and whether driver setup
+  // took over from there. See DeinitializeSetup.
+  ServiceStopped, DriverSetupStarted: Boolean;
 
 // /TRUSTTESTCERTIFICATE: an unattended install cannot answer Windows' question about the RAM
 // provider's driver, so Install-Driver.ps1 trusts this build's test certificate first.
@@ -160,18 +163,53 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM QueueCache.Desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
+// Runs one check of the bundled qcache.exe. Returns '' when it passed, otherwise what it reported.
+function CheckRefusal(Parameters: String): String;
+var Code, I: Integer; Output: TExecOutput; Started: Boolean;
+begin
+  Result := '';
+  try
+    Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\QueueCachePreflight\qcache.exe'), Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code, Output);
+  except
+    Started := False;
+    Log(GetExceptionMessage);
+  end;
+  if Started and (Code = 0) then Exit;
+  if Started then
+    for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+      Result := Trim(Result + ' ' + Trim(Output.StdErr[I]));
+  if Result = '' then
+    Result := 'qcache.exe ' + Parameters + ' did not complete (' + IntToStr(Code) + ').';
+  Log(Result);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var Code: Integer; Controller: String;
 begin
   Result := '';
   // Use the bundled guard before replacing any installed recovery tools. An
   // older CLI may be unable to distinguish an unbound interrupted installation.
   ExtractTemporaryFiles('{tmp}\QueueCachePreflight\*');
-  Controller := ExpandConstant('{tmp}\QueueCachePreflight\qcache.exe');
-  if (not Exec(Controller, '--managed-update-preflight', '', SW_HIDE, ewWaitUntilTerminated, Code)) or (Code <> 0) then
-    Result := 'QueueCache update preflight failed. Stop or recover every managed disk first, then retry. RAM, images and recovery tools have been retained.';
+  // Windows runs the service from this folder as SYSTEM, so a folder outside Program Files is protected first.
+  Result := CheckRefusal('--setup-folders "' + ExpandConstant('{app}') + '"');
   if Result = '' then
-    CloseDesktopApp();
+  begin
+    ServiceStopped := True;
+    Result := CheckRefusal('--managed-update-preflight');
+  end;
+  if Result = '' then
+    CloseDesktopApp()
+  else
+    Result := 'QueueCache was not changed. ' + Result;
+end;
+
+// The preflight stopped the virtual-disk service. Install-Driver.ps1 starts it again; when Setup ends
+// before that (a refusal, a cancel, a file that could not be copied), start it here. It must not start
+// while new drivers wait for a restart.
+procedure DeinitializeSetup();
+var Code: Integer;
+begin
+  if ServiceStopped and not DriverSetupStarted and not RegKeyExists(HKLM, 'SOFTWARE\QueueCacheDriverRestartPending') then
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start QueueCache.ManagedDisks', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 function PreviousUpdaterCopy(Name: String): Boolean;
@@ -208,6 +246,7 @@ end;
 procedure SetUpDriver();
 var Code: Integer; Logs, Recovery: String; Critical: Boolean;
 begin
+  DriverSetupStarted := True;
   // From here a cancel would roll back files that the new registration and its recovery rely on.
   WizardForm.CancelButton.Enabled := False;
   WizardForm.StatusLabel.Caption := 'Setting up the QueueCache driver...';
@@ -293,11 +332,18 @@ begin
   end;
 end;
 
-function InitializeUninstall(): Boolean;
-var Code: Integer;
+// usUninstall comes after the user confirmed the removal and before any file is deleted, so No leaves everything
+// as it was, and Abort keeps every file, including the recovery tools, when driver removal fails.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var Code: Integer; Removed: Boolean;
 begin
+  if CurUninstallStep <> usUninstall then Exit;
   CloseDesktopApp();
-  Result := False;
-  if RunDriverSetup(True, Code) then Result := (Code = 0) or (Code = 3010);
-  if not Result then SuppressibleMsgBox('Driver removal did not complete. Application removal stopped to preserve recovery tools. Do not restart until you have checked the driver registration.', mbError, MB_OK, IDOK);
+  Removed := False;
+  if RunDriverSetup(True, Code) then Removed := (Code = 0) or (Code = 3010);
+  if not Removed then
+  begin
+    SuppressibleMsgBox('Driver removal did not complete. Application removal stopped to preserve recovery tools. Do not restart until you have checked the driver registration. See ' + ExpandConstant('{commonappdata}\QueueCache\Logs') + ' for the error.', mbError, MB_OK, IDOK);
+    Abort;
+  end;
 end;

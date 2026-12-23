@@ -115,6 +115,15 @@ public static class ManagedDiskPaths
         return result;
     }
 
+    /// <summary>True only when Windows says the file, its folder or its drive is not there. Any other failure, such as
+    /// a refused access, is not proof that it is gone.</summary>
+    internal static bool IsMissing(string path)
+    {
+        try { File.GetAttributes(path); return false; }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or DriveNotFoundException ||
+            ex is IOException && (ex.HResult & 0xFFFF) == 21) { return true; } // ERROR_NOT_READY: a drive without its medium.
+    }
+
     public static string ValidateLocalDirectory(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) || path.Length < 3 || !char.IsAsciiLetter(path[0]) || path[1] != ':' ||

@@ -20,13 +20,28 @@ public static class ManagedDiskHostProtection
     private static readonly SecurityIdentifier AdminSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
     private static readonly SecurityIdentifier InstallerSid = new("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
     public static string CatalogDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "QueueCache", "ManagedDisks");
-    public static void CreateProtectedDirectory(string path)
+    /// <summary>The service's own records are small files, so NTFS compression (also of the whole system drive) is
+    /// fine for them, unlike for images.</summary>
+    public static void CreateCatalogDirectory() => CreateProtectedDirectory(CatalogDirectory, allowCompressed: true);
+    /// <summary>Setup asks before it changes anything: <see cref="CreateCatalogDirectory"/> would refuse these folders later.</summary>
+    public static void ValidateCatalogDirectory()
+    {
+        // Setup writes its logs next to the catalog, also as an administrator.
+        foreach (var folder in new[] { CatalogDirectory, Path.Combine(Path.GetDirectoryName(CatalogDirectory)!, "Logs") })
+        {
+            var path = folder;
+            while (!Directory.Exists(path))
+                path = Path.GetDirectoryName(path) ?? throw new DirectoryNotFoundException(folder);
+            using var pins = Pin(path, writableDirectory: path == CatalogDirectory, allowCompressed: true);
+        }
+    }
+    public static void CreateProtectedDirectory(string path, bool allowCompressed = false)
     {
         ManagedDiskPaths.ValidateLocalDirectory(path);
-        if (Directory.Exists(path)) { ValidateWritableDirectory(path); return; }
+        if (Directory.Exists(path)) { using var pins = Pin(path, writableDirectory: true, allowCompressed: allowCompressed); return; }
         var parent = Path.GetDirectoryName(path) ?? throw new ArgumentException("Missing destination parent.");
-        if (!Directory.Exists(parent)) CreateProtectedDirectory(parent);
-        using var pinned = Pin(parent, writableDirectory: false);
+        if (!Directory.Exists(parent)) CreateProtectedDirectory(parent, allowCompressed);
+        using var pinned = Pin(parent, writableDirectory: false, allowCompressed: allowCompressed);
         var security = new DirectorySecurity(); security.SetAccessRuleProtection(true, false);
         using var identity = WindowsIdentity.GetCurrent();
         var owner = identity.User == SystemSid ? SystemSid :
@@ -39,9 +54,9 @@ public static class ManagedDiskHostProtection
             security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
         new DirectoryInfo(path).Create(security);
-        ValidateWritableDirectory(path);
+        using var created = Pin(path, writableDirectory: true, allowCompressed: allowCompressed);
     }
-    public static IDisposable Pin(string directory, bool writableDirectory, bool trustedDirectory = true)
+    public static IDisposable Pin(string directory, bool writableDirectory, bool trustedDirectory = true, bool allowCompressed = false)
     {
         ManagedDiskPaths.ValidateLocalDirectory(directory);
         var handles = new List<SafeFileHandle>();
@@ -51,8 +66,9 @@ public static class ManagedDiskHostProtection
             while (current is not null)
             {
                 var attributes = current.Attributes;
-                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Compressed | FileAttributes.Encrypted)) != 0)
-                    throw new IOException("Managed images cannot use reparse, compressed or encrypted directories.");
+                var refused = FileAttributes.ReparsePoint | FileAttributes.Encrypted | (allowCompressed ? 0 : FileAttributes.Compressed);
+                if ((attributes & refused) != 0)
+                    throw new IOException($"{current.FullName} is a link, or is {(allowCompressed ? "" : "compressed or ")}encrypted, so QueueCache cannot keep its files there.");
                 if (trustedDirectory) ValidatePermissions(current, writableDirectory && handles.Count == 0);
                 var handle = CreateFileW(current.FullName, 0x80, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
                 if (handle.IsInvalid) { handle.Dispose(); throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not pin an image directory."); }
@@ -75,15 +91,28 @@ public static class ManagedDiskHostProtection
             throw new IOException("Managed image directories and their parents must be owned by Administrators or SYSTEM: " + directory.FullName +
                 ". Volumes formatted by a Windows service are often owned by NETWORK SERVICE; take ownership (for example icacls \"" +
                 directory.FullName + "\" /setowner Administrators) or choose another directory.");
+        if (GrantsOthers(acl, directory, writes))
+            throw new IOException(UnprotectedMessage(directory.FullName, directory.Parent is null));
+    }
+    private static bool GrantsOthers(DirectorySecurity acl, DirectoryInfo directory, bool writes)
+    {
         var unsafeRights = FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.Delete | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
         if (writes) unsafeRights |= FileSystemRights.Write;
         // Windows' default NTFS root ACL gives Authenticated Users Modify on the root itself.
         // A volume root cannot be deleted or renamed, so only its Delete right is harmless.
         if (directory.Parent is null) unsafeRights &= ~FileSystemRights.Delete;
-        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-            if (rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
-                !Trusted((SecurityIdentifier)rule.IdentityReference) && (rule.FileSystemRights & unsafeRights) != 0)
-                throw new IOException(UnprotectedMessage(directory.FullName, directory.Parent is null));
+        return acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(rule =>
+            rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
+            !Trusted((SecurityIdentifier)rule.IdentityReference) && (rule.FileSystemRights & unsafeRights) != 0);
+    }
+    /// <summary>Whether an account other than Windows' own and administrators can delete, rename or take over a
+    /// folder, or with <paramref name="orWrite"/> add something to it.</summary>
+    internal static bool OthersCanReplace(DirectoryInfo directory, bool orWrite = false)
+    {
+        var acl = directory.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+        // Volumes formatted by a Windows service are often owned by NETWORK SERVICE.
+        return acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner ||
+            !Trusted(owner) && !owner.IsWellKnown(WellKnownSidType.NetworkServiceSid) || GrantsOthers(acl, directory, orWrite);
     }
     private static bool Trusted(SecurityIdentifier sid) => sid == SystemSid || sid == AdminSid || sid == InstallerSid;
     /// <summary>Why a directory was refused and how to fix it. A folder created in Explorer directly under a

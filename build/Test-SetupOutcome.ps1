@@ -52,11 +52,24 @@ if ($entries[-1] -notmatch '^Source: "Install-Driver\.ps1"; DestDir: "\{app\}\\s
 # Setup.exe's preflight has already stopped the virtual-disk service when Install-Driver.ps1 starts, so a failure
 # before activation starts it again without asking whether it ran, unless new drivers wait for a restart.
 $stopped = [regex]::Match($installer, '(?ms)^    if \(-not \$activating\)\n    \{\n(.*?)^    \}').Groups[1].Value
-if ((Get-Routine 'function PrepareToInstall(var NeedsRestart: Boolean): String;') -notmatch '--managed-update-preflight' -or
+$prepare = Get-Routine 'function PrepareToInstall(var NeedsRestart: Boolean): String;'
+if ($prepare -notmatch '--managed-update-preflight' -or
     $stopped -notmatch '(?s)if \(-not \(Test-DriverRestartPending\) -and \(Get-Service -Name ''QueueCache\.ManagedDisks''[^\n]*\n.*try \{ Resume-ManagedService;.*exit 41' -or
     $installer -notmatch '(?m)^    Set-DriverRestartPending\n    & \$controller --managed-provider-install')
 {
     throw 'Install-Driver.ps1 must start the virtual-disk service again when it stops before activation and no restart is pending.'
+}
+# Setup itself starts it again when it ends before Install-Driver.ps1 took over. The installation folder is
+# protected before the service stops and before any file is copied.
+$folders = $prepare.IndexOf("CheckRefusal('--setup-folders ""' + ExpandConstant('{app}') + '""')")
+$preflight = $prepare.IndexOf("ServiceStopped := True;`n    Result := CheckRefusal('--managed-update-preflight');")
+$ended = Get-Routine 'procedure DeinitializeSetup();'
+if ($folders -lt 0 -or $preflight -lt $folders -or -not $driverSetup.Contains("begin`n  DriverSetupStarted := True;`n") -or
+    -not $ended.Contains("if ServiceStopped and not DriverSetupStarted and not RegKeyExists(HKLM, 'SOFTWARE\QueueCacheDriverRestartPending') then") -or
+    -not $ended.Contains("'start QueueCache.ManagedDisks'") -or
+    -not $installer.Contains("`n`$restartKey = 'SOFTWARE\QueueCacheDriverRestartPending'`n"))
+{
+    throw 'Setup must protect its folder first and start the virtual-disk service again when it ends before driver setup.'
 }
 # From then on a cancel would roll back files the new registration relies on.
 $cancel = $driverSetup.IndexOf('WizardForm.CancelButton.Enabled := False;')
@@ -126,8 +139,12 @@ foreach ($branch in @('RollbackFailed', 'Unknown'))
         throw "The $branch message must say not to restart, name the logs and recovery tool, and claim nothing about the registration."
     }
 }
-if ((Get-Routine 'function InitializeUninstall(): Boolean;') -notmatch 'if RunDriverSetup\(True, Code\) then Result := \(Code = 0\) or \(Code = 3010\);' -or
-    $setup -notmatch 'if not Result then SuppressibleMsgBox\(''Driver removal did not complete.*Do not restart' -or
+# InitializeUninstall runs before the user confirms the removal, so nothing may be removed there.
+$removal = Get-Routine 'procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);'
+if (-not $removal.Contains("begin`n  if CurUninstallStep <> usUninstall then Exit;`n") -or
+    -not $removal.Contains("if RunDriverSetup(True, Code) then Removed := (Code = 0) or (Code = 3010);`n  if not Removed then`n") -or
+    $removal -notmatch 'SuppressibleMsgBox\(''Driver removal did not complete[^\n]*Do not restart[^\n]*\n    Abort;' -or
+    $setup -match 'function InitializeUninstall' -or ([regex]::Matches($setup, 'RunDriverSetup\(True, ')).Count -ne 1 -or
     $setup -notmatch '(?m)^Source: "Registration.ps1"; DestDir: "\{app\}\\setup"; Flags: ignoreversion$')
 {
     throw 'Keep recovery helpers installed and stop uninstall on any unverified result.'

@@ -12,6 +12,7 @@ public sealed partial class WindowsManagedDiskEngine
     private readonly HashSet<string> waitingProfiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<Guid> waitingDisks = [];
     private DateTime retryUntilUtc;
+    private bool shuttingDown; // Under the mutation lock: a save may end the handles of a program that keeps a file open.
 
     public async Task InitializeAsync(IProgress<ManagedDiskProgress>? progress = null, CancellationToken token = default)
     {
@@ -21,10 +22,12 @@ public sealed partial class WindowsManagedDiskEngine
         {
             foreach (var entry in entries.Values)
             {
+                var reconciled = false;
                 try
                 {
                     var newStartup = entry.Record.StartupSession != startupSession;
                     await ReconcileAsync(entry, token);
+                    reconciled = true;
                     if (ManagedDiskStartup.ShouldStartAfterReconcile(entry.Record.Definition, newStartup, entry.Record.Runtime))
                         await StartCoreAsync(entry, progress, token);
                 }
@@ -34,6 +37,12 @@ public sealed partial class WindowsManagedDiskEngine
                     WindowsManagedBrokerService.Log($"Managed disk {entry.Record.ResourceId}: {ex.Message} {MemoryBudget.DescribeAvailable()}. Retrying until {retryUntilUtc:u}.");
                     Update(entry, entry.Record with { LastError = WaitingForMemoryText(ex) });
                     waitingDisks.Add(entry.Record.ResourceId);
+                }
+                catch (Exception ex) when (reconciled && WaitsForMemory(entry))
+                {
+                    // Nothing of it is open or in RAM, for example because its image file is missing: a normal Start, Recover or Forget works.
+                    WindowsManagedBrokerService.Log($"Managed disk {entry.Record.ResourceId}: not started with Windows: {ex}");
+                    Update(entry, entry.Record with { LastError = "Not started with Windows: " + ex.Message });
                 }
                 catch (Exception ex)
                 {
@@ -83,8 +92,17 @@ public sealed partial class WindowsManagedDiskEngine
     private async Task ReconcileAsync(Entry entry, CancellationToken token)
     {
         using var measured = MeasureImages(entry);
-        token.ThrowIfCancellationRequested(); var record = store.Read(entry.Record.ResourceId); var journal = store.ReadJournal(record.ResourceId);
+        token.ThrowIfCancellationRequested(); var record = store.Read(entry.Record.ResourceId);
+        var journal = store.ReadJournal(record.ResourceId, out var damaged);
         record = ManagedCheckpointReuse.ExcludeInterruptedCandidate(record, journal);
+        if (damaged is not null)
+        {
+            // What the last operation did is unknown, so its possible target, the previous image, is never written again.
+            WindowsManagedBrokerService.Log($"Managed disk {record.ResourceId}: its operation journal is damaged and starts again: {damaged.Message}");
+            record = record with { PreviousImage = null };
+            if (record.Runtime is null or { State: ManagedDiskState.Stopped })
+                store.SaveJournal(new(Guid.NewGuid(), record.ResourceId, ManagedDiskJournalStage.Stopped, record.Runtime?.BootEpoch ?? startupSession, record.Runtime?.CreationGeneration ?? 1));
+        }
         entry.Record = record;
         if (record.Definition.Mode != ManagedDiskMode.CachedVhdx)
         {
@@ -161,6 +179,16 @@ public sealed partial class WindowsManagedDiskEngine
             {
                 var runtime = record.Runtime ?? new(record.ResourceId, startupSession, 1, record.Definition.Mode, ManagedDiskState.Stopped, 0, null);
                 Update(entry, record with { Runtime = runtime with { State = ManagedDiskState.Stopped, Volume = null }, StartupSession = startupSession }); return;
+            }
+            if (entry.Image is null && ManagedDiskPaths.IsMissing(record.OriginalSource.Path))
+            {
+                // Windows never keeps a disk attached without its file, so nothing is open: it can be started once the file is back, or forgotten.
+                entry.Dispose(); entry.Disk = null; entry.Paths = null;
+                var runtime = record.Runtime ?? new(record.ResourceId, startupSession, 1, record.Definition.Mode, ManagedDiskState.Stopped, 0, null);
+                Update(entry, record with { PhysicalDiskNumber = null, VolumePath = null, StartupSession = startupSession,
+                    Runtime = runtime with { State = ManagedDiskState.Stopped, Volume = null },
+                    LastError = $"Its image file is missing: {record.OriginalSource.Path}. Connect its drive or put the file back, then start the disk." });
+                return;
             }
             entry.Paths ??= ManagedDiskHostProtection.Pin(Path.GetDirectoryName(record.OriginalSource.Path)!, true);
             entry.Image ??= WindowsVirtualDisk.Open(record.OriginalSource.Path, false, false);
@@ -337,6 +365,7 @@ public sealed partial class WindowsManagedDiskEngine
     public async Task AttemptShutdownSavesAsync(IProgress<ManagedDiskProgress>? progress, CancellationToken token, Func<string?>? stopReason = null)
     {
         await mutation.WaitAsync(token);
+        shuttingDown = true;
         try
         {
             foreach (var entry in entries.Values.Where(e => e.Record.Definition.Mode == ManagedDiskMode.ImageInRam && e.Record.Definition.SaveDuringShutdown && e.Record.Runtime?.State == ManagedDiskState.Ready))

@@ -190,7 +190,7 @@ public static class WindowsManagedBrokerService
     {
         executable = Path.GetFullPath(executable);
         if (!File.Exists(executable) || executable.Contains('"')) throw new ArgumentException("A valid installed qcache executable is required.");
-        ManagedDiskHostProtection.CreateProtectedDirectory(ManagedDiskHostProtection.CatalogDirectory);
+        ManagedDiskHostProtection.CreateCatalogDirectory();
         using var manager = Manager(3);
         using var service = OpenServiceW(manager, ServiceName, 0xF01FF);
         var command = $"\"{executable}\" --managed-service-host";
@@ -301,19 +301,36 @@ public static class WindowsManagedBrokerService
     }
     public static async Task RequireUpdateReadyAsync(CancellationToken token = default)
     {
-        WindowsProviderInstallation.RequireNoLiveDisks();
-        if (Directory.Exists(ManagedDiskHostProtection.CatalogDirectory))
-            // A damaged record cannot start its disk, and RequireNoLiveDisks asks the provider itself. Its files stay.
-            foreach (var record in new ManagedDiskStore(ManagedDiskHostProtection.CatalogDirectory).List((file, ex) =>
-                Log($"Update check: virtual disk record {file} is damaged and was skipped; its files are kept: {ex.Message}")))
-                if (record.Runtime is not null && record.Runtime.State != ManagedDiskState.Stopped)
-                    throw new IOException($"Managed resource {record.ResourceId} is {record.Runtime.State}. Stop or reconcile every managed resource before updating/uninstalling; images and RAM are retained.");
+        var running = IsRunning();
+        RequireStoppedDisks(running, record => $"The virtual disk \"{record.Definition.Label}\" is not stopped ({record.Runtime!.State}). " +
+            "Stop every virtual disk in QueueCache, then retry. If one cannot be stopped, restart Windows and retry. Images and RAM are kept.");
         await StopAsync(token);
+        RequireStoppedDisks(running, record => $"The virtual disk \"{record.Definition.Label}\" changed while QueueCache's service stopped " +
+            $"({record.Runtime!.State}). Restart Windows, stop the disk in QueueCache and retry. Images and RAM are kept.");
+    }
+    private static void RequireStoppedDisks(bool serviceRunning, Func<ManagedDiskRecord, string> refusal)
+    {
         WindowsProviderInstallation.RequireNoLiveDisks();
-        if (Directory.Exists(ManagedDiskHostProtection.CatalogDirectory))
-            foreach (var record in new ManagedDiskStore(ManagedDiskHostProtection.CatalogDirectory).List())
-                if (record.Runtime is not null && record.Runtime.State != ManagedDiskState.Stopped)
-                    throw new IOException("An operation completed or requires recovery while stopping the broker. Reconcile/stop that resource before replacing files.");
+        if (!Directory.Exists(ManagedDiskHostProtection.CatalogDirectory)) return;
+        // A damaged record cannot start its disk, and RequireNoLiveDisks asks the provider itself. Its files stay.
+        foreach (var record in new ManagedDiskStore(ManagedDiskHostProtection.CatalogDirectory).List((file, ex) =>
+            Log($"Update check: virtual disk record {file} is damaged and was skipped; its files are kept: {ex.Message}")))
+            if (RefusesUpdate(record, serviceRunning, WindowsVirtualDisk.IsAttached))
+                throw new IOException(refusal(record));
+    }
+    /// <summary>Whether a disk has to be stopped before QueueCache is updated or removed. No RAM disk is live here.
+    /// Without the service nothing carries on with a disk, so after a restart its record only says what it was in the
+    /// last Windows session; what can still be there is an attached image. Refusing such a record would leave no way to
+    /// repair a QueueCache whose service cannot start.</summary>
+    internal static bool RefusesUpdate(ManagedDiskRecord record, bool serviceRunning, Func<string, bool> isAttached) =>
+        record.Runtime is { State: not ManagedDiskState.Stopped } &&
+        (serviceRunning || record.Definition.Mode == ManagedDiskMode.CachedVhdx &&
+            (record.OriginalSource?.Path ?? record.Definition.ImagePath) is { } path && isAttached(path));
+    private static bool IsRunning()
+    {
+        using var manager = Manager(1); using var service = OpenServiceW(manager, ServiceName, 0x4);
+        if (service.IsInvalid) { var error = Marshal.GetLastWin32Error(); if (error == 1060) return false; throw new Win32Exception(error); }
+        return Query(service).State != Stopped;
     }
     private static ServiceHandle Manager(uint access)
     { var handle = OpenSCManagerW(null, null, access); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); return handle; }

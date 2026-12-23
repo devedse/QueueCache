@@ -106,6 +106,15 @@ public sealed class WindowsVirtualDisk : IDisposable
         return physical.ToString();
     }
 
+    /// <summary>Whether Windows has an image attached. A missing file is not: Windows never keeps a disk without it.</summary>
+    internal static bool IsAttached(string path)
+    {
+        if (ManagedDiskPaths.IsMissing(path)) return false;
+        using var image = Open(path, informationOnly: true, readOnly: true);
+        try { return image.PhysicalPath().Length != 0; }
+        catch (Win32Exception ex) when (ex.NativeErrorCode is 55 or 1167 or 2) { return false; }
+    }
+
     public void AdoptAttached() { _ = PhysicalPath(); attached = true; }
 
     public void Detach()

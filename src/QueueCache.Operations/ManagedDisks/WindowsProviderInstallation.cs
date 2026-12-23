@@ -19,9 +19,9 @@ public static class WindowsProviderInstallation
         using var set = new DeviceSet();
         var found = set.Find();
         if (found is null) return;
-        // A failed first installation can leave an unbound root node. Establish
-        // that it cannot own RAM before allowing the same installer to repair it.
-        if (set.Observe(found.Value).CanRepairUnbound) return;
+        // A failed first installation can leave an unbound root node, and an adapter can be disabled or
+        // fail to start. Establish that it cannot own RAM before allowing the installer to replace it.
+        if (set.Observe(found.Value).CanReplace) return;
         using var provider = WindowsRamDisk.Connect();
         if (provider.Enumerate().Count != 0)
             throw new IOException("Stop or recover every managed RAM disk before updating or uninstalling QueueCache. No RAM contents were discarded.");
@@ -36,7 +36,7 @@ public static class WindowsProviderInstallation
         RequireNoLiveDisks();
         using var set = new DeviceSet();
         var existing = set.Find();
-        if (existing is { } orphan && set.Observe(orphan).CanRepairUnbound)
+        if (existing is { } orphan && set.Observe(orphan).CanReplace)
         {
             Check(SetupDiCallClassInstaller(5, set.Handle, ref orphan));
             Check(SetupDiDeleteDeviceInfo(set.Handle, ref orphan));
@@ -125,9 +125,8 @@ public static class WindowsProviderInstallation
             else if (Marshal.GetLastWin32Error() != 13) throw new Win32Exception(Marshal.GetLastWin32Error());
             var result = CM_Get_DevNode_Status(out var status, out _, info.Instance, 0);
             if (result != 0 && result != 0xD) throw new IOException($"Cannot observe RAM adapter devnode status (CONFIGRET 0x{result:X}).");
-            // Only an unbound/inactive node needs module-absence proof. A bound
-            // but unavailable provider must still refuse updates.
-            if (service is not null || result == 0 && (status & 8) != 0)
+            // Only an inactive node needs module-absence proof. A started one answers for itself.
+            if (result == 0 && (status & 8) != 0)
                 return new(service, result == 0 ? status : null, result == 0xD, false, false);
             var modules = LoadedDriverInspection.Capture();
             return new(service, result == 0 ? status : null, result == 0xD, modules.Available,

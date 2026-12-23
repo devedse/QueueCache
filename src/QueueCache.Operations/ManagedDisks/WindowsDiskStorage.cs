@@ -247,7 +247,9 @@ public sealed class WindowsDiskStorage : ILogicalDisk, IDisposable
         if (GetVolumeNameForVolumeMountPointW(root, current, (uint)current.Capacity) && current.ToString().Equals(volume, StringComparison.OrdinalIgnoreCase) &&
             !DeleteVolumeMountPointW(root)) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
-    public static LockedVolume LockVolume(string volume, int expectedDisk, bool dismount = false)
+    /// <param name="force">Windows is shutting down: when files stay open, write them out and dismount the volume under them.
+    /// The programs lose their handles, but the save that Windows waits for still happens.</param>
+    public static LockedVolume LockVolume(string volume, int expectedDisk, bool dismount = false, bool force = false)
     {
         if (VolumeDisk(volume) != expectedDisk) throw new IOException("The selected volume no longer belongs to the managed disk.");
         var handle = OpenHandle(volume.TrimEnd('\\'), true);
@@ -260,9 +262,14 @@ public sealed class WindowsDiskStorage : ILogicalDisk, IDisposable
                 try { Control(handle, 0x90018, [], 0); break; }
                 catch (Win32Exception ex) when (ex.NativeErrorCode == 5)
                 {
-                    if (attempt == 20)
+                    if (attempt == (force ? 30 : 20))
                         throw new WindowsVetoException("Windows vetoed exclusive access to the volume: files are open on it or another process holds it.", ex);
-                    Thread.Sleep(250);
+                    if (attempt < 20) { Thread.Sleep(250); continue; }
+                    // The next open mounts the volume again; lock it before a program opens another file.
+                    FlushFileBuffers(handle);
+                    Control(handle, 0x90020, [], 0);
+                    handle.Dispose();
+                    handle = OpenHandle(volume.TrimEnd('\\'), true);
                 }
             }
             // A read-only volume has nothing to flush and reports ERROR_WRITE_PROTECT.

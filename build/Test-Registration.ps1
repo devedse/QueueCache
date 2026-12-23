@@ -85,6 +85,7 @@ function Open-RegistrationKey($Path, $Writable)
         "$controlSet\Services\qcachelab" { return $services.Service }
         'QueueCacheRecovery\Select' { return $selectKey }
         'SYSTEM' { return $services }
+        'SYSTEM\CurrentControlSet\Control\Session Manager\Environment' { return $environmentKey }
         $controlSet { return $services }
         default { throw "Unexpected registry access: $Path." }
     }
@@ -236,6 +237,10 @@ function Invoke-Activation([int]$Expected, [scriptblock]$AfterActivation, [strin
         if ($failure -eq 'backup') { return 'truncated' }
         return $registration
     }
+    # A failure before activation starts the virtual-disk service again, unless new drivers wait for a restart.
+    function Test-DriverRestartPending { return $failure -eq 'controller' }
+    function Get-Service($Name) { return $Name -eq 'QueueCache.ManagedDisks' }
+    function Resume-ManagedService { $trace.Add('resume') }
     $activating = $false
     $relative = 'System32\drivers\QueueCache-1.0.sys'
     $volumeFilters = Get-ClassFilters $controlSet
@@ -370,9 +375,11 @@ foreach ($case in 'fsX', 'fsY', 'fsZ', 'query', 'ambiguous', 'unreadable', 'miss
     Reset-Fixture
     Invoke-Activation 41 -Failure $case -ControllerDrive 'Y:' -BackupDrive 'Z:'
     Assert-That ($trace -notcontains 'activate' -and -not $classKey.Changes -and -not $services.Service) "Activated after staging failure $case."
+    Assert-That (($trace -contains 'resume') -eq ($case -ne 'controller')) "Wrong service state after staging failure $case."
 }
 Reset-Fixture
 Invoke-Activation 41 -Failure hive1
+Assert-That ($trace -notcontains 'resume') 'Started the service after activation began.'
 Assert-Trace "$systemFlush activate hive hive $systemFlush"
 Invoke-Activation 41 -Failure flush1
 Assert-Trace "$systemFlush activate hive fsX queryX: flushX: hive $systemFlush"
@@ -446,6 +453,34 @@ $classKey.Values.UpperFilters = [string[]]@('QCACHELAB', 'A', 'qcachelab', 'B')
 Remove-QueueCacheClassFilter (Get-ClassFilters $controlSet) (Get-FilterService $controlSet)
 Assert-FilterList (Get-ClassFilters $controlSet) @('A', 'B')
 Assert-That ($services.Service.Values.Start -eq 3) 'Uninstall did not verify demand start.'
+
+# PATH: other programs' entries and the value's type stay exactly as they are, and only a change is written.
+$start = $installer.IndexOf('function UpdatePath')
+. ([scriptblock]::Create($installer.Substring($start, $installer.IndexOf('. "$PSScriptRoot/Registration.ps1"') - $start)))
+function Join-Path($Path, $ChildPath) { return "$Path\$ChildPath" }
+function Test-Path-Update([string]$Before, [string]$Kind, [bool]$Remove, [string]$After, [int]$Writes)
+{
+    $script:environmentKey = [MemoryKey]::new()
+    if ($Kind) { $environmentKey.SetValue('Path', $Before, $Kind) }
+    $environmentKey.Changes = 0
+    UpdatePath $Remove
+    $expectedKind = if ($Kind) { $Kind } else { 'ExpandString' }
+    Assert-That ($environmentKey.Values['Path'] -ceq $After -and $environmentKey.Changes -eq $Writes -and
+        (-not $After -or "$($environmentKey.Kinds['Path'])" -eq $expectedKind)) "PATH '$Before' became '$($environmentKey.Values['Path'])' in $($environmentKey.Changes) writes."
+}
+$package = 'C:\Program Files\QueueCache'
+$env:QC_FIXTURE = $package
+$own = "$package\controller"
+Test-Path-Update '%SystemRoot%\system32;%SystemRoot%;D:\Tools' 'ExpandString' $false "%SystemRoot%\system32;%SystemRoot%;D:\Tools;$own" 1
+Test-Path-Update "%SystemRoot%;$own\;D:\Tools;" 'ExpandString' $false "%SystemRoot%;$own\;D:\Tools;" 0
+Test-Path-Update "%SystemRoot%;%QC_FIXTURE%\controller" 'ExpandString' $false "%SystemRoot%;%QC_FIXTURE%\controller" 0
+Test-Path-Update "%SystemRoot%;$own;D:\Tools" 'ExpandString' $true '%SystemRoot%;D:\Tools' 1
+Test-Path-Update '%SystemRoot%;D:\Tools;' 'String' $true '%SystemRoot%;D:\Tools;' 0
+Test-Path-Update 'D:\Tools' 'String' $false "D:\Tools;$own" 1
+Test-Path-Update '' '' $false $own 1
+$environmentKey.Unreadable = 'Path'
+Expect-Failure { UpdatePath $false } 'could not be read'
+Remove-Item Function:\Join-Path
 
 # Run recovery with a fake offline hive and a synthetic backup. The single decision is
 # supplied by the fixture, including a declined prompt and a dry run.
