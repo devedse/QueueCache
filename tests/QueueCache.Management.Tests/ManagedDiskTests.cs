@@ -134,22 +134,28 @@ internal static class ManagedDiskTests
             foreach (var folder in new[] { root, Path.Combine(root, "sub"), Path.Combine(root, "sub", "QueueCache") })
                 Check(!ManagedDiskHostProtection.OthersCanReplace(new(folder), orWrite: true), "a new folder and its new parents can only be changed by administrators");
             ApplicationFolder.Prepare(Path.Combine(root, "sub", "QueueCache")); // Again, as every update does.
-            var everyone = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null);
-            var rules = new System.Security.AccessControl.DirectorySecurity();
-            rules.AddAccessRule(new(everyone, System.Security.AccessControl.FileSystemRights.Modify, System.Security.AccessControl.InheritanceFlags.ContainerInherit |
-                System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
             var folderInfo = Directory.CreateDirectory(open);
-            folderInfo.SetAccessControl(rules);
+            OpenToEveryone(folderInfo);
             Check(ManagedDiskHostProtection.OthersCanReplace(folderInfo), "the test folder really is open to others");
             Refuses(Path.Combine(open, "QueueCache"), "Other accounts can rename");
             ApplicationFolder.Prepare(open); // Empty: protected in place.
             Check(!ManagedDiskHostProtection.OthersCanReplace(folderInfo, orWrite: true), "an empty open folder is protected");
-            folderInfo.SetAccessControl(rules);
+            OpenToEveryone(folderInfo);
             File.WriteAllText(Path.Combine(open, "other.txt"), "x");
             Refuses(open, "already holds other files");
             Check(ManagedDiskHostProtection.OthersCanReplace(folderInfo), "a refused folder keeps its permissions");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+        // A new object each time: .NET writes only what changed since it last wrote one.
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        static void OpenToEveryone(DirectoryInfo folder)
+        {
+            var everyone = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null);
+            var rules = new System.Security.AccessControl.DirectorySecurity();
+            rules.AddAccessRule(new(everyone, System.Security.AccessControl.FileSystemRights.Modify, System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            folder.SetAccessControl(rules);
+        }
         static void Refuses(string path, string reason)
         {
             try { ApplicationFolder.Prepare(path); }

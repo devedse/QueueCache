@@ -83,7 +83,8 @@ internal static class DriverSignature
                 // Leave timestamp and expiry evaluation to Windows. Only LONG zero is success.
                 var status = WinVerifyTrust(-1, in DriverActionVerify, ref data);
                 if (status != 0)
-                    throw new InvalidDataException($"Driver trust failed for {path} (catalog: {catalog ?? "none"}, 0x{status:X8}).");
+                    throw new InvalidDataException($"Driver trust failed for {path} (catalog: {catalog ?? "none"}, 0x{status:X8})." +
+                        RevocationHint((uint)status is 0x80092012 or 0x80092013 or 0x800B010E));
                 return ReadSigner(data.State, path, catalog, tag);
             }
             finally
@@ -99,6 +100,11 @@ internal static class DriverSignature
         }
     }
 
+    /// <summary>The only failure a user can solve: nothing is wrong with the driver, but Windows could not ask.</summary>
+    private static string RevocationHint(bool onlyRevocation) => onlyRevocation
+        ? " Windows could not check whether Microsoft withdrew this certificate. Connect this PC to the internet and run setup again."
+        : "";
+
     private static Facts ReadSigner(nint state, string path, string? catalog, string? tag)
     {
         var provider = state == 0 ? 0 : WTHelperProvDataFromStateData(state);
@@ -112,7 +118,8 @@ internal static class DriverSignature
         // even if local policy would otherwise tolerate them.
         var errors = Marshal.PtrToStructure<ChainContext>(info.ChainContext).ErrorStatus;
         if (errors != 0)
-            throw new InvalidDataException($"Driver chain trust errors (0x{errors:X8}).");
+            throw new InvalidDataException($"Driver chain trust errors (0x{errors:X8})." +
+                RevocationHint((errors & ~0x01000040u) == 0)); // CERT_TRUST_IS_OFFLINE_REVOCATION, _REVOCATION_STATUS_UNKNOWN.
 
         var chain = new string[info.CertificateCount];
         string subject = "";
