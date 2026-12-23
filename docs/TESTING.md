@@ -245,6 +245,10 @@ the drivers several times over.
   applying a temporary runtime profile, including for correctness runs. Its delayed
   startup initializes managed disks and reapplies saved profiles before reporting
   Running; starting a test earlier can overwrite its profile during a file oracle.
+- Check that the VM keeps its memory. A host under memory pressure takes RAM back from a VM
+  while Windows still reports the full amount. QueueCache leaves 25% of the RAM free, so a
+  suite then fails with "Not enough currently available RAM". `release-performance` needs
+  about 7 GB free on a 16 GB VM for its whole length, and a host that is not busy.
 - Close background indexers and launchers, which start again at every sign-in:
   Steam (`steam.exe -shutdown`), Everything (`Everything.exe -exit`) and its
   `Everything` service (`Stop-Service Everything`). Their disk activity fails the
@@ -457,6 +461,9 @@ no RAM reserved, and the next start must have every byte.
 Plan 240 changes only `aggregates.json`: a median now combines repeats of exactly one
 configuration. Earlier plans merged the stages of the `cache-layout` suites and the two
 write-buffer variants of `sequential-resident`. Results per case were always correct.
+Builds from 0.4.986.1 up to 0.4.995.1 cannot start a suite with measured cases, such as
+`performance` and `write-performance`: storing the case list in the manifest failed. The
+`release-performance` campaign then stops at its tenth phase.
 
 Plan 239 changes two `ordering-faults` checks that failed for reasons outside the driver:
 

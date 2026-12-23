@@ -123,6 +123,37 @@ effect are unknown; the warnings cleared after restoration. Controls and exact r
 
 ## Results, newest first
 
+<a id="second-review-speed"></a>
+### Speed check after the second review (December 23)
+
+Build 0.4.995.1 Lab, Driver Verifier off, Q: with a 2 GiB cache, next to the
+`release-performance` run of 0.4.923.1 on November 1. **No complete campaign:** other work on
+the host took the VM's memory. `release-performance` stopped in phase 5 of 11 with "Not
+enough currently available RAM"; its four correctness phases passed. The suites below ran one
+by one, so they are separate runs, and all but the first have one repetition. The host's load
+was logged every minute.
+
+| Suite | Host CPU | Result | Against November (median) |
+|---|---:|---|---|
+| `cache-recall`, 12/12 | 80% | Every hot case 100% from RAM, no disk read | 9,583-19,064 MiB/s, about half |
+| `write-performance`, 24/24 | 47% | Completed | Cached 44-87%, without a cache 31-104% |
+| `cache-recall`, 4/4, repeated | 25% | Every hot case 100% from RAM, no disk read | Re-read with recall 20,408 against 20,395 MiB/s; scan 25,546 against 24,515 without recall and 18,964 against 25,418 with it |
+| `write-performance`, the 4 cases with Idle drain and timing off, repeated | 25% | Completed | 81-95% (first run 44-80%) |
+| `ram-read-reference`, 12 cases | 26% | Completed | Direct access 100-122%; standard access 61-115% |
+| `cache-sustained`, 6/6, 120 s instead of 1,800 s | 26% | Completed | Not comparable: other length |
+
+The cache decides the same as in November: the hit rates match and hot data causes no disk
+reads. Most of the lower speed came from the busy host, because it returned when the host was
+quiet. The remaining differences are single samples on another day and give no verdict, in
+either direction.
+
+**Open:** two RAM disk cases with *standard* access were clearly below the November range:
+1 MiB sequential Q8 (11,026 against 17,732-18,267 IOPS) and 4 KiB random Q8 with 4 threads
+(434,092 against 615,326-636,748). They were measured once; the repeat was refused for lack
+of RAM. Direct access, the default, was not slower. `cache-map-cost` was not measured. Run
+`release-performance` once on the merged build while the host is quiet, and look at these two
+cases first.
+
 <a id="write-eviction"></a>
 ### Large writes into a full cache (December 22)
 
