@@ -266,8 +266,9 @@ coordinator. Update/uninstall preflight refuses live/unresolved resources before
 replacing files. Explicitly stop/reconcile resources and retry; the installer
 does not discard RAM or delete image data. If the service cannot run, a record of the last
 Windows session does not count: only a RAM disk the driver still lists or an image Windows
-still has attached does. A disabled or failed RAM adapter whose driver is not loaded holds no
-RAM either, and setup replaces it. Native provider/budget ABI mismatches
+still has attached does. A RAM adapter that is disabled in Device Manager holds no RAM either,
+nor does a failed one whose driver is not loaded, and setup replaces it. The service cannot run
+without the adapter. Native provider/budget ABI mismatches
 or a stopped/missing broker make activation unavailable with an error.
 
 Use the maintained opt-in verification suites ([testing](TESTING.md)):

@@ -82,6 +82,12 @@ internal static class ManagedDiskTests
         Check(unbound.CanReplace, "proven unbound inactive provider can be repaired");
         Check((unbound with { DevNodeStatus = null, Disconnected = true }).CanReplace, "disconnected unbound node can be repaired with module-absence proof");
         Check((unbound with { Service = "qcramdisk" }).CanReplace, "a disabled or failed adapter whose driver is not loaded can be repaired");
+        // As read on Windows: the adapter disabled in Device Manager, its driver loaded for QueueCache's service.
+        var disabled = new RamProviderRegistration("qcramdisk", 0x01802401, false, true, true, 22);
+        Check(disabled.CanReplace && (disabled with { ModulesObserved = false }).CanReplace, "a disabled adapter without a driver attached can be repaired although the driver is loaded");
+        foreach (var blocked in new[] { disabled with { DevNodeStatus = 0x0180240B }, disabled with { DevNodeStatus = 0x01802403 }, disabled with { DevNodeStatus = 0x01802501 },
+            disabled with { Problem = 10 }, disabled with { Problem = null }, disabled with { DevNodeStatus = null } })
+            Check(!blocked.CanReplace, "an adapter that is started, waits for a restart, failed or cannot be read may still hold RAM while its driver is loaded");
         foreach (var service in new[] { null, "qcramdisk" })
         {
             var node = unbound with { Service = service };

@@ -123,14 +123,15 @@ public static class WindowsProviderInstallation
                 if (service.Length == 0) throw new InvalidDataException("Empty RAM adapter service binding.");
             }
             else if (Marshal.GetLastWin32Error() != 13) throw new Win32Exception(Marshal.GetLastWin32Error());
-            var result = CM_Get_DevNode_Status(out var status, out _, info.Instance, 0);
+            var result = CM_Get_DevNode_Status(out var status, out var problem, info.Instance, 0);
             if (result != 0 && result != 0xD) throw new IOException($"Cannot observe RAM adapter devnode status (CONFIGRET 0x{result:X}).");
-            // Only an inactive node needs module-absence proof. A started one answers for itself.
-            if (result == 0 && (status & 8) != 0)
-                return new(service, result == 0 ? status : null, result == 0xD, false, false);
+            // Only an inactive node needs module-absence proof. A started one answers for itself, a disabled one has no driver.
+            var node = new RamProviderRegistration(service, result == 0 ? status : null, result == 0xD, false, false, result == 0 ? problem : null);
+            if (result == 0 && (status & 8) != 0 || node.DisabledWithoutDriver)
+                return node;
             var modules = LoadedDriverInspection.Capture();
-            return new(service, result == 0 ? status : null, result == 0xD, modules.Available,
-                modules.Modules.Any(module => Path.GetFileName(module.ModulePath).Equals("qcramdisk.sys", StringComparison.OrdinalIgnoreCase)));
+            return node with { ModulesObserved = modules.Available,
+                ProviderModuleLoaded = modules.Modules.Any(module => Path.GetFileName(module.ModulePath).Equals("qcramdisk.sys", StringComparison.OrdinalIgnoreCase)) };
         }
         public void Dispose() { if (!SetupDiDestroyDeviceInfoList(Handle)) throw new Win32Exception(Marshal.GetLastWin32Error()); }
     }
