@@ -321,6 +321,11 @@ try
     # The installer's own checks, on this PC: the package as setup will see it.
     Assert-PackageDrivers $stage (Get-Content -LiteralPath (Join-Path $stage 'build-info.json') -Raw | ConvertFrom-Json)
     $signatures = @(Assert-ProductionDrivers $stage)
+    # Setup continues on a PC that cannot find out whether a certificate was withdrawn. A release is not made that way.
+    if (@($signatures | Where-Object { -not $_.revocationChecked }).Count)
+    {
+        throw 'Windows could not find out whether a driver certificate was withdrawn. Assemble the package on a PC with internet access.'
+    }
     Write-Host 'Production checks passed: Microsoft driver signatures valid on this PC without test signing; catalogs list each driver and INF.'
     Get-ChildItem $stage -File -Recurse | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object FullName | ForEach-Object {
         '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, [IO.Path]::GetRelativePath($stage, $_.FullName)

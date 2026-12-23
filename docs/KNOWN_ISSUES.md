@@ -67,7 +67,8 @@ the record even when a later run passed.
 | Uninstall removed the driver and caches before asking for confirmation | ✅ | After 0.4.990.1. Choosing No now changes nothing. |
 | Setup could neither update, repair nor remove QueueCache when the RAM disk adapter was disabled, or when its service could not start and a virtual disk started with Windows | ✅ | After 0.4.990.1. Setup replaces an adapter that is proven to hold no RAM, and ignores what a disk was in an earlier Windows session. It also says which disk to stop, and how to go on when the service that should stop it does not run. |
 | QueueCache installed outside Program Files let every user replace a program that Windows runs as SYSTEM | ✅ | After 0.4.990.1. Setup creates a protected folder, or refuses one it cannot protect. An existing installation is protected at its next update; if a folder above it can still be changed by others, setup says so and continues. An installation in Program Files was never affected. |
-| Other setup corrections | ✅ | After 0.4.990.1. PATH entries of other programs keep their variables. A compressed system drive no longer stops driver setup halfway. Cancelling setup starts the virtual-disk service again. A Stable install without internet access says what is missing. |
+| Stable setup needed internet access | ✅ | After 0.4.998.1. Windows checks with a list from Microsoft whether a driver certificate was withdrawn. Setup refused when that list was a few days old and the PC was offline, or when certificate updates are switched off. It now continues and says so. A certificate known to be withdrawn, a changed file and any other signature problem are still refused. |
+| Other setup corrections | ✅ | After 0.4.990.1. PATH entries of other programs keep their variables. A compressed system drive no longer stops driver setup halfway. Cancelling setup starts the virtual-disk service again. |
 | A virtual disk with a failed start or a missing image file could not be started, forgotten or updated | ✅ | After 0.4.990.1. It is now Stopped and says why. A damaged operation record of one disk is written again instead of blocking that disk. |
 | A program with an open file on an image-in-RAM disk could prevent its save at shutdown | ✅ | After 0.4.990.1. At shutdown, after 5 seconds of asking, the service dismounts the volume, as Windows does moments later. |
 | A saved cache did not come back when Windows gave its volume another letter | ✅ | After 0.4.990.1. Saved settings follow the volume. |
@@ -864,7 +865,6 @@ The review of 23 December 2026 found these, all but one by reading the code. Non
 | A program without administrator rights creates QueueCache's lock name first | QueueCache's settings wait until that program ends. It gains nothing. |
 | A program without administrator rights sends an unknown command to a RAM disk | Direct access of that disk turns off until its next start. The data stays right and Standard access continues. |
 | `qcache disk stop --discard` or `disk format` in the same moment as Windows writes to that disk | The command is refused and changes nothing. Running it again works. Seen once in a test. |
-| A Stable install on a PC without internet access | Setup stops, because Windows cannot ask Microsoft whether the driver certificate is still valid. |
 
 ## Not yet proven
 
@@ -2272,7 +2272,22 @@ dumps. [Measurements](PERFORMANCE.md#second-review-speed).
 
 Not tested with a power cut on Windows: the first flush after enabling. Not exercised on
 Windows: setup's folder protection in a real installation outside Program Files (a Windows
-test in CI covers the folder rules), and a Stable installation without internet access.
+test in CI covers the folder rules), and a complete Stable installation without internet
+access, which needs a newly signed driver set.
+
+**Setup's driver check without internet (2026-12-23).** On the VM with the drivers Microsoft
+signed for 0.4.968.1, with name resolution cut off and Windows' revocation list aged or removed:
+
+| PC | Before | Now |
+|---|---|---|
+| Offline, list of the same day | Accepted | Not measured |
+| Offline, list 3, 6, 8, 12, 20 or 90 days old | Refused | Not measured; same path as the next row |
+| Never online | Refused | All 8 checks accepted in 1 s, 25 s on a network that never answers |
+| Certificate updates off by policy, revocation list unreachable | Refused | Accepted, 2 s per check, 10 s on a network that never answers |
+| Offline, changed SYS or test-signed SYS | Not measured | Refused (`0x80096010`, `0x800B0109`) |
+
+Online, revocation was checked for all 8. Not tested: a certificate that Microsoft really
+withdrew; host tests cover that decision.
 
 **VM, 0.4.986.1 and 0.4.988.1 Lab (2026-12-22).** The driver source is the same in both
 builds. On 0.4.986.1, with Driver Verifier `0x209bb` on both drivers and matching loaded

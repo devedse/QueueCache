@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32.SafeHandles;
+using QueueCache.Operations;
 
 namespace QueueCache.Cli;
 
@@ -16,7 +17,7 @@ internal static class DriverSignature
     private const uint StateVerify = 1, StateClose = 2;
 
     internal sealed record Facts(string Path, string? Catalog, string? MemberTag, string Subject,
-        string Thumbprint, string[] Usages, string[] Chain, DateTime VerifiedAsOfUtc)
+        string Thumbprint, string[] Usages, string[] Chain, DateTime VerifiedAsOfUtc, bool RevocationChecked)
     {
         public string Status => "Valid";
     }
@@ -64,14 +65,24 @@ internal static class DriverSignature
         }
     }
 
+    /// <summary>
+    /// Asks Windows with revocation checking. When the only thing missing is the answer whether the certificate was
+    /// withdrawn, asks again without that question, so setup also works without internet access. The facts say so.
+    /// </summary>
     private static Facts VerifySubject<T>(T subject, uint choice, string path, string? catalog, string? tag)
+        where T : struct =>
+        Evaluate(subject, choice, path, catalog, tag, revocation: true) ??
+        Evaluate(subject, choice, path, catalog, tag, revocation: false)!;
+
+    /// <summary>The verified signer, or null when only the revocation status is unknown. Throws on anything else.</summary>
+    private static Facts? Evaluate<T>(T subject, uint choice, string path, string? catalog, string? tag, bool revocation)
         where T : struct
     {
         var data = new TrustData
         {
             Size = Marshal.SizeOf<TrustData>(), UIChoice = 2, // WTD_UI_NONE
-            RevocationChecks = 1, // WTD_REVOKE_WHOLECHAIN
-            ProviderFlags = 0x80, // WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+            RevocationChecks = revocation ? 1u : 0, // WTD_REVOKE_WHOLECHAIN or WTD_REVOKE_NONE
+            ProviderFlags = revocation ? 0x80u : 0x10, // WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT or _CHECK_NONE
             Choice = choice, StateAction = StateVerify,
             Subject = Marshal.AllocHGlobal(Marshal.SizeOf<T>())
         };
@@ -82,10 +93,11 @@ internal static class DriverSignature
             {
                 // Leave timestamp and expiry evaluation to Windows. Only LONG zero is success.
                 var status = WinVerifyTrust(-1, in DriverActionVerify, ref data);
+                if (revocation && DriverTrust.OnlyRevocationUnanswered((uint)status, ReadChainErrors(data.State)))
+                    return null;
                 if (status != 0)
-                    throw new InvalidDataException($"Driver trust failed for {path} (catalog: {catalog ?? "none"}, 0x{status:X8})." +
-                        RevocationHint((uint)status is 0x80092012 or 0x80092013 or 0x800B010E));
-                return ReadSigner(data.State, path, catalog, tag);
+                    throw new InvalidDataException($"Driver trust failed for {path} (catalog: {catalog ?? "none"}, 0x{status:X8}).");
+                return ReadSigner(data.State, path, catalog, tag, revocation);
             }
             finally
             {
@@ -100,12 +112,17 @@ internal static class DriverSignature
         }
     }
 
-    /// <summary>The only failure a user can solve: nothing is wrong with the driver, but Windows could not ask.</summary>
-    private static string RevocationHint(bool onlyRevocation) => onlyRevocation
-        ? " Windows could not check whether Microsoft withdrew this certificate. Connect this PC to the internet and run setup again."
-        : "";
+    /// <summary>The error status of the only signer's chain, or null when there is no such chain.</summary>
+    private static uint? ReadChainErrors(nint state)
+    {
+        var provider = state == 0 ? 0 : WTHelperProvDataFromStateData(state);
+        var signer = provider == 0 ? 0 : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+        if (signer == 0 || WTHelperGetProvSignerFromChain(provider, 1, false, 0) != 0) return null;
+        var chain = Marshal.PtrToStructure<ProviderSigner>(signer).ChainContext;
+        return chain == 0 ? null : Marshal.PtrToStructure<ChainContext>(chain).ErrorStatus;
+    }
 
-    private static Facts ReadSigner(nint state, string path, string? catalog, string? tag)
+    private static Facts ReadSigner(nint state, string path, string? catalog, string? tag, bool revocation)
     {
         var provider = state == 0 ? 0 : WTHelperProvDataFromStateData(state);
         var signer = provider == 0 ? 0 : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
@@ -114,12 +131,10 @@ internal static class DriverSignature
         var info = Marshal.PtrToStructure<ProviderSigner>(signer);
         if (info.Error != 0 || info.CertificateCount < 2 || info.ChainContext == 0)
             throw new InvalidDataException($"Invalid driver signer chain (0x{info.Error:X8}).");
-        // Reject unresolved chain errors (including unknown/offline revocation)
-        // even if local policy would otherwise tolerate them.
+        // Reject unresolved chain errors even if local policy would otherwise tolerate them.
         var errors = Marshal.PtrToStructure<ChainContext>(info.ChainContext).ErrorStatus;
         if (errors != 0)
-            throw new InvalidDataException($"Driver chain trust errors (0x{errors:X8})." +
-                RevocationHint((errors & ~0x01000040u) == 0)); // CERT_TRUST_IS_OFFLINE_REVOCATION, _REVOCATION_STATUS_UNKNOWN.
+            throw new InvalidDataException($"Driver chain trust errors (0x{errors:X8}).");
 
         var chain = new string[info.CertificateCount];
         string subject = "";
@@ -141,7 +156,7 @@ internal static class DriverSignature
             }
         }
         long time = ((long)info.TimeHigh << 32) | info.TimeLow;
-        return new(path, catalog, tag, subject, chain[0], usages, chain, DateTime.FromFileTimeUtc(time));
+        return new(path, catalog, tag, subject, chain[0], usages, chain, DateTime.FromFileTimeUtc(time), revocation);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

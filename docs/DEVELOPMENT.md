@@ -521,8 +521,11 @@ A failed check in the script exits 41 before setup backs up or changes the regis
 Assembly and setup use the packaged controller's Windows driver trust checks
 (`DRIVER_ACTION_VERIFY`). Each SYS and CAT must pass as a file, then the exact
 SYS and INF must pass as SHA-256 members of the supplied CAT. Windows evaluates
-timestamps and revocation. Setup applies the EKU and root rules to the signer
-from each verified transaction. A root rollover requires publisher review and
+timestamps and revocation. When Windows cannot find out whether a certificate was
+withdrawn (a PC that is offline, or with certificate updates switched off), setup asks
+again without that question, prints a line about it and continues; a known revocation
+stays refused (`DriverTrust`). The assembler requires the answer. Setup applies the
+EKU and root rules to the signer from each verified transaction. A root rollover requires publisher review and
 an explicit update to `Get-SignatureRefusal`. The unsigned CAB and Lab checks
 only look up catalog member tags and compare image identity.
 

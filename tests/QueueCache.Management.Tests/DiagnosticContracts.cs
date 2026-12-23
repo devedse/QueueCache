@@ -38,6 +38,17 @@ internal static class DiagnosticContracts
             try { action(); } catch (InvalidDataException) { return; }
             throw new Exception("Expected diagnostic evidence rejection.");
         }
+        // Setup continues without an answer about revocation, never past a known one or another defect.
+        foreach (var unanswered in new uint[] { 0x80092012, 0x80092013, 0x800B010E })
+            Check(DriverTrust.OnlyRevocationUnanswered(unanswered, 0x01000040) && DriverTrust.OnlyRevocationUnanswered(unanswered, 0) &&
+                !DriverTrust.OnlyRevocationUnanswered(unanswered, 0x01000044) && !DriverTrust.OnlyRevocationUnanswered(unanswered, null),
+                "an unanswered revocation question is accepted, a known revocation or a missing chain is not");
+        Check(DriverTrust.OnlyRevocationUnanswered(0, 0x01000040) && DriverTrust.OnlyRevocationUnanswered(0, 0x40) &&
+            !DriverTrust.OnlyRevocationUnanswered(0, 0) && !DriverTrust.OnlyRevocationUnanswered(0, 0x4) &&
+            !DriverTrust.OnlyRevocationUnanswered(0, 0x01000060) && !DriverTrust.OnlyRevocationUnanswered(0, null),
+            "chain errors other than an unknown revocation status stay refused");
+        foreach (var final in new uint[] { 0x800B010C, 0x800B0109, 0x800B0101, 0x800B0100, 0x80096010, 0x800B0111 })
+            Check(!DriverTrust.OnlyRevocationUnanswered(final, 0x01000040), $"trust status {final:X8} is final");
         Check(VerificationPlan.Version == 242, "plan 242 rewrites disk images with new bytes in every sector and corrects two published rates");
         RunDisableRetryContracts(Check, Reject);
         var managedOwner = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");

@@ -93,7 +93,7 @@ for ($index = 1; $index -lt $order.Count; $index++)
 }
 Assert-That (@([regex]::Matches($main, 'TestSigningActive')).Count -eq 1 -and @([regex]::Matches($main, 'Import-Certificate')).Count -eq 2 -and
     @([regex]::Matches($main, 'Assert-ProductionDrivers')).Count -eq 1) 'Install-Driver.ps1 checks test signing once (lab), imports only in the lab block and runs the production checks once'
-Assert-That ($main -match "(?s)if \(\`$signing -ceq 'lab'\)\n    \{\n        \`$signature = Get-AuthenticodeSignature -LiteralPath \`$source\n.*?\n    \}\n    else\n    \{\n[^\n]*\n        Assert-ProductionDrivers \`$package \| Out-Null\n") 'Production packages take the production checks instead of the lab thumbprint'
+Assert-That ($main -match "(?s)if \(\`$signing -ceq 'lab'\)\n    \{\n        \`$signature = Get-AuthenticodeSignature -LiteralPath \`$source\n.*?\n    \}\n    else\n    \{\n[^\n]*\n        \`$signatures = @\(Assert-ProductionDrivers \`$package\)\n") 'Production packages take the production checks instead of the lab thumbprint'
 
 # --- Setup's checks, for real.
 . "$PSScriptRoot/SetupChecks.ps1"
@@ -353,6 +353,7 @@ try
     $calls = [Collections.Generic.List[string]]::new()
     $failure = ''
     $refused = ''
+    $unanswered = ''
     function Invoke-TestVerifier([string]$Command, [string]$Path, [string]$Catalog)
     {
         if ($Command -cne '--verify-driver-signature') { throw "Wrong command $Command" }
@@ -373,12 +374,14 @@ try
         $facts | Add-Member NoteProperty Catalog $Catalog
         $facts | Add-Member NoteProperty MemberTag $(if ($Catalog) { 'A' * 64 })
         $facts | Add-Member NoteProperty VerifiedAsOfUtc '2026-01-01T00:00:00Z'
+        $facts | Add-Member NoteProperty RevocationChecked ($key -ne $unanswered)
         if ($failure -eq 'path') { $facts.Path = 'other.sys' }
         if ($failure -eq 'catalog') { $facts.Catalog = 'other.cat' }
         if ($failure -eq 'tag') { $facts.MemberTag = $null }
+        if ($failure -eq 'revocation') { $facts.RevocationChecked = $null }
         return $facts | ConvertTo-Json -Compress
     }
-    foreach ($failure in 'empty', 'exit', 'path', 'catalog', 'tag')
+    foreach ($failure in 'empty', 'exit', 'path', 'catalog', 'tag', 'revocation')
     {
         Assert-Rejected { Get-SignatureFacts Invoke-TestVerifier $inf ([IO.Path]::ChangeExtension($inf, '.cat')) } '*driver verification*' "Invalid verifier answer: $failure"
     }
@@ -414,6 +417,12 @@ try
         'qcramdisk.sys', 'qcramdisk.cat', 'qcramdisk.sys/member', 'qcramdisk.inf/member')
     Assert-That (($calls -join ',') -ceq ($expected -join ',') -and $records.Count -eq 8 -and
         $records[7].catalog -ceq 'ramdisk/qcramdisk.cat' -and $records[7].memberTag -ceq ('A' * 64)) 'Four independent trust decisions and records per driver'
+    Assert-That (-not @($records | Where-Object { -not $_.revocationChecked }).Count) 'Every record says that revocation was checked'
+    # Without an answer about revocation setup continues and says so; the assembler refuses (its text is checked below).
+    $unanswered = 'qcramdisk.cat'
+    $offline = @(Assert-ProductionDrivers $package | Where-Object { -not $_.revocationChecked })
+    Assert-That ($offline.Count -eq 1 -and $offline[0].path -ceq 'ramdisk/qcramdisk.cat') 'A PC without internet access passes and the record says what is missing'
+    $unanswered = ''
     foreach ($key in $expected)
     {
         $refused = $key
@@ -468,6 +477,7 @@ try
         $workflow -match 'release/\*\*/\*-attestation-unsigned\.cab') 'Beta and alpha pre-releases carry their submission; only the signed job publishes Stable'
     Assert-That ($assembler -notmatch '(?i)signtool|Set-AuthenticodeSignature|Import-Certificate|Import-PfxCertificate|New-SelfSignedCertificate|Cert:\\') 'The assembler signs and trusts nothing'
     $mainAssembly = $assembler.Substring((Get-IndexOf $assembler "`n`$cab = (Resolve-Path"))
+    Assert-That ($mainAssembly -match '(?s)\$signatures = @\(Assert-ProductionDrivers \$stage\)\r?\n[^\n]*\n    if \(@\(\$signatures \| Where-Object \{ -not \$_\.revocationChecked \}\)\.Count\)\r?\n    \{\r?\n        throw ') 'A release needs an answer about revocation'
     $steps = @('$manifest = Read-SubmissionManifest $cab', '$applicationMetadata = Assert-ApplicationPackage $application',
         '$head -cne $applicationMetadata.commit -or $changes', 'Assert-DriverSources $root $manifest.commit $head', 'Assert-SubmittedFiles $submitted $manifest',
         'Assert-ReturnedDrivers $returned $submitted', 'Test-DriverSymbols.ps1', 'Test-DriverVariant.ps1" -Variant Distribution',

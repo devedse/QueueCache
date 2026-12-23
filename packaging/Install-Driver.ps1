@@ -283,7 +283,7 @@ function Get-SignatureFacts([string]$Controller, [string]$Path, [string]$Catalog
     $facts = $reply | ConvertFrom-Json
     if ($facts -isnot [pscustomobject] -or $facts.Path -cne $Path -or [string]$facts.Catalog -cne $Catalog -or
         ($Catalog -and [string]$facts.MemberTag -cnotmatch '^[0-9A-F]{64}$') -or (-not $Catalog -and $facts.MemberTag) -or
-        -not $facts.VerifiedAsOfUtc)
+        -not $facts.VerifiedAsOfUtc -or $facts.RevocationChecked -isnot [bool])
     {
         throw "Invalid driver verification result for $Path (catalog '$Catalog')."
     }
@@ -316,6 +316,8 @@ function Get-SignatureRefusal([string]$Name, $Facts)
 # R13a: verify both embedded signatures and both members independently. Keep the
 # inputs open read-only across the four transactions. Return their actual signers
 # for the assembly record, without querying signature information a second time.
+# revocationChecked is false when Windows could not find out whether a certificate was
+# withdrawn, as on a PC without internet access; a known revocation is refused.
 function Assert-ProductionDrivers([string]$Package)
 {
     $verifier = Join-Path $Package 'controller/qcache.exe'
@@ -346,7 +348,8 @@ function Assert-ProductionDrivers([string]$Package)
                 [ordered]@{ path = "$($driver[0])/$($driver[1]).$($check[0])"; status = $facts.Status
                     catalog = $(if ($check[1]) { "$($driver[0])/$($driver[1]).cat" }); memberTag = $facts.MemberTag
                     signer = $facts.Subject; thumbprint = $facts.Thumbprint; usages = @($facts.Usages)
-                    chain = @($facts.Chain); verifiedAsOfUtc = $facts.VerifiedAsOfUtc }
+                    chain = @($facts.Chain); verifiedAsOfUtc = $facts.VerifiedAsOfUtc
+                    revocationChecked = $facts.RevocationChecked }
             }
         }
         finally
@@ -805,8 +808,12 @@ try
     else
     {
         # Stabilization R13: Microsoft's signatures, valid without test signing; no certificate is trusted.
-        Assert-ProductionDrivers $package | Out-Null
+        $signatures = @(Assert-ProductionDrivers $package)
         Write-Output 'Production drivers verified: Microsoft driver signatures, catalogs and chain.'
+        if (@($signatures | Where-Object { -not $_.revocationChecked }).Count)
+        {
+            Write-Output 'Windows could not find out whether Microsoft withdrew a driver certificate, for example because this PC is offline. Setup continues.'
+        }
     }
     $volumeFilters = Get-ClassFilters $controlSet
     $previousService = Get-FilterService $controlSet

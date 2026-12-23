@@ -165,8 +165,12 @@ SHA-256 tags for each supplied CAT's SYS and INF. On disposable copies check
 an edited INF, swapped catalog, damaged embedded signature with an unchanged
 image digest, and a catalog-only SYS. Exercise the trust checks directly so
 earlier checksum failures cannot mask them. Require refusal on Windows trust
-errors, including expiry without a valid timestamp, revocation or unavailable
-revocation evidence. Keep untested cases open. Record compiler and static
+errors, including expiry without a valid timestamp and revocation. Without an answer
+about revocation setup must continue and say so, and assembly must refuse. To test that,
+cut name resolution (a temporary NRPT rule for `.`) and remove the values under
+`HKLM\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\AutoUpdate` after saving them: the
+hosts file does not block these addresses, and a recent list hides the case. Keep untested
+cases open. Record compiler and static
 analysis results separately from InfVerif and verify the actual loaded hashes.
 
 For each native driver, `build/Build-DriverPackages.ps1` checks the version, the build
