@@ -78,7 +78,7 @@
                     IsVisible="{Binding Warning, Converter={x:Static ObjectConverters.IsNotNull}}" />
       <ui:FAInfoBar Name="NoticeBar" Message="{Binding NoticeText}" IsClosable="True" IsOpen="{Binding HasNotice, Mode=TwoWay}" IsVisible="{Binding HasNotice}"
                     Severity="{Binding NoticeSeverity, Converter={x:Static fmt:Converters.Severity}}" />
-      <ProgressBar Name="StartupProgress" IsIndeterminate="{Binding StartingCache}" IsVisible="{Binding StartingCache}"
+      <ProgressBar Name="StartupProgress" IsIndeterminate="{Binding StartupPending}" IsVisible="{Binding StartupPending}"
                    AutomationProperties.Name="Restoring saved cache settings" />
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12"
             IsVisible="{Binding Description, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">

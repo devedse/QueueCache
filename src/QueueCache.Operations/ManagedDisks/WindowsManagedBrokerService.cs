@@ -77,7 +77,7 @@ public static class WindowsManagedBrokerService
         var heartbeat = HeartbeatAsync(heartbeatDone.Token);
         try
         {
-            using var provider = WindowsRamDisk.Connect();
+            using var provider = await ConnectProviderAsync();
             var session = provider.StartupSession();
             using var engine = new WindowsManagedDiskEngine(session.BootEpoch, session.WriteGeneration);
             await engine.InitializeAsync(new ServiceProgress());
@@ -104,6 +104,30 @@ public static class WindowsManagedBrokerService
             }
         }
         finally { heartbeatDone.Cancel(); await heartbeat; }
+    }
+    /// <summary>The service starts together with Windows, so its driver's adapter may not answer yet: tried again until
+    /// Windows has run for two minutes. Later a missing adapter is an error at once.</summary>
+    private static async Task<WindowsRamDisk> ConnectProviderAsync()
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            WindowsRamDisk? provider = null;
+            try
+            {
+                provider = WindowsRamDisk.Connect();
+                _ = provider.StartupSession();
+                return provider;
+            }
+            catch (Exception ex) when (ex is IOException or Win32Exception)
+            {
+                provider?.Dispose();
+                if (Environment.TickCount64 >= 120_000)
+                    throw;
+                if (attempt == 0)
+                    Log("Waiting for the RAM disk driver: " + ex.Message);
+                await Task.Delay(500);
+            }
+        }
     }
     /// <summary>Stop, shutdown and preshutdown stop the broker. Until October 2026 the preshutdown code was
     /// written as 16 (TIMECHANGE), so Windows' preshutdown control went unanswered: every shutdown waited
@@ -219,7 +243,9 @@ public static class WindowsManagedBrokerService
     internal static readonly TimeSpan ShutdownSaveLimit = TimeSpan.FromMinutes(58), StallLimit = TimeSpan.FromMinutes(3);
     private static void Configure(ServiceHandle service)
     {
-        var delayed = 1U; Check(ChangeServiceConfig2W(service, 3, ref delayed));
+        // Not delayed: Windows starts a delayed service about two minutes late, and caches are off until then.
+        // Up to 0.4.1005.1 it was delayed, so an update has to turn that off.
+        var delayed = 0U; Check(ChangeServiceConfig2W(service, 3, ref delayed));
         var preshutdown = PreshutdownTimeoutMs; Check(ChangeServiceConfig2W(service, 7, ref preshutdown));
     }
     /// <summary>Cancels the shutdown saves when no progress was reported for the stall limit or, with
@@ -301,13 +327,13 @@ public static class WindowsManagedBrokerService
     }
     public static async Task RequireUpdateReadyAsync(CancellationToken token = default)
     {
-        // Windows starts the service about two minutes after it started itself. Until then the disks that start with it
-        // are not there yet, but would appear while setup replaces files.
+        // Windows is still starting its services. The disks that start with ours are not there yet, but would appear
+        // while setup replaces files.
         var waiting = IsWaitingForWindows();
         var running = waiting || IsRunning();
         if (waiting)
             RequireStoppedDisks(running, record => $"Windows has not started QueueCache's service since the last restart, and the virtual disk \"{record.Definition.Label}\" " +
-                "may start with it. Wait two minutes, stop every virtual disk in QueueCache, then retry. Images and RAM are kept.");
+                "may start with it. Wait until QueueCache no longer shows Starting, stop every virtual disk in it, then retry. Images and RAM are kept.");
         RequireStoppedDisks(running, record => !running ? $"The image of the virtual disk \"{record.Definition.Label}\" is still attached." + WithoutService : $"The virtual disk \"{record.Definition.Label}\" is not stopped ({record.Runtime!.State}). " +
             "Stop every virtual disk in QueueCache, then retry. If one cannot be stopped, restart Windows and retry. Images and RAM are kept.");
         await StopAsync(token);

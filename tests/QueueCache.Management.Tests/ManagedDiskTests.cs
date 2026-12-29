@@ -211,6 +211,14 @@ internal static class ManagedDiskTests
         var runtime = new ManagedDiskRuntime(definition.ResourceId, Guid.NewGuid(), 1, definition.Mode, ManagedDiskState.Ready, 0, null);
         var record = new ManagedDiskRecord(definition, runtime, OriginalSource: image, PhysicalDiskNumber: 7);
         ManagedDiskStartup.RequireAttachedImageIdentity(record, image, 7, definition.CapacityBytes, 512);
+        // The service starts with Windows, possibly before the drive with the image is there.
+        Check(ManagedDiskStartup.MissingPath(record, _ => true) == image.Path && ManagedDiskStartup.MissingPath(record, _ => false) is null,
+            "a disk whose image is not there yet waits for it");
+        var inRam = record with { Definition = definition with { Mode = ManagedDiskMode.ImageInRam, CheckpointDirectory = @"S:\Saves\Disk" }, OriginalSource = null,
+            CommittedImage = new(image, null, null) };
+        Check(ManagedDiskStartup.MissingPath(inRam, path => path == image.Path) == image.Path && ManagedDiskStartup.MissingPath(inRam, path => path == @"S:\") == @"S:\" &&
+            ManagedDiskStartup.MissingPath(inRam, path => path == @"S:\Saves\Disk") is null, "an image kept in RAM also waits for the drive its saves go to, not for the folder");
+        Check(ManagedDiskStartup.MissingPath(record with { Definition = definition with { Mode = ManagedDiskMode.EphemeralRam } }, _ => true) is null, "a plain RAM disk needs no drive");
         Throws<IOException>(() => ManagedDiskStartup.RequireAttachedImageIdentity(record, image with { FileIdentity = "host|foreign-file" }, 7, definition.CapacityBytes, 512));
         Throws<IOException>(() => ManagedDiskStartup.RequireAttachedImageIdentity(record, image with { DiskId = Guid.NewGuid() }, 7, definition.CapacityBytes, 512));
         Throws<IOException>(() => ManagedDiskStartup.RequireAttachedImageIdentity(record, image, 8, definition.CapacityBytes, 512));

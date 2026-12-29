@@ -68,6 +68,12 @@ internal static class CacheTests
         var c = monitor.Volumes.Single(v => v.Volume.Volume == "C:");
         Check(!c.CanDismissRestore && c.StatusText == "Waiting for RAM" && c.ShowStatus && c.Description.Contains($"until {until.ToLocalTime():HH:mm}"),
             "a saved cache that waits for free RAM at startup says until when it retries");
+        volumes.Restores.Add(new("R:", volumes.Volumes.Single(v => v.Volume == "R:").VolumeId, ProfileRestoreState.WaitingForVolume, "", DateTime.UtcNow, until));
+        Settle(monitor.RefreshAsync());
+        var locked = monitor.Volumes.Single(v => v.Volume.Volume == "R:");
+        Check(locked.StatusText == "Waiting for disk" && locked.Description.Contains("locked") && locked.Description.Contains($"until {until.ToLocalTime():HH:mm}"),
+            "a saved cache on a volume Windows cannot read yet says what it waits for");
+        volumes.Restores.RemoveAt(2);
         volumes.Restores[0] = volumes.Restores[0] with { State = ProfileRestoreState.NotRestored, Detail = "RAM stayed short for 10 minutes after startup.", RetryUntilUtc = null };
         Settle(monitor.RefreshAsync());
         Check(c.StatusText == "Not restored" && c.Description.EndsWith("RAM stayed short for 10 minutes after startup."),
@@ -126,33 +132,29 @@ internal static class CacheTests
         var dialogs = new FakeDialogs();
         var monitor = new DashboardMonitor(volumes, new DiskFixture(), dialogs, () => now, () => 8UL << 30,
             usedLetters: () => new HashSet<char>());
-        var uptime = TimeSpan.FromSeconds(45.9);
-        monitor.WindowsUptime = () => uptime;
         Settle(monitor.RefreshAsync());
         var c = monitor.Volumes.Single(v => v.Volume.Volume == "C:");
         var q = monitor.Volumes.Single(v => v.Volume.Volume == "Q:");
         var s = monitor.Volumes.Single(v => v.Volume.Volume == "S:");
-        Check(c.StartupPending && !c.StartingCache && !c.CanEdit && !c.ShowAddCache && c.ShowStatus &&
-            c.KindText.Contains("Strict") && c.Description.Contains("Windows") && monitor.HealthWord == "Waiting",
-            "delayed automatic startup shows the saved cache before the service clears old results");
+        Check(c.StartupPending && c.StatusText == "Starting" && !c.CanEdit && !c.ShowAddCache && c.ShowStatus &&
+            c.KindText.Contains("Strict") && c.Description.Contains("restoring your saved settings") && monitor.HealthWord == "Starting",
+            "a saved cache shows Starting before the service clears old results");
         Settle(c.EditCacheCommand.ExecuteAsync(null));
         Check(dialogs.LastCacheEditor is null && q.HasCache && !q.StartupPending && s.CanEdit && !s.StartupPending,
             "pending Add is guarded, live state wins, and a different disk at a saved letter remains usable");
-        Check(c.StatusText == "Waiting 45 s" && c.Description.Contains("It has been 45 seconds so far."), "the wait says how long it has lasted");
-        uptime = TimeSpan.FromSeconds(61);
         Settle(monitor.TickAsync());
         Check(volumes.StartupChecks == 1, "fast dashboard updates do not repeatedly query Windows startup");
-        Check(c.StatusText == "Waiting 61 s", "every update counts on without asking Windows again");
-        Check(VolumeViewModel.WaitingForWindows(TimeSpan.FromSeconds(1)).Description.Contains("been 1 second so far") &&
-            VolumeViewModel.WaitingForWindows(TimeSpan.FromHours(3)) is { Status: "Waiting" } late && late.Description.Contains("longer than usual") && !late.Description.Contains("second"),
-            "an unusually long wait says so instead of counting");
         volumes.Startup = BrokerStartup.Starting;
         now += TimeSpan.FromSeconds(2);
         Settle(monitor.TickAsync());
-        Check(c.StartingCache && !c.IsBusy && monitor.HealthWord == "Starting", "service startup does not prevent closing the app");
+        Check(c.StartupPending && !c.IsBusy && monitor.HealthWord == "Starting", "service startup does not prevent closing the app");
         volumes.Startup = BrokerStartup.Running;
-        volumes.Restores[0] = new("C:", system.VolumeId, ProfileRestoreState.WaitingForMemory, "Low RAM", now.UtcDateTime, now.UtcDateTime.AddMinutes(10));
+        volumes.Restores[0] = new("C:", system.VolumeId, ProfileRestoreState.WaitingForVolume, "Not there yet", now.UtcDateTime, now.UtcDateTime.AddMinutes(10));
         now += TimeSpan.FromSeconds(2);
+        Settle(monitor.TickAsync());
+        Check(c.StartupPending && c.StatusText == "Starting" && !c.ShowAddCache, "a volume the running service still waits for keeps showing Starting");
+        volumes.Restores[0] = new("C:", system.VolumeId, ProfileRestoreState.WaitingForMemory, "Low RAM", now.UtcDateTime, now.UtcDateTime.AddMinutes(10));
+        now += TimeSpan.FromSeconds(5);
         Settle(monitor.TickAsync());
         Check(!c.StartupPending && c.StatusText == "Waiting for RAM" && volumes.InventoryReads == 1,
             "the broker's actual outcome replaces the boot wait without a volume rescan");

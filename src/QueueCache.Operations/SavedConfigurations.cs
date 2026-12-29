@@ -43,11 +43,12 @@ public sealed record SavedConfiguration(int Version, string Volume, string Insta
     }
 }
 /// <param name="MemoryShort">Refused only because too little RAM was available at that moment; trying again later can succeed.</param>
-public sealed record RestoreResult(string Volume, bool Applied, string Detail, string? VolumeId = null, bool MemoryShort = false);
+/// <param name="VolumeMissing">Windows has not made the volume available (yet), for example a slow or locked disk.</param>
+public sealed record RestoreResult(string Volume, bool Applied, string Detail, string? VolumeId = null, bool MemoryShort = false, bool VolumeMissing = false);
 
-public enum ProfileRestoreState { Restored, WaitingForMemory, NotRestored }
+public enum ProfileRestoreState { Restored, WaitingForMemory, NotRestored, WaitingForVolume }
 /// <summary>What the broker's startup restore did with one saved profile in this Windows session
-/// (#12). <see cref="RetryUntilUtc"/> is set while it waits for RAM.</summary>
+/// (#12). <see cref="RetryUntilUtc"/> is set while it waits for RAM or for the volume.</summary>
 public sealed record ProfileRestoreStatus(string Volume, string VolumeId, ProfileRestoreState State, string Detail,
     DateTime UpdatedUtc, DateTime? RetryUntilUtc = null)
 {
@@ -55,6 +56,7 @@ public sealed record ProfileRestoreStatus(string Volume, string VolumeId, Profil
     public string? Describe() => State switch
     {
         ProfileRestoreState.WaitingForMemory => $"waiting for free RAM, retrying until {RetryUntilUtc?.ToLocalTime():HH:mm}",
+        ProfileRestoreState.WaitingForVolume => $"waiting for the volume, retrying until {RetryUntilUtc?.ToLocalTime():HH:mm}",
         ProfileRestoreState.NotRestored => "not restored at startup: " + Detail,
         _ => null
     };
@@ -164,8 +166,17 @@ public static class SavedConfigurations
                 if (ManagedDisks.ManagedDiskHostProtection.OwnerOfVolume(profile.VolumeId) is not null)
                     throw new IOException("Startup ownership belongs to the managed-disk broker; generic restore will not apply a duplicate profile.");
                 // The profile follows its volume: Windows may have given it another letter since.
-                volume = StorageInventory.LetterOf(profile.VolumeId) ?? profile.Volume;
-                var target = await DiskTarget.InspectAsync(volume, token);
+                DiskTarget target;
+                try
+                {
+                    volume = StorageInventory.LetterOf(profile.VolumeId) ?? throw new IOException("Windows does not have this volume. Its disk may not be connected.");
+                    target = await DiskTarget.InspectAsync(volume, token);
+                }
+                catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or TimeoutException)
+                {
+                    results.Add(new(volume, false, ex.Message, profile.VolumeId, VolumeMissing: true));
+                    continue;
+                }
                 profile.CheckIdentity(target.Instance, target.VolumeId);
                 var detail = "";
                 var applied = await Task.Run(() => TryRestore(target.Instance,

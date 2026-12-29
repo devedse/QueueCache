@@ -75,13 +75,12 @@ internal static class ViewTests
         volumes.Remember("C:");
         var shell = new ShellViewModel(volumes, new DiskFixture(), new FakeDialogs(), new MemorySettingsStore(),
             () => 8UL << 30, () => new HashSet<char>());
-        shell.Monitor.WindowsUptime = () => TimeSpan.FromSeconds(75);
         var window = new MainWindow { DataContext = shell, Width = 1040, Height = 720 };
         window.Show();
         Settle(shell.Monitor.RefreshAsync());
         Show(window, shell, AppPage.Overview);
         var c = shell.Monitor.Volumes.Single(v => v.Volume.Volume == "C:");
-        Check(Texts(window).Contains("Waiting 75 s") && !window.GetVisualDescendants().OfType<Button>().Any(b =>
+        Check(Texts(window).Contains("Starting") && !window.GetVisualDescendants().OfType<Button>().Any(b =>
             b.DataContext == c && b.IsEffectivelyVisible && b.Content as string == "Add cache"),
             $"{theme}: a saved volume waiting for Windows has no duplicate Add action");
         Save(window, output, $"startup-overview-{theme}");
@@ -89,9 +88,8 @@ internal static class ViewTests
         shell.Caches.Select(c);
         Dispatcher.UIThread.RunJobs();
         Check(!Named<Button>(window, "EditButton").IsEffectivelyVisible &&
-            !Named<ProgressBar>(window, "StartupProgress").IsEffectivelyVisible,
-            $"{theme}: a delay has no progress animation or Add button");
-        Save(window, output, $"startup-waiting-{theme}");
+            Named<ProgressBar>(window, "StartupProgress").IsEffectivelyVisible,
+            $"{theme}: waiting for the service shows progress and no Add button");
         volumes.Startup = BrokerStartup.Starting;
         Settle(shell.Monitor.RefreshAsync());
         Dispatcher.UIThread.RunJobs();

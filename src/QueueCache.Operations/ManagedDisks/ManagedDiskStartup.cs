@@ -29,6 +29,22 @@ public static class ManagedDiskStartup
     public static bool IsIncompleteCreation(ManagedDiskRecord record) =>
         record.Runtime?.State is ManagedDiskState.Creating or ManagedDiskState.Loading or ManagedDiskState.Formatting or ManagedDiskState.Blocked or ManagedDiskState.Faulted or ManagedDiskState.RecoveryRequired &&
         (record.GptDiskId is null || record.VolumePath is null);
+    /// <summary>What a stopped disk needs to start and Windows does not have (yet): its image, or the drive for its saves.</summary>
+    internal static string? MissingPath(ManagedDiskRecord record, Func<string, bool> isMissing)
+    {
+        var image = record.Definition.Mode switch
+        {
+            ManagedDiskMode.ImageInRam => record.CommittedImage?.Identity.Path,
+            ManagedDiskMode.CachedVhdx => record.OriginalSource?.Path,
+            _ => null
+        };
+        var saves = image is null ? null : record.Definition.CheckpointDirectory?[..3]; // Its drive; the folder itself is created.
+        return new[] { image, saves }.FirstOrDefault(path => path is not null && isMissing(path));
+    }
+    /// <summary>How long startup waits before it tries again. A disk that Windows is still bringing up appears within
+    /// seconds; after two minutes it is probably not connected.</summary>
+    internal static TimeSpan RetryDelay(bool somethingMissing, TimeSpan waited) =>
+        TimeSpan.FromSeconds(somethingMissing && waited < TimeSpan.FromMinutes(2) ? 2 : 15);
     public static bool ShouldStartAfterReconcile(ManagedDiskDefinition definition, bool newWindowsStartup, ManagedDiskRuntime? runtime) =>
         newWindowsStartup && definition.StartAtBoot && runtime?.State == ManagedDiskState.Stopped;
     public static bool CanAdoptReady(ManagedDiskRecord record, ManagedDiskJournal? journal) =>

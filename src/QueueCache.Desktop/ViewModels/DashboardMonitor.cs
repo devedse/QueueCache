@@ -111,7 +111,7 @@ public sealed partial class DashboardMonitor : ObservableObject
         // Discovery never holds up telemetry; each volume has at most one outstanding sample.
         if (now >= NextInventory && !GlobalBusy)
             _ = RefreshAsync();
-        if (!discovering && !checkingStartup && now >= nextStartupCheck && (Starting || waitingForRam))
+        if (!discovering && !checkingStartup && now >= nextStartupCheck && (Starting || waiting))
         {
             try { await CheckStartupAsync(); }
             catch (Exception ex) { VolumesStatus = "Could not check cache startup: " + ex.Message; }
@@ -178,14 +178,13 @@ public sealed partial class DashboardMonitor : ObservableObject
     private readonly Dictionary<string, SavedConfiguration> profiles = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, ProfileRestoreStatus> restores = new(StringComparer.OrdinalIgnoreCase);
     private DateTimeOffset nextStartupCheck;
-    private bool checkingStartup, waitingForRam;
+    private bool checkingStartup, waiting;
     internal BrokerStartup Startup { get; private set; }
-    private bool Starting => Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
+    /// <summary>Windows has not started the service yet, or the service is restoring what was saved.</summary>
+    internal bool Starting => Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
     internal SavedConfiguration? SavedProfile(VolumeDescription volume) =>
         profiles.TryGetValue(volume.VolumeId, out var saved) &&
         string.Equals(saved.Instance, volume.Instance, StringComparison.OrdinalIgnoreCase) ? saved : null; // Not the letter or size: they can change.
-    /// <summary>How long Windows runs: a delayed service has waited that long.</summary>
-    internal Func<TimeSpan> WindowsUptime { get; set; } = () => TimeSpan.FromMilliseconds(Environment.TickCount64);
 
     // The broker starts listening only after it has restored the saved profiles.
     // Poll just the service during that gap, never the whole volume inventory.
@@ -203,11 +202,11 @@ public sealed partial class DashboardMonitor : ObservableObject
                     results[result.VolumeId] = result;
             Startup = phase;
             restores = results;
-            waitingForRam = results.Values.Any(r => r.State == ProfileRestoreState.WaitingForMemory);
+            waiting = results.Values.Any(r => r.State is ProfileRestoreState.WaitingForMemory or ProfileRestoreState.WaitingForVolume);
         }
         finally
         {
-            nextStartupCheck = clock().AddSeconds(waitingForRam ? 5 : 2);
+            nextStartupCheck = clock().AddSeconds(waiting ? 5 : 2);
             checkingStartup = false;
         }
     }
@@ -470,8 +469,7 @@ public sealed partial class DashboardMonitor : ObservableObject
         else if (pending > 0)
         {
             OverallHealth = Health.Waiting;
-            HealthTitle = Startup == BrokerStartup.WaitingForWindows
-                ? "Waiting for Windows to start the cache service" : "Restoring saved caches…";
+            HealthTitle = "Restoring saved caches…";
         }
         else
         {
@@ -488,7 +486,7 @@ public sealed partial class DashboardMonitor : ObservableObject
         var writing = latest.Sum(s => s.Incoming);
         ActivitySummary = reading < 0.05 && writing < 0.05 ? null : $"Reading {Format.Rate(reading)} · writing {Format.Rate(writing)}";
         HealthWord = OverallHealth switch { Health.Ok => "Healthy", Health.Attention => "Attention", Health.Error => "Error",
-            Health.Waiting => Startup == BrokerStartup.WaitingForWindows ? "Waiting" : "Starting", _ => "Unknown" };
+            Health.Waiting => "Starting", _ => "Unknown" };
         Updated?.Invoke(this, EventArgs.Empty);
     }
 

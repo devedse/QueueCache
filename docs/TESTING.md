@@ -246,7 +246,7 @@ the drivers several times over.
   volume whose cache belongs to a QueueCache-managed disk.
   Suites that create their own managed fixtures use the broker for those fixtures.
 - Wait for the installed `QueueCache.ManagedDisks` service to reach Running before
-  applying a temporary runtime profile, including for correctness runs. Its delayed
+  applying a temporary runtime profile, including for correctness runs. Its
   startup initializes managed disks and reapplies saved profiles before reporting
   Running; starting a test earlier can overwrite its profile during a file oracle.
 - Check that the VM keeps its memory. A host under memory pressure takes RAM back from a VM

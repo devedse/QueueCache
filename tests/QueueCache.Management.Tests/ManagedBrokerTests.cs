@@ -43,6 +43,7 @@ internal static class ManagedBrokerTests
         var waiting = new ProfileRestoreStatus("Q:", "{00000000-0000-0000-0000-000000000002}", ProfileRestoreState.WaitingForMemory, MemoryBudget.InsufficientMessage, until.AddMinutes(-10), until);
         Check(waiting.Describe() == $"waiting for free RAM, retrying until {until.ToLocalTime():HH:mm}" &&
             (waiting with { State = ProfileRestoreState.NotRestored, Detail = "RAM stayed short.", RetryUntilUtc = null }).Describe() == "not restored at startup: RAM stayed short." &&
+            (waiting with { State = ProfileRestoreState.WaitingForVolume }).Describe() == $"waiting for the volume, retrying until {until.ToLocalTime():HH:mm}" &&
             (waiting with { State = ProfileRestoreState.Restored }).Describe() is null,
             "the volume list names a waiting or failed startup restore and says nothing once it is restored");
         // #22: Windows waits at most an hour; the broker stops the saves 2 minutes earlier to record the outcome,
@@ -77,8 +78,10 @@ internal static class ManagedBrokerTests
             Check(watchdogLog.Count(l => l.StartsWith("Shutdown save: Copying", StringComparison.Ordinal)) == 11 &&
                 watchdogLog.Any(l => l.Contains("no progress", StringComparison.Ordinal)),
                 "the shutdown save log names each tenth of the progress and the give-up");
-        Check(WindowsManagedDiskEngine.StartupMemoryRetry == TimeSpan.FromMinutes(10) && WindowsManagedDiskEngine.StartupMemoryRetryInterval == TimeSpan.FromSeconds(15),
+        Check(WindowsManagedDiskEngine.StartupRetry == TimeSpan.FromMinutes(10) && ManagedDiskStartup.RetryDelay(false, TimeSpan.Zero) == TimeSpan.FromSeconds(15),
             "startup retries a RAM refusal every 15 s for 10 minutes");
+        Check(ManagedDiskStartup.RetryDelay(true, TimeSpan.Zero) == TimeSpan.FromSeconds(2) && ManagedDiskStartup.RetryDelay(true, TimeSpan.FromMinutes(2)) == TimeSpan.FromSeconds(15),
+            "a volume Windows is still bringing up is looked for every 2 s, and less often after two minutes");
         var request = new ManagedBrokerRequest(1, Guid.NewGuid(), "create", ManagedDiskDefinition.New(ManagedDiskMode.EphemeralRam));
         using var wire = new MemoryStream(); await ManagedDiskBrokerProtocol.WriteAsync(wire, request);
         var bytes = wire.ToArray();

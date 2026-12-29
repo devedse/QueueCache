@@ -260,8 +260,10 @@ remains the Windows physical-device eject workflow. Managed Stop is a separate
 owned-resource transaction and cannot grant physical eject capability.
 
 The existing installer registers `QueueCache.ManagedDisks` using the installed
-qcache executable, delayed automatic start and dependencies on the two native
-drivers. It replaces duplicate scheduled startup ownership with the service
+qcache executable, automatic start and dependencies on the two native
+drivers. It starts together with Windows (delayed start, about two minutes later, up to
+0.4.1005.1). A disk whose image or save drive is not there yet is tried again for 10
+minutes. It replaces duplicate scheduled startup ownership with the service
 coordinator. Update/uninstall preflight refuses live/unresolved resources before
 replacing files. Explicitly stop/reconcile resources and retry; the installer
 does not discard RAM or delete image data. If the service cannot run, a record of the last

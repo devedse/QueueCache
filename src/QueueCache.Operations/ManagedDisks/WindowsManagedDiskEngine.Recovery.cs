@@ -7,17 +7,19 @@ namespace QueueCache.Operations.ManagedDisks;
 [SupportedOSPlatform("windows")]
 public sealed partial class WindowsManagedDiskEngine
 {
-    /// <summary>How long startup keeps retrying what was refused only because RAM was short (#12), and how often.</summary>
-    internal static readonly TimeSpan StartupMemoryRetry = TimeSpan.FromMinutes(10), StartupMemoryRetryInterval = TimeSpan.FromSeconds(15);
+    /// <summary>How long startup keeps retrying what was refused only because RAM was short (#12) or because Windows
+    /// did not have the volume or image yet.</summary>
+    internal static readonly TimeSpan StartupRetry = TimeSpan.FromMinutes(10);
     private readonly HashSet<string> waitingProfiles = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<Guid> waitingDisks = [];
+    private readonly Dictionary<string, string> missingVolumes = new(StringComparer.OrdinalIgnoreCase); // With the last reason.
+    private readonly HashSet<Guid> waitingDisks = [], missingImages = [];
     private DateTime retryUntilUtc;
     private bool shuttingDown; // Under the mutation lock: a save may end the handles of a program that keeps a file open.
 
     public async Task InitializeAsync(IProgress<ManagedDiskProgress>? progress = null, CancellationToken token = default)
     {
         await mutation.WaitAsync(token);
-        retryUntilUtc = DateTime.UtcNow + StartupMemoryRetry;
+        retryUntilUtc = DateTime.UtcNow + StartupRetry;
         try
         {
             foreach (var entry in entries.Values)
@@ -38,9 +40,16 @@ public sealed partial class WindowsManagedDiskEngine
                     Update(entry, entry.Record with { LastError = WaitingForMemoryText(ex) });
                     waitingDisks.Add(entry.Record.ResourceId);
                 }
+                catch (Exception ex) when (reconciled && WaitsForMemory(entry) && MissingPath(entry) is not null)
+                {
+                    // The service starts with Windows, possibly before the drive that holds the image is there.
+                    WindowsManagedBrokerService.Log($"Managed disk {entry.Record.ResourceId}: {ex.Message} Retrying until {retryUntilUtc:u}.");
+                    Update(entry, entry.Record with { LastError = $"{WaitingForImage} {MissingPath(entry)}. QueueCache retries until {retryUntilUtc.ToLocalTime():HH:mm}." });
+                    missingImages.Add(entry.Record.ResourceId);
+                }
                 catch (Exception ex) when (reconciled && WaitsForMemory(entry))
                 {
-                    // Nothing of it is open or in RAM, for example because its image file is missing: a normal Start, Recover or Forget works.
+                    // Nothing of it is open or in RAM, for example because its image was replaced: a normal Start, Recover or Forget works.
                     WindowsManagedBrokerService.Log($"Managed disk {entry.Record.ResourceId}: not started with Windows: {ex}");
                     Update(entry, entry.Record with { LastError = "Not started with Windows: " + ex.Message });
                 }
@@ -69,13 +78,9 @@ public sealed partial class WindowsManagedDiskEngine
                 var restored = await SavedConfigurations.RestoreAsync(token: token, keepExisting: uncertain, unreadable: LogUnreadableProfile);
                 foreach (var result in restored)
                 {
-                    if (result.MemoryShort)
-                        WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: {result.Detail} {MemoryBudget.DescribeAvailable()}. Retrying until {retryUntilUtc:u}.");
-                    else
-                        WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: {result.Detail}");
-                    RecordRestore(result, result.MemoryShort ? retryUntilUtc : null);
-                    if (result.MemoryShort && result.VolumeId is not null)
-                        waitingProfiles.Add(result.VolumeId);
+                    WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: {result.Detail}" +
+                        (result.MemoryShort ? $" {MemoryBudget.DescribeAvailable()}." : "") + (result.MemoryShort || result.VolumeMissing ? $" Retrying until {retryUntilUtc:u}." : ""));
+                    TrackRestore(result);
                 }
             }
             if (completed != startupSession || uncertain)
@@ -248,37 +253,64 @@ public sealed partial class WindowsManagedDiskEngine
         entry.Provider is null && entry.Image is null && entry.Disk is null && entry.Record.Runtime?.State == ManagedDiskState.Stopped;
     private string WaitingForMemoryText(Exception refusal) =>
         $"Waiting for free RAM to start; QueueCache retries until {retryUntilUtc.ToLocalTime():HH:mm}. {refusal.Message}";
+    private const string WaitingForImage = "Waiting for its drive before this disk can start:";
+    private static string? MissingPath(Entry entry) => ManagedDiskStartup.MissingPath(entry.Record, ManagedDiskPaths.IsMissing);
+    /// <summary>Records a result and remembers what to retry. Says whether it differs from what the profile waited for.</summary>
+    private bool TrackRestore(RestoreResult result)
+    {
+        if (result.VolumeId is not { } id)
+            return true;
+        var waited = waitingProfiles.Remove(id) ? ProfileRestoreState.WaitingForMemory
+            : missingVolumes.Remove(id) ? ProfileRestoreState.WaitingForVolume : (ProfileRestoreState?)null;
+        if (result.MemoryShort)
+            waitingProfiles.Add(id);
+        else if (result.VolumeMissing)
+            missingVolumes[id] = result.Detail;
+        var state = result.MemoryShort ? ProfileRestoreState.WaitingForMemory : result.VolumeMissing ? ProfileRestoreState.WaitingForVolume : (ProfileRestoreState?)null;
+        if (state is not null && state == waited)
+            return false;
+        RecordRestore(result, state is null ? null : retryUntilUtc);
+        return true;
+    }
     private static void RecordRestore(RestoreResult result, DateTime? retryUntil)
     {
         if (result.VolumeId is null)
             return;
-        var state = result.Applied ? ProfileRestoreState.Restored
-            : retryUntil is null ? ProfileRestoreState.NotRestored : ProfileRestoreState.WaitingForMemory;
+        var state = result.Applied ? ProfileRestoreState.Restored : retryUntil is null ? ProfileRestoreState.NotRestored
+            : result.VolumeMissing ? ProfileRestoreState.WaitingForVolume : ProfileRestoreState.WaitingForMemory;
         try { SavedConfigurations.RecordRestore(new(result.Volume, result.VolumeId, state, result.Detail, DateTime.UtcNow, retryUntil)); }
         catch (Exception ex) { WindowsManagedBrokerService.Log($"Could not record the startup restore result of {result.Volume}: {ex.Message}"); }
     }
 
-    /// <summary>Retries the saved profiles and RAM disks that startup refused only because RAM was short at
-    /// that moment (#12): every 15 s for 10 minutes. Anything else that changes them meanwhile (a new
+    /// <summary>Retries what startup refused only because RAM was short at that moment (#12) or because Windows did
+    /// not have its volume or image yet, for 10 minutes. Anything else that changes them meanwhile (a new
     /// setting, a manual start or stop) ends the retry for that one. Stops with <paramref name="token"/>.</summary>
     public async Task RetryStartupAsync(CancellationToken token)
     {
+        bool Missing() => missingVolumes.Count + missingImages.Count != 0;
+        bool Waiting() => Missing() || waitingProfiles.Count + waitingDisks.Count != 0;
         var lastDetail = "";
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        var memoryRetry = TimeSpan.Zero;
         try
         {
-            while (waitingProfiles.Count + waitingDisks.Count != 0 && DateTime.UtcNow < retryUntilUtc)
+            while (Waiting() && DateTime.UtcNow < retryUntilUtc)
             {
-                await Task.Delay(StartupMemoryRetryInterval, token);
+                await Task.Delay(ManagedDiskStartup.RetryDelay(Missing(), waited.Elapsed), token);
+                // Looking for a volume is cheap; what waits for RAM keeps its slower pace.
+                var retryMemory = waited.Elapsed >= memoryRetry;
+                if (retryMemory)
+                    memoryRetry = waited.Elapsed + ManagedDiskStartup.RetryDelay(false, waited.Elapsed) - TimeSpan.FromSeconds(1);
                 await mutation.WaitAsync(token);
-                try { lastDetail = await RetryStartupOnceAsync(token) ?? lastDetail; }
+                try { lastDetail = await RetryStartupOnceAsync(retryMemory, token) ?? lastDetail; }
                 finally { mutation.Release(); }
             }
-            if (waitingProfiles.Count + waitingDisks.Count != 0)
-                await GiveUpAsync($"RAM stayed short for {StartupMemoryRetry.TotalMinutes:0} minutes after startup. {lastDetail}".TrimEnd());
+            if (Waiting())
+                await GiveUpAsync($"RAM stayed short for {StartupRetry.TotalMinutes:0} minutes after startup. {lastDetail}".TrimEnd());
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            if (waitingProfiles.Count + waitingDisks.Count != 0)
+            if (Waiting())
                 await GiveUpAsync("The QueueCache service stopped while it waited for free RAM.");
         }
         catch (Exception ex)
@@ -288,71 +320,82 @@ public sealed partial class WindowsManagedDiskEngine
         }
     }
     /// <summary>One retry pass under the mutation lock. Returns the latest RAM refusal, if any.</summary>
-    private async Task<string?> RetryStartupOnceAsync(CancellationToken token)
+    private async Task<string?> RetryStartupOnceAsync(bool retryMemory, CancellationToken token)
     {
         string? refusal = null;
-        if (waitingProfiles.Count != 0)
+        if (missingVolumes.Count != 0 || retryMemory && waitingProfiles.Count != 0)
         {
-            waitingProfiles.IntersectWith(SavedConfigurations.List().Select(p => p.VolumeId)); // Removed meanwhile.
-            foreach (var result in await SavedConfigurations.RestoreAsync(token: token, include: p => waitingProfiles.Contains(p.VolumeId), onlyIfNoCache: true))
+            var saved = SavedConfigurations.List().Select(p => p.VolumeId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            waitingProfiles.IntersectWith(saved); // Removed meanwhile.
+            foreach (var id in missingVolumes.Keys.Where(id => !saved.Contains(id)).ToArray())
+                missingVolumes.Remove(id);
+            var due = missingVolumes.Keys.Concat(retryMemory ? waitingProfiles : []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var result in await SavedConfigurations.RestoreAsync(token: token, include: p => due.Contains(p.VolumeId), onlyIfNoCache: true))
             {
-                if (result.MemoryShort) { refusal = $"{result.Detail} {MemoryBudget.DescribeAvailable()}."; continue; }
-                waitingProfiles.Remove(result.VolumeId!);
-                RecordRestore(result, null);
-                WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: " + (result.Applied ? "restored after waiting for free RAM. " : "") + result.Detail);
+                if (result.MemoryShort)
+                    refusal = $"{result.Detail} {MemoryBudget.DescribeAvailable()}.";
+                if (TrackRestore(result))
+                    WindowsManagedBrokerService.Log($"Saved profile {result.Volume}, retried: {result.Detail}");
             }
         }
-        foreach (var id in waitingDisks.ToArray())
+        foreach (var id in missingImages.Concat(retryMemory ? waitingDisks : []).ToArray())
         {
-            if (!entries.TryGetValue(id, out var entry) || !WaitsForMemory(entry) || entry.Record.LastError?.StartsWith("Waiting for free RAM", StringComparison.Ordinal) != true)
+            if (!entries.TryGetValue(id, out var entry) || !WaitsForMemory(entry) || entry.Record.LastError?.StartsWith("Waiting for ", StringComparison.Ordinal) != true)
             {
-                waitingDisks.Remove(id); // Started, stopped or removed by its owner meanwhile.
+                waitingDisks.Remove(id); missingImages.Remove(id); // Started, stopped or removed by its owner meanwhile.
                 continue;
             }
+            if (missingImages.Contains(id) && MissingPath(entry) is not null)
+                continue;
             try
             {
                 await StartCoreAsync(entry, null, token);
-                waitingDisks.Remove(id);
-                WindowsManagedBrokerService.Log($"Managed disk {id}: started after waiting for free RAM.");
+                waitingDisks.Remove(id); missingImages.Remove(id);
+                WindowsManagedBrokerService.Log($"Managed disk {id}: started after waiting.");
             }
             catch (InsufficientMemoryForCacheException ex) when (WaitsForMemory(entry))
             {
+                missingImages.Remove(id); waitingDisks.Add(id);
                 refusal = $"{ex.Message} {MemoryBudget.DescribeAvailable()}.";
                 Update(entry, entry.Record with { LastError = WaitingForMemoryText(ex) });
             }
             catch (Exception ex)
             {
-                // StartCoreAsync recorded the outcome (Stopped or RecoveryRequired) and its error.
-                waitingDisks.Remove(id);
-                WindowsManagedBrokerService.Log($"Managed disk {id}: starting after waiting for RAM failed: {ex.Message}");
+                // StartCoreAsync recorded the outcome (Stopped or RecoveryRequired) and its error, unless it was refused before starting.
+                waitingDisks.Remove(id); missingImages.Remove(id);
+                if (WaitsForMemory(entry))
+                    Update(entry, entry.Record with { LastError = "Not started with Windows: " + ex.Message });
+                WindowsManagedBrokerService.Log($"Managed disk {id}: starting after waiting failed: {ex.Message}");
             }
         }
         return refusal;
     }
-    private async Task GiveUpAsync(string detail)
+    private async Task GiveUpAsync(string memoryDetail)
     {
-        foreach (var volumeId in waitingProfiles)
+        foreach (var (volumeId, detail) in waitingProfiles.Select(id => (id, memoryDetail)).Concat(missingVolumes.Select(m => (m.Key, m.Value))).ToArray())
         {
             var profile = SavedConfigurations.List().FirstOrDefault(p => p.Matches(volumeId));
             if (profile is not null)
                 RecordRestore(new(profile.Volume, false, detail, volumeId), null);
             WindowsManagedBrokerService.Log($"Saved profile {profile?.Volume ?? volumeId}: not restored. {detail}");
         }
-        waitingProfiles.Clear();
-        if (waitingDisks.Count == 0)
+        waitingProfiles.Clear(); missingVolumes.Clear();
+        if (waitingDisks.Count + missingImages.Count == 0)
             return;
         // Shutdown may hold the lock for its saves; the record then keeps its waiting text until the next start.
         if (!await mutation.WaitAsync(TimeSpan.FromSeconds(10)))
             return;
         try
         {
-            foreach (var id in waitingDisks)
+            foreach (var id in waitingDisks.Concat(missingImages))
                 if (entries.TryGetValue(id, out var entry) && WaitsForMemory(entry))
                 {
-                    Update(entry, entry.Record with { LastError = "Not started: " + detail + " Start it once RAM is free." });
-                    WindowsManagedBrokerService.Log($"Managed disk {id}: not started. {detail}");
+                    var detail = missingImages.Contains(id) ? $"Not started with Windows: {MissingPath(entry) ?? "its image"} was not available. Connect its drive or put the file back, then start the disk."
+                        : $"Not started: {memoryDetail} Start it once RAM is free.";
+                    Update(entry, entry.Record with { LastError = detail });
+                    WindowsManagedBrokerService.Log($"Managed disk {id}: {detail}");
                 }
-            waitingDisks.Clear();
+            waitingDisks.Clear(); missingImages.Clear();
         }
         finally { mutation.Release(); }
     }

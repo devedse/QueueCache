@@ -115,7 +115,6 @@ public sealed partial class VolumeViewModel : ObservableObject
     [ObservableProperty] private string headline = "";
     [ObservableProperty] private string kindText = "";
     [ObservableProperty] private bool startupPending;
-    [ObservableProperty] private bool startingCache;
     [ObservableProperty] private bool showAddCache;
 
     // Actions
@@ -198,31 +197,32 @@ public sealed partial class VolumeViewModel : ObservableObject
             Description = "This cache is paused, but writes not yet on disk are still in RAM. Flush writes them to the disk.";
         var saved = !exists && Health == Health.Idle && !state.Removed && Volume.HasFileSystem
             ? monitor.SavedProfile(Volume)?.Configuration : null;
-        StartupPending = saved is not null && monitor.Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
-        StartingCache = StartupPending && monitor.Startup == BrokerStartup.Starting;
+        var restore = exists || Health != Health.Idle || state.Removed ? null : monitor.RestoreStatus(Volume.VolumeId);
+        StartupPending = saved is not null && (monitor.Starting || restore is { State: ProfileRestoreState.WaitingForVolume });
         displayedFailure = null;
         if (StartupPending)
         {
             Health = Health.Waiting;
-            (StatusText, Description) = StartingCache
-                ? ("Starting", "QueueCache is restoring your saved settings. This page will update automatically.")
-                : WaitingForWindows(monitor.WindowsUptime());
+            StatusText = "Starting";
+            Description = "QueueCache is restoring your saved settings. This page will update automatically.";
         }
         else if (saved is not null && monitor.Startup == BrokerStartup.Stopped)
         {
             (Health, StatusText) = (Health.Attention, "Service stopped");
             Description = "Your cache settings are saved. The QueueCache service is stopped, so this cache is inactive.";
         }
-        else if (!exists && Health == Health.Idle && !state.Removed &&
-            monitor.RestoreStatus(Volume.VolumeId) is { State: not ProfileRestoreState.Restored } restore)
+        else if (restore is { State: not ProfileRestoreState.Restored })
         {
-            var waiting = restore.State == ProfileRestoreState.WaitingForMemory;
             if (restore.State == ProfileRestoreState.NotRestored)
                 displayedFailure = restore;
-            (Health, StatusText) = (Health.Attention, waiting ? "Waiting for RAM" : "Not restored");
-            Description = waiting
-                ? $"Its saved cache is waiting for free RAM. QueueCache tries again until {restore.RetryUntilUtc?.ToLocalTime():HH:mm}."
-                : "Its saved cache was not restored at startup: " + restore.Detail;
+            Health = Health.Attention;
+            var until = $"QueueCache tries again until {restore.RetryUntilUtc?.ToLocalTime():HH:mm}.";
+            (StatusText, Description) = restore.State switch
+            {
+                ProfileRestoreState.WaitingForMemory => ("Waiting for RAM", "Its saved cache is waiting for free RAM. " + until),
+                ProfileRestoreState.WaitingForVolume => ("Waiting for disk", "Windows cannot read this volume yet, for example because it is locked. Its saved cache is applied once it can. " + until),
+                _ => ("Not restored", "Its saved cache was not restored at startup: " + restore.Detail)
+            };
         }
         Warning = Volume.HasFileSystem && !Volume.Journaled ? $"{Volume.FileSystem} {FileSystems.NoJournalWarning}" : null;
 
@@ -278,22 +278,10 @@ public sealed partial class VolumeViewModel : ObservableObject
         UpdateActions();
     }
 
-    /// <summary>Windows starts a delayed service about two minutes after the other startup services and does not say
-    /// when, so this counts up from Windows' start instead of down.</summary>
-    internal static (string Status, string Description) WaitingForWindows(TimeSpan uptime)
-    {
-        const string applied = "Your saved settings will be applied automatically. You can close this window.";
-        if (uptime >= TimeSpan.FromMinutes(10))
-            return ("Waiting", $"Windows has not started the QueueCache service yet. This takes longer than usual. {applied}");
-        var seconds = (int)uptime.TotalSeconds;
-        return ($"Waiting {seconds} s", "Windows starts the QueueCache service after other startup tasks, usually about 2 minutes after Windows itself. " +
-            $"It has been {seconds} {(seconds == 1 ? "second" : "seconds")} so far. {applied}");
-    }
-
     /// <summary>No fresh answer within the stale window: say so instead of showing old numbers as live.</summary>
     internal void MarkStale()
     {
-        StartupPending = StartingCache = false;
+        StartupPending = false;
         IsStale = true;
         LayoutMap = null;
         MapSampled = default;
@@ -306,7 +294,7 @@ public sealed partial class VolumeViewModel : ObservableObject
 
     internal void MarkUnavailable(Exception error)
     {
-        StartupPending = StartingCache = false;
+        StartupPending = false;
         State = null;
         LayoutMap = null;
         MapSampled = default;
