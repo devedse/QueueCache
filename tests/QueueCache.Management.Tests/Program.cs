@@ -266,10 +266,9 @@ Reject(() => (profile with { Bytes = 0 }).Validate(), "profile requires volume s
 Reject(() => (profile with { Configuration = null! }).Validate(), "profile requires configuration");
 Reject(() => (profile with { VolatileFlushAccepted = false }).Validate(), "saved fast profile requires acknowledgement");
 Check(profile.Matches(volumeGuid.ToUpperInvariant()) && !profile.Matches("{00000000-0000-0000-0000-000000000002}"), "a profile follows its volume GUID, not the letter");
-profile.CheckIdentity("test-device-identity", volumeGuid, 150L << 30);
-RejectIo(() => profile.CheckIdentity("test-device-identity", volumeGuid, 200L << 30), "restore refuses a changed volume size");
-RejectIo(() => profile.CheckIdentity("test-device-identity", "{00000000-0000-0000-0000-000000000002}", 150L << 30), "restore refuses another volume");
-RejectIo(() => profile.CheckIdentity("other-disk", volumeGuid, 150L << 30), "restore refuses another disk");
+profile.CheckIdentity("test-device-identity", volumeGuid);
+RejectIo(() => profile.CheckIdentity("test-device-identity", "{00000000-0000-0000-0000-000000000002}"), "restore refuses another volume");
+RejectIo(() => profile.CheckIdentity("other-disk", volumeGuid), "restore refuses another disk");
 Check(VolumeIds.Parse(@"\\?\Volume{0E0C7F9E-1C1B-4C7E-8D7A-1F9F2A3B4C5D}\") == volumeGuid, "volume GUID parsed from the mount-manager name, lowercase");
 foreach (var invalid in new[] { @"\\?\Volume{0e0c7f9e}\", @"\\.\Q:", @"\\?\Volume{0e0c7f9e-1c1b-4c7e-8d7a-1f9f2a3b4c5d}", "" })
     RejectIo(() => VolumeIds.Parse(invalid), "reject malformed volume name " + invalid);

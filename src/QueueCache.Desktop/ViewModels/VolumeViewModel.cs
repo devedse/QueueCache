@@ -204,10 +204,9 @@ public sealed partial class VolumeViewModel : ObservableObject
         if (StartupPending)
         {
             Health = Health.Waiting;
-            StatusText = StartingCache ? "Starting" : "Waiting";
-            Description = StartingCache
-                ? "QueueCache is restoring your saved settings. This page will update automatically."
-                : "Windows starts the QueueCache service after other startup tasks. Your saved settings will be applied automatically. You can close this window.";
+            (StatusText, Description) = StartingCache
+                ? ("Starting", "QueueCache is restoring your saved settings. This page will update automatically.")
+                : WaitingForWindows(monitor.WindowsUptime());
         }
         else if (saved is not null && monitor.Startup == BrokerStartup.Stopped)
         {
@@ -277,6 +276,18 @@ public sealed partial class VolumeViewModel : ObservableObject
             $"Phase {performance.PhaseName} · {performance.QueueDepth} queued · current request {performance.Milliseconds(performance.ActiveAgeTicks):0} ms · reads that bypassed RAM {performance.BypassReads:N0}";
         SupportDetails = $"Volume {Volume.VolumePath}\nDisk {Volume.DiskNumber} ({Volume.DiskName}) · {Volume.Instance}\nCache instance {state.Instance} · generation {state.Generation} · flags 0x{state.Flags:X}";
         UpdateActions();
+    }
+
+    /// <summary>Windows starts a delayed service about two minutes after the other startup services and does not say
+    /// when, so this counts up from Windows' start instead of down.</summary>
+    internal static (string Status, string Description) WaitingForWindows(TimeSpan uptime)
+    {
+        const string applied = "Your saved settings will be applied automatically. You can close this window.";
+        if (uptime >= TimeSpan.FromMinutes(10))
+            return ("Waiting", $"Windows has not started the QueueCache service yet. This takes longer than usual. {applied}");
+        var seconds = (int)uptime.TotalSeconds;
+        return ($"Waiting {seconds} s", "Windows starts the QueueCache service after other startup tasks, usually about 2 minutes after Windows itself. " +
+            $"It has been {seconds} {(seconds == 1 ? "second" : "seconds")} so far. {applied}");
     }
 
     /// <summary>No fresh answer within the stale window: say so instead of showing old numbers as live.</summary>

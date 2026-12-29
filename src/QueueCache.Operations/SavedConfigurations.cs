@@ -31,14 +31,15 @@ public sealed record SavedConfiguration(int Version, string Volume, string Insta
     /// <summary>True when this profile belongs to the volume with this GUID.</summary>
     public bool Matches(string volumeId) => string.Equals(VolumeId, volumeId, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Restore-time identity check against the volume now mounted at <see cref="Volume"/>:
-    /// its disk's PnP instance, its GUID and its size.</summary>
-    public void CheckIdentity(string instance, string volumeId, long volumeBytes)
+    /// <summary>Restore-time identity check against the volume now mounted at <see cref="Volume"/>: its GUID and
+    /// its disk's PnP instance. Not its size: Windows itself shrinks C: when an update needs a larger recovery
+    /// partition, and a cache starts empty at every startup.</summary>
+    public void CheckIdentity(string instance, string volumeId)
     {
+        if (!Matches(volumeId))
+            throw new IOException($"{Volume} is now a different volume from the one these settings were saved for.");
         if (!string.Equals(instance, Instance, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Saved identity does not match this volume's disk. Refusing to select another disk.");
-        if (!Matches(volumeId) || volumeBytes != Bytes)
-            throw new IOException("Saved identity does not match this volume. Refusing to select another volume.");
+            throw new IOException("Windows now reports this volume on a different disk. To use a cache here, add it again.");
     }
 }
 /// <param name="MemoryShort">Refused only because too little RAM was available at that moment; trying again later can succeed.</param>
@@ -86,14 +87,17 @@ public static class SavedConfigurations
         configuration.Validate(acceptVolatileFlush);
         if (target.VolumeId.Length == 0)
             throw new InvalidOperationException("The volume GUID is required to save a profile.");
+        Write(new(SavedConfiguration.CurrentVersion, $"{target.Letter}:", target.Instance, target.Bytes,
+            configuration, acceptVolatileFlush, target.VolumeId));
+        ForgetRestore(target.VolumeId); // A startup result describes the profile that was replaced.
+    }
+    private static void Write(SavedConfiguration profile)
+    {
+        profile.Validate();
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         using var key = machine.CreateSubKey(KeyPath, writable: true);
-        var profile = new SavedConfiguration(SavedConfiguration.CurrentVersion, $"{target.Letter}:", target.Instance, target.Bytes,
-            configuration, acceptVolatileFlush, target.VolumeId);
-        profile.Validate();
-        key.SetValue(ValueName(target.VolumeId), JsonSerializer.Serialize(profile), RegistryValueKind.String);
+        key.SetValue(ValueName(profile.VolumeId), JsonSerializer.Serialize(profile), RegistryValueKind.String);
         key.Flush();
-        ForgetRestore(target.VolumeId); // A startup result describes the profile that was replaced.
     }
 
     /// <summary>Every valid saved profile. One damaged registry value never hides the others: it is passed to
@@ -162,10 +166,12 @@ public static class SavedConfigurations
                 // The profile follows its volume: Windows may have given it another letter since.
                 volume = StorageInventory.LetterOf(profile.VolumeId) ?? profile.Volume;
                 var target = await DiskTarget.InspectAsync(volume, token);
-                profile.CheckIdentity(target.Instance, target.VolumeId, target.Bytes);
+                profile.CheckIdentity(target.Instance, target.VolumeId);
+                var detail = "";
                 var applied = await Task.Run(() => TryRestore(target.Instance,
                     () => MayApply(onlyIfNoCache, keepExisting, () => HasCache(target), () => List().Contains(profile)),
-                    () => ConfigurationManager.Apply(target, profile.Configuration, profile.VolatileFlushAccepted, progress)), token);
+                    () => detail = ApplyAtSize(profile, target.Bytes,
+                        () => ConfigurationManager.Apply(target, profile.Configuration, profile.VolatileFlushAccepted, progress), Write)), token);
                 if (!applied && keepExisting)
                 {
                     results.Add(new(volume, true, "Kept the cache this volume already has.", profile.VolumeId));
@@ -176,7 +182,7 @@ public static class SavedConfigurations
                     results.Add(new(volume, false, "Its cache or saved settings changed meanwhile, so nothing was applied.", profile.VolumeId));
                     continue;
                 }
-                results.Add(new(volume, true, "Applied matching saved configuration.", profile.VolumeId));
+                results.Add(new(volume, true, detail, profile.VolumeId));
             }
             catch (OperationCanceledException) { throw; }
             catch (InsufficientMemoryForCacheException ex) { results.Add(new(volume, false, ex.Message, profile.VolumeId, MemoryShort: true)); }
@@ -188,6 +194,22 @@ public static class SavedConfigurations
     /// after a damaged startup record only while it has no cache.</summary>
     internal static bool MayApply(bool onlyIfNoCache, bool keepExisting, Func<bool> hasCache, Func<bool> stillSaved) =>
         stillSaved() && !((onlyIfNoCache || keepExisting) && hasCache());
+    /// <summary>Applies a profile and, when its volume was resized since, saves it again with the current size.
+    /// The cache runs either way, so failing to save that is only reported.</summary>
+    internal static string ApplyAtSize(SavedConfiguration profile, long volumeBytes, Action apply, Action<SavedConfiguration> save)
+    {
+        apply();
+        if (volumeBytes == profile.Bytes)
+            return "Applied matching saved configuration.";
+        var resized = FormattableString.Invariant(
+            $"Applied the saved configuration. The volume changed from {profile.Bytes:N0} to {volumeBytes:N0} bytes since it was saved");
+        try
+        {
+            save(profile with { Bytes = volumeBytes });
+            return resized + ".";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException) { return $"{resized}, but its new size could not be saved: {ex.Message}"; }
+    }
     // Keep the retry decision and Apply on the same thread under the editor's
     // configuration mutex. Apply takes the same mutex recursively.
     internal static bool TryRestore(string instance, Func<bool> stillCurrent, Action apply)

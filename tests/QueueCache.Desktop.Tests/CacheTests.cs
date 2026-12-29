@@ -120,10 +120,14 @@ internal static class CacheTests
         volumes.Remember("S:");
         volumes.Profiles[^1] = volumes.Profiles[^1] with { Instance = "another disk" };
         var system = volumes.Volumes[0];
+        // Windows shrank C: since its cache was saved: still the same volume.
+        volumes.Profiles[1] = volumes.Profiles[1] with { Bytes = system.Bytes + (95L << 20) };
         volumes.Restores.Add(new("C:", system.VolumeId, ProfileRestoreState.NotRestored, "Previous boot", now.UtcDateTime));
         var dialogs = new FakeDialogs();
         var monitor = new DashboardMonitor(volumes, new DiskFixture(), dialogs, () => now, () => 8UL << 30,
             usedLetters: () => new HashSet<char>());
+        var uptime = TimeSpan.FromSeconds(45.9);
+        monitor.WindowsUptime = () => uptime;
         Settle(monitor.RefreshAsync());
         var c = monitor.Volumes.Single(v => v.Volume.Volume == "C:");
         var q = monitor.Volumes.Single(v => v.Volume.Volume == "Q:");
@@ -134,8 +138,14 @@ internal static class CacheTests
         Settle(c.EditCacheCommand.ExecuteAsync(null));
         Check(dialogs.LastCacheEditor is null && q.HasCache && !q.StartupPending && s.CanEdit && !s.StartupPending,
             "pending Add is guarded, live state wins, and a different disk at a saved letter remains usable");
+        Check(c.StatusText == "Waiting 45 s" && c.Description.Contains("It has been 45 seconds so far."), "the wait says how long it has lasted");
+        uptime = TimeSpan.FromSeconds(61);
         Settle(monitor.TickAsync());
         Check(volumes.StartupChecks == 1, "fast dashboard updates do not repeatedly query Windows startup");
+        Check(c.StatusText == "Waiting 61 s", "every update counts on without asking Windows again");
+        Check(VolumeViewModel.WaitingForWindows(TimeSpan.FromSeconds(1)).Description.Contains("been 1 second so far") &&
+            VolumeViewModel.WaitingForWindows(TimeSpan.FromHours(3)) is { Status: "Waiting" } late && late.Description.Contains("longer than usual") && !late.Description.Contains("second"),
+            "an unusually long wait says so instead of counting");
         volumes.Startup = BrokerStartup.Starting;
         now += TimeSpan.FromSeconds(2);
         Settle(monitor.TickAsync());

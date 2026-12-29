@@ -395,8 +395,31 @@ internal static class ManagedDiskTests
         Check(!SavedConfigurationsMayApply(false, true, true) && SavedConfigurationsMayApply(false, true, false), "after a damaged startup record only volumes without a cache are restored");
         Check(!SavedConfigurationsMayApply(true, false, true) && SavedConfigurationsMayApply(true, false, false) && !SavedConfigurationsMayApply(true, false, false, saved: false),
             "a memory retry still needs an uncached volume and its unchanged profile");
+        ResizedVolume();
     }
     #pragma warning disable CA1416 // Pure decisions; no registry or driver access.
+    /// <summary>Windows shrank a C: by 95 MiB to enlarge the recovery partition; its saved cache then stayed off.</summary>
+    private static void ResizedVolume()
+    {
+        var saved = new SavedConfiguration(2, "C:", "disk", 1072591536128, new(), true, "{0e0c7f9e-1c1b-4c7e-8d7a-1f9f2a3b4c5d}");
+        const long shrunk = 1072491921408;
+        var steps = new List<string>();
+        SavedConfiguration? written = null;
+        string Restore(long bytes, Exception? applyFailure = null, Exception? saveFailure = null)
+        {
+            steps.Clear();
+            written = null;
+            return SavedConfigurations.ApplyAtSize(saved, bytes,
+                () => { steps.Add("apply"); if (applyFailure is not null) throw applyFailure; },
+                profile => { steps.Add("save"); if (saveFailure is not null) throw saveFailure; written = profile; });
+        }
+        Check(Restore(saved.Bytes) == "Applied matching saved configuration." && steps.SequenceEqual(["apply"]), "an unchanged volume leaves its saved settings alone");
+        Check(Restore(shrunk).Contains("from 1,072,591,536,128 to 1,072,491,921,408 bytes") && steps.SequenceEqual(["apply", "save"]) &&
+            written == saved with { Bytes = shrunk }, "a resized volume gets its cache back and only the saved size changes");
+        Check(Restore(shrunk, saveFailure: new UnauthorizedAccessException("denied")).EndsWith("could not be saved: denied"), "a size that cannot be saved does not undo the restored cache");
+        try { Restore(shrunk, applyFailure: new IOException("refused")); throw new InvalidOperationException("a refused cache was reported as restored"); }
+        catch (IOException) { Check(steps.SequenceEqual(["apply"]), "a refused cache leaves the saved size alone"); }
+    }
     private static bool SavedConfigurationsMayApply(bool retry, bool uncertain, bool cached, bool saved = true) =>
         SavedConfigurations.MayApply(retry, uncertain, () => cached, () => saved);
     private static void DamagedProfiles()

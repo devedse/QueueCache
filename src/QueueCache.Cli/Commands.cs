@@ -146,7 +146,7 @@ internal static class Commands
         var profiles = new Command("profiles", "Show saved machine configurations without applying them.");
         profiles.SetAction(_ => { Console.WriteLine(JsonSerializer.Serialize(SavedConfigurations.List(ReportDamaged), JsonOptions)); return 0; });
         policy.Subcommands.Add(profiles);
-        var restore = new Command("restore", "Apply saved profiles only when the volume (GUID), its disk's PnP identity and its size still match. Used by the installer startup task.");
+        var restore = new Command("restore", "Apply saved profiles only when the volume (GUID) and its disk's PnP identity still match. The QueueCache service does this when Windows starts.");
         restore.SetAction(async (_, token) =>
         {
             var damaged = false;

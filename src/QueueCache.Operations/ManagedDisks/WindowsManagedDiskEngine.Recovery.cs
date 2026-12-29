@@ -71,7 +71,7 @@ public sealed partial class WindowsManagedDiskEngine
                 {
                     if (result.MemoryShort)
                         WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: {result.Detail} {MemoryBudget.DescribeAvailable()}. Retrying until {retryUntilUtc:u}.");
-                    else if (!result.Applied)
+                    else
                         WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: {result.Detail}");
                     RecordRestore(result, result.MemoryShort ? retryUntilUtc : null);
                     if (result.MemoryShort && result.VolumeId is not null)
@@ -299,7 +299,7 @@ public sealed partial class WindowsManagedDiskEngine
                 if (result.MemoryShort) { refusal = $"{result.Detail} {MemoryBudget.DescribeAvailable()}."; continue; }
                 waitingProfiles.Remove(result.VolumeId!);
                 RecordRestore(result, null);
-                WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: " + (result.Applied ? "restored after waiting for free RAM." : result.Detail));
+                WindowsManagedBrokerService.Log($"Saved profile {result.Volume}: " + (result.Applied ? "restored after waiting for free RAM. " : "") + result.Detail);
             }
         }
         foreach (var id in waitingDisks.ToArray())

@@ -75,12 +75,13 @@ internal static class ViewTests
         volumes.Remember("C:");
         var shell = new ShellViewModel(volumes, new DiskFixture(), new FakeDialogs(), new MemorySettingsStore(),
             () => 8UL << 30, () => new HashSet<char>());
+        shell.Monitor.WindowsUptime = () => TimeSpan.FromSeconds(75);
         var window = new MainWindow { DataContext = shell, Width = 1040, Height = 720 };
         window.Show();
         Settle(shell.Monitor.RefreshAsync());
         Show(window, shell, AppPage.Overview);
         var c = shell.Monitor.Volumes.Single(v => v.Volume.Volume == "C:");
-        Check(Texts(window).Contains("Waiting") && !window.GetVisualDescendants().OfType<Button>().Any(b =>
+        Check(Texts(window).Contains("Waiting 75 s") && !window.GetVisualDescendants().OfType<Button>().Any(b =>
             b.DataContext == c && b.IsEffectivelyVisible && b.Content as string == "Add cache"),
             $"{theme}: a saved volume waiting for Windows has no duplicate Add action");
         Save(window, output, $"startup-overview-{theme}");
@@ -90,6 +91,7 @@ internal static class ViewTests
         Check(!Named<Button>(window, "EditButton").IsEffectivelyVisible &&
             !Named<ProgressBar>(window, "StartupProgress").IsEffectivelyVisible,
             $"{theme}: a delay has no progress animation or Add button");
+        Save(window, output, $"startup-waiting-{theme}");
         volumes.Startup = BrokerStartup.Starting;
         Settle(shell.Monitor.RefreshAsync());
         Dispatcher.UIThread.RunJobs();
@@ -99,7 +101,7 @@ internal static class ViewTests
         volumes.Startup = BrokerStartup.Running;
         volumes.Profiles[^1] = volumes.Profiles[^1] with { Instance = "another disk" };
         volumes.Restores.Add(new("C:", c.Volume.VolumeId, QueueCache.Operations.ProfileRestoreState.NotRestored,
-            "Saved identity does not match this volume. Refusing to select another volume.", DateTime.UtcNow));
+            "Windows now reports this volume on a different disk. To use a cache here, add it again.", DateTime.UtcNow));
         Settle(shell.Monitor.RefreshAsync());
         Show(window, shell, AppPage.Caches);
         var dismiss = Named<Button>(window, "DismissRestore");

@@ -182,8 +182,10 @@ public sealed partial class DashboardMonitor : ObservableObject
     internal BrokerStartup Startup { get; private set; }
     private bool Starting => Startup is BrokerStartup.WaitingForWindows or BrokerStartup.Starting;
     internal SavedConfiguration? SavedProfile(VolumeDescription volume) =>
-        profiles.TryGetValue(volume.VolumeId, out var saved) && saved.Bytes == volume.Bytes &&
-        string.Equals(saved.Instance, volume.Instance, StringComparison.OrdinalIgnoreCase) ? saved : null; // Not the letter: it can change.
+        profiles.TryGetValue(volume.VolumeId, out var saved) &&
+        string.Equals(saved.Instance, volume.Instance, StringComparison.OrdinalIgnoreCase) ? saved : null; // Not the letter or size: they can change.
+    /// <summary>How long Windows runs: a delayed service has waited that long.</summary>
+    internal Func<TimeSpan> WindowsUptime { get; set; } = () => TimeSpan.FromMilliseconds(Environment.TickCount64);
 
     // The broker starts listening only after it has restored the saved profiles.
     // Poll just the service during that gap, never the whole volume inventory.
